@@ -1,0 +1,8 @@
+// comments
+// demo script language
+const x=4;
+fn test() {
+	return x;
+
+}
+let a = test();
