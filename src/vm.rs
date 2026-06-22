@@ -1,5 +1,59 @@
 use std::collections::{HashMap, HashSet};
 
+/// Exception types for the VM
+#[derive(Debug, Clone, PartialEq)]
+pub enum Exception {
+    RuntimeError(String),
+    TypeError(String),
+    ReferenceError(String),
+    DivisionByZero,
+    StackUnderflow,
+    NullPointer,
+    Custom(String),
+}
+
+impl Exception {
+    pub fn to_string(&self) -> String {
+        match self {
+            Exception::RuntimeError(s) => format!("RuntimeError: {}", s),
+            Exception::TypeError(s) => format!("TypeError: {}", s),
+            Exception::ReferenceError(s) => format!("ReferenceError: {}", s),
+            Exception::DivisionByZero => "Error: Division by zero".to_string(),
+            Exception::StackUnderflow => "Error: Stack underflow".to_string(),
+            Exception::NullPointer => "Error: Null pointer dereference".to_string(),
+            Exception::Custom(s) => format!("Error: {}", s),
+        }
+    }
+}
+
+/// Stack frame information for debugging
+#[derive(Debug, Clone)]
+pub struct StackFrame {
+    pub function_name: String,
+    pub instruction_pointer: usize,
+}
+
+impl StackFrame {
+    pub fn new(function_name: String, instruction_pointer: usize) -> Self {
+        StackFrame {
+            function_name,
+            instruction_pointer,
+        }
+    }
+
+    pub fn format(&self) -> String {
+        format!("  at {}() [ip: 0x{:x}]", self.function_name, self.instruction_pointer)
+    }
+}
+
+/// Handler for a try block
+#[derive(Debug, Clone)]
+pub struct ExceptionHandler {
+    pub catch_address: usize,  // Address to jump to for catch block
+    pub finally_address: Option<usize>,  // Optional finally block
+    pub stack_level: usize,    // Stack level when handler was set
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -8,6 +62,8 @@ pub enum Value {
     Bool(bool),
     StringRef(usize), // Index into Heap
     ObjectRef(usize), // Index into Heap
+    ByteArrayRef(usize), // Index into Heap
+    ClosureRef(usize), // Index into Heap (Closure object)
 }
 
 impl Value {
@@ -28,6 +84,12 @@ impl Value {
                     Err(_) => format!("StringRef(<invalid index {}>)", idx),
                 }
             }
+            Value::ByteArrayRef(idx) => {
+                match heap.get_byte_array(*idx) {
+                    Ok(bytes) => format!("ByteArrayRef(<{} bytes>)", bytes.len()),
+                    Err(_) => format!("ByteArrayRef(<invalid index {}>)", idx),
+                }
+            }
             Value::ObjectRef(idx) => {
                 if !visited.insert(*idx) {
                     return format!("<Ref Cycle ObjectRef({})>", idx);
@@ -45,8 +107,17 @@ impl Value {
                     Err(_) => format!("ObjectRef(<invalid index {}>)", idx),
                 }
             }
+            Value::ClosureRef(idx) => {
+                format!("<closure at {}>", idx)
+            }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosureObject {
+    pub function_address: usize,
+    pub captured_vars: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +125,8 @@ pub enum HeapObject {
     Free,
     String(String),
     Object(HashMap<String, Value>),
+    ByteArray(Vec<u8>),
+    Closure(ClosureObject),
 }
 
 pub struct VMHeap {
@@ -79,6 +152,17 @@ impl VMHeap {
 
     pub fn alloc_object(&mut self) -> usize {
         self.alloc(HeapObject::Object(HashMap::new()))
+    }
+
+    pub fn alloc_byte_array(&mut self, bytes: Vec<u8>) -> usize {
+        self.alloc(HeapObject::ByteArray(bytes))
+    }
+
+    pub fn alloc_closure(&mut self, function_address: usize, captured_vars: HashMap<String, Value>) -> usize {
+        self.alloc(HeapObject::Closure(ClosureObject {
+            function_address,
+            captured_vars,
+        }))
     }
 
     fn alloc(&mut self, obj: HeapObject) -> usize {
@@ -111,6 +195,27 @@ impl VMHeap {
         match self.objects.get(idx) {
             Some(HeapObject::Object(map)) => Ok(map),
             _ => Err(format!("Heap index {} is not an Object", idx)),
+        }
+    }
+
+    pub fn get_byte_array(&self, idx: usize) -> Result<&Vec<u8>, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::ByteArray(bytes)) => Ok(bytes),
+            _ => Err(format!("Heap index {} is not a ByteArray", idx)),
+        }
+    }
+
+    pub fn get_closure(&self, idx: usize) -> Result<&ClosureObject, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::Closure(closure)) => Ok(closure),
+            _ => Err(format!("Heap index {} is not a Closure", idx)),
+        }
+    }
+
+    pub fn get_closure_mut(&mut self, idx: usize) -> Result<&mut ClosureObject, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::Closure(closure)) => Ok(closure),
+            _ => Err(format!("Heap index {} is not a Closure", idx)),
         }
     }
 }
@@ -149,6 +254,8 @@ impl Stack {
 pub struct CallFrame {
     pub return_address: usize,
     pub local_variables: Vec<Value>,
+    pub function_name: String,  // Name of the function for debugging
+    pub captured_vars: HashMap<String, usize>,  // Maps captured var names to local variable slots
 }
 
 #[allow(non_camel_case_types)]
@@ -180,6 +287,13 @@ pub enum OpCode {
     NOT,
     SHL,
     SHR,
+    THROW,
+    TRY,
+    CATCH_POP,
+    GLOAD,
+    GSTORE,
+    CLOSURE,
+    CALL_CLOSURE,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +311,11 @@ pub struct VM {
     pub halted: bool,
     pub exit_code: i64,
     pub debug: bool,
+    pub exception_handlers: Vec<ExceptionHandler>,
+    pub current_exception: Option<Exception>,
+    pub stack_trace: Vec<StackFrame>,           // Call stack for debugging
+    pub function_map: HashMap<usize, String>,   // IP -> function name mapping
+    pub globals: HashMap<String, Value>,        // Global variables
 }
 
 impl VM {
@@ -208,17 +327,58 @@ impl VM {
             call_stack: vec![CallFrame {
                 return_address: 0,
                 local_variables: Vec::new(),
+                function_name: "<main>".to_string(),
+                captured_vars: HashMap::new(),
             }],
             heap: VMHeap::new(),
             halted: false,
             exit_code: 0,
             debug: false,
+            exception_handlers: Vec::new(),
+            current_exception: None,
+            stack_trace: Vec::new(),
+            function_map: HashMap::new(),
+            globals: HashMap::new(),
         }
     }
 
     pub fn run(&mut self) -> Result<i64, String> {
         while !self.halted && self.ip < self.instructions.len() {
-            self.step()?;
+            if let Err(e) = self.step() {
+                // Capture stack trace
+                self.capture_stack_trace();
+                
+                // Check if we have an exception handler
+                if self.exception_handlers.is_empty() {
+                    let error_with_trace = self.format_error_with_trace(&e);
+                    return Err(error_with_trace);
+                }
+                
+                // Convert error string to exception
+                self.current_exception = Some(if e.starts_with("Division by zero") {
+                    Exception::DivisionByZero
+                } else if e.starts_with("Stack underflow") {
+                    Exception::StackUnderflow
+                } else {
+                    Exception::RuntimeError(e.clone())
+                });
+                
+                if self.debug {
+                    println!("[VM EXCEPTION] {:?}", self.current_exception);
+                }
+                
+                // Jump to catch handler
+                if let Some(handler) = self.exception_handlers.pop() {
+                    // Clean up stack to handler's level
+                    while self.stack.len() > handler.stack_level {
+                        let _ = self.stack.pop();
+                    }
+                    self.ip = handler.catch_address;
+                } else {
+                    let error_with_trace = self.format_error_with_trace(&e);
+                    return Err(error_with_trace);
+                }
+            }
         }
         Ok(self.exit_code)
     }
@@ -382,6 +542,8 @@ impl VM {
                     Value::Bool(x) => x == false,
                     Value::StringRef(_) => false,
                     Value::ObjectRef(_) => false,
+                    Value::ByteArrayRef(_) => false,
+                    Value::ClosureRef(_) => false,
                 };
                 if is_zero {
                     self.ip = addr;
@@ -403,9 +565,14 @@ impl VM {
                 }
                 args.reverse();
 
+                // Lookup function name for debugging
+                let function_name = self.lookup_function(addr);
+
                 let new_frame = CallFrame {
                     return_address: self.ip,
                     local_variables: args,
+                    function_name,
+                    captured_vars: HashMap::new(),
                 };
                 self.call_stack.push(new_frame);
                 self.ip = addr;
@@ -499,6 +666,115 @@ impl VM {
                     _ => return Err(format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b)),
                 }
             }
+            OpCode::THROW => {
+                let msg_val = self.stack.pop()?;
+                let msg = match msg_val {
+                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
+                    _ => format!("{:?}", msg_val),
+                };
+                return Err(msg);
+            }
+            OpCode::TRY => {
+                let catch_addr = match inst.operands[0] {
+                    Value::Integer(i) => i as usize,
+                    _ => return Err("Invalid operand for TRY".to_string()),
+                };
+                let handler = ExceptionHandler {
+                    catch_address: catch_addr,
+                    finally_address: None,
+                    stack_level: self.stack.len(),
+                };
+                self.exception_handlers.push(handler);
+            }
+            OpCode::CATCH_POP => {
+                // Pop the exception handler
+                if !self.exception_handlers.is_empty() {
+                    self.exception_handlers.pop();
+                }
+                // Push the caught exception message onto the stack
+                if let Some(exc) = self.current_exception.take() {
+                    let msg = exc.to_string();
+                    let idx = self.heap.alloc_string(msg);
+                    self.stack.push(Value::StringRef(idx));
+                } else {
+                    self.stack.push(Value::Null);
+                }
+            }
+            OpCode::GLOAD => {
+                let var_name_val = inst.operands[0].clone();
+                let var_name = match var_name_val {
+                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
+                    _ => return Err("Invalid operand for GLOAD".to_string()),
+                };
+                let val = self.globals.get(&var_name).cloned().unwrap_or(Value::Null);
+                self.stack.push(val);
+            }
+            OpCode::GSTORE => {
+                let var_name_val = inst.operands[0].clone();
+                let var_name = match var_name_val {
+                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
+                    _ => return Err("Invalid operand for GSTORE".to_string()),
+                };
+                let val = self.stack.pop()?;
+                self.globals.insert(var_name, val);
+            }
+            OpCode::CLOSURE => {
+                let func_addr = match inst.operands[0] {
+                    Value::Integer(i) => i as usize,
+                    _ => return Err("Invalid operand for CLOSURE address".to_string()),
+                };
+                let num_captures = match inst.operands[1] {
+                    Value::Integer(i) => i as usize,
+                    _ => return Err("Invalid operand for CLOSURE num_captures".to_string()),
+                };
+                
+                let mut captured_vars = HashMap::new();
+                for _ in 0..num_captures {
+                    let var_name_val = self.stack.pop()?;
+                    let var_name = match var_name_val {
+                        Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
+                        _ => return Err("Invalid captured variable name".to_string()),
+                    };
+                    let val = self.stack.pop()?;
+                    captured_vars.insert(var_name, val);
+                }
+                
+                let closure_idx = self.heap.alloc_closure(func_addr, captured_vars);
+                self.stack.push(Value::ClosureRef(closure_idx));
+            }
+            OpCode::CALL_CLOSURE => {
+                let closure_val = self.stack.pop()?;
+                let closure_idx = match closure_val {
+                    Value::ClosureRef(idx) => idx,
+                    _ => return Err(format!("Cannot call non-closure: {:?}", closure_val)),
+                };
+                
+                let closure = self.heap.get_closure(closure_idx)?;
+                let func_addr = closure.function_address;
+                let captured_vars = closure.captured_vars.clone();
+                
+                // Create mapping of captured var names to their local slots
+                let mut captured_map = HashMap::new();
+                let mut local_variables = Vec::new();
+                
+                // Add captured variables to local variables (they come after parameters in the calling convention)
+                // For now, we'll add them in order
+                let mut slot = 0;
+                for (var_name, var_value) in &captured_vars {
+                    captured_map.insert(var_name.clone(), slot);
+                    local_variables.push(var_value.clone());
+                    slot += 1;
+                }
+                
+                let new_frame = CallFrame {
+                    return_address: self.ip,
+                    local_variables,
+                    function_name: "<closure>".to_string(),
+                    captured_vars: captured_map,
+                };
+                self.call_stack.push(new_frame);
+                self.ip = func_addr;
+            }
         }
 
         self.maybe_gc();
@@ -540,6 +816,13 @@ impl VM {
             0x17 => OpCode::NOT,
             0x18 => OpCode::SHL,
             0x19 => OpCode::SHR,
+            0x1A => OpCode::THROW,
+            0x1B => OpCode::TRY,
+            0x1C => OpCode::CATCH_POP,
+            0x1D => OpCode::GLOAD,
+            0x1E => OpCode::GSTORE,
+            0x1F => OpCode::CLOSURE,
+            0x20 => OpCode::CALL_CLOSURE,
             _ => return Err(format!("Unknown opcode byte 0x{:02x} at ip {}", opcode_byte, self.ip - 1)),
         };
 
@@ -549,8 +832,34 @@ impl VM {
             OpCode::RET | OpCode::DUP | OpCode::NEW_OBJ |
             OpCode::GET_ATTR | OpCode::SET_ATTR |
             OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::NOT |
-            OpCode::SHL | OpCode::SHR => {
+            OpCode::SHL | OpCode::SHR | OpCode::THROW | OpCode::CATCH_POP | 
+            OpCode::CALL_CLOSURE => {
                 vec![]
+            }
+            OpCode::GLOAD | OpCode::GSTORE => {
+                let len_bytes = self.read_bytes::<4>()?;
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                if self.ip + len > self.instructions.len() {
+                    return Err(format!("String operand out of bounds: length {}", len));
+                }
+                let s_bytes = &self.instructions[self.ip..self.ip + len];
+                self.ip += len;
+                let s = std::str::from_utf8(s_bytes)
+                    .map_err(|e| format!("Invalid UTF-8 string: {}", e))?;
+                let idx = self.heap.alloc_string(s.to_string());
+                vec![Value::StringRef(idx)]
+            }
+            OpCode::CLOSURE => {
+                let addr_bytes = self.read_bytes::<8>()?;
+                let addr = u64::from_le_bytes(addr_bytes);
+                let num_captures_bytes = self.read_bytes::<4>()?;
+                let num_captures = u32::from_le_bytes(num_captures_bytes);
+                vec![Value::Integer(addr as i64), Value::Integer(num_captures as i64)]
+            }
+            OpCode::TRY => {
+                let addr_bytes = self.read_bytes::<8>()?;
+                let addr = u64::from_le_bytes(addr_bytes);
+                vec![Value::Integer(addr as i64)]
             }
             OpCode::HALT => {
                 let code_byte = self.read_bytes::<1>()?[0];
@@ -727,12 +1036,80 @@ impl VM {
             Value::StringRef(idx) => {
                 marked.insert(*idx);
             }
+            Value::ByteArrayRef(idx) => {
+                marked.insert(*idx);
+            }
+            Value::ClosureRef(idx) => {
+                if marked.insert(*idx) {
+                    if let Some(HeapObject::Closure(closure)) = self.heap.objects.get(*idx) {
+                        for val in closure.captured_vars.values() {
+                            self.mark_value(val, marked);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
-}
 
-#[cfg(test)]
+    /// Capture the current call stack into a stack trace for debugging
+    pub fn capture_stack_trace(&mut self) {
+        self.stack_trace.clear();
+        
+        // Add frames from call stack (excluding the implicit main frame)
+        for (i, frame) in self.call_stack.iter().enumerate() {
+            if i > 0 || frame.function_name != "<main>" {  // Skip implicit main if at start
+                self.stack_trace.push(StackFrame::new(
+                    frame.function_name.clone(),
+                    frame.return_address,
+                ));
+            }
+        }
+    }
+
+    /// Format an error message with stack trace information
+    pub fn format_error_with_trace(&self, error: &str) -> String {
+        let mut result = format!("{}\n", error);
+        
+        if !self.stack_trace.is_empty() {
+            result.push_str("Stack trace:\n");
+            for frame in self.stack_trace.iter().rev() {
+                result.push_str(&frame.format());
+                result.push('\n');
+            }
+        }
+        
+        result.trim().to_string()
+    }
+
+    /// Get formatted stack trace as a string
+    pub fn get_stack_trace_string(&self) -> String {
+        if self.stack_trace.is_empty() {
+            return "Stack trace (empty)\n".to_string();
+        }
+        
+        let mut result = String::from("Stack trace:\n");
+        for frame in self.stack_trace.iter().rev() {
+            result.push_str(&frame.format());
+            result.push('\n');
+        }
+        
+        result
+    }
+
+    /// Register a function at a given instruction pointer for debugging
+    pub fn register_function(&mut self, ip: usize, name: String) {
+        self.function_map.insert(ip, name);
+    }
+
+    /// Lookup function name by instruction pointer
+    pub fn lookup_function(&self, ip: usize) -> String {
+        self.function_map
+            .get(&ip)
+            .cloned()
+            .unwrap_or_else(|| format!("<fn at 0x{:x}>", ip))
+    }
+}
 mod tests {
     use super::*;
 

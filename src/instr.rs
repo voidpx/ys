@@ -25,8 +25,15 @@ pub const XOR: u8 = 0x16;
 pub const NOT: u8 = 0x17;
 pub const SHL: u8 = 0x18;
 pub const SHR: u8 = 0x19;
+pub const THROW: u8 = 0x1A;
+pub const TRY: u8 = 0x1B;
+pub const CATCH_POP: u8 = 0x1C;
+pub const GLOAD: u8 = 0x1D;      // Load global variable
+pub const GSTORE: u8 = 0x1E;     // Store global variable
+pub const CLOSURE: u8 = 0x1F;    // Create closure
+pub const CALL_CLOSURE: u8 = 0x20; // Call closure
 
-pub const MAX_INSTR: u8 = SHR;
+pub const MAX_INSTR: u8 = CALL_CLOSURE;
 
 pub fn check_instruction(instruction: u8) -> bool {
     instruction <= MAX_INSTR

@@ -33,8 +33,15 @@ fn main() {
 
     match cmd.as_str() {
         "compile" => {
-            compiler::compile_file(&args[2]).expect("error compiling");
-            process::exit(1);
+            match compiler::compile_file(&args[2]) {
+                Ok(assembly) => {
+                    println!("{}", assembly);
+                }
+                Err(e) => {
+                    eprintln!("Compiler Error: {}", e);
+                    process::exit(1);
+                }
+            }
         }
         "assemble" => {
             if args.len() < 4 {
@@ -109,7 +116,7 @@ fn main() {
             };
 
             println!("Assembling...");
-            let bytecode = match assembler::assemble(&source) {
+            let (bytecode, functions) = match assembler::assemble_with_metadata(&source) {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("Assembler Error:\n{}", e);
@@ -120,6 +127,11 @@ fn main() {
             let mut virtual_machine = vm::VM::new(bytecode);
             virtual_machine.debug = debug;
             virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 }; // lower GC threshold in debug mode
+            
+            // Register functions for stack traces
+            for (offset, name) in functions {
+                virtual_machine.register_function(offset, name);
+            }
 
             println!("Executing VM...");
             match virtual_machine.run() {
@@ -179,6 +191,14 @@ fn print_vm_dump(vm: &vm::VM) {
                 }
                 parts.sort();
                 println!("  Heap[{}] Object: {{ {} }}", idx, parts.join(", "));
+                active_count += 1;
+            }
+            vm::HeapObject::ByteArray(bytes) => {
+                println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
+                active_count += 1;
+            }
+            vm::HeapObject::Closure(closure) => {
+                println!("  Heap[{}] Closure: func_addr=0x{:x}, captures={}", idx, closure.function_address, closure.captured_vars.len());
                 active_count += 1;
             }
         }

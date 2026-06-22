@@ -1,0 +1,17 @@
+// Test exception handling with caught exceptions
+
+fn risky_operation() {
+    throw "Oops, something went wrong";
+}
+
+fn safe_wrapper() {
+    try {
+        risky_operation();
+    } catch (err) {
+        // Handle the error gracefully
+        let handled = 1;
+    }
+}
+
+// This should execute successfully
+safe_wrapper();

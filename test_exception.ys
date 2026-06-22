@@ -1,0 +1,16 @@
+// Test exception handling with stack traces
+
+fn inner_func() {
+    throw "Error from inner_func";
+}
+
+fn middle_func() {
+    inner_func();
+}
+
+fn outer_func() {
+    middle_func();
+}
+
+// Test 1: Stack trace on uncaught exception
+outer_func();

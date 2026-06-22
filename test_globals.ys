@@ -1,0 +1,15 @@
+// Test global variables
+let global_x = 10;
+let global_y = 20;
+
+fn add_to_global() {
+    global_x = global_x + 5;
+    return global_x;
+}
+
+fn get_globals() {
+    return global_x + global_y;
+}
+
+let result1 = add_to_global();  // Should be 15
+let result2 = get_globals();     // Should be 35 (15 + 20)

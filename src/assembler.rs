@@ -218,6 +218,213 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     Ok(bytecode)
 }
 
+/// Assemble source code and extract function metadata
+/// Returns (bytecode, function_map) where function_map is a HashMap of instruction_offset -> function_name
+pub fn assemble_with_metadata(source: &str) -> Result<(Vec<u8>, HashMap<usize, String>), String> {
+    let mut labels = HashMap::new();
+    let mut current_offset = 0;
+    let mut statements = Vec::new();
+    let mut functions = HashMap::new();
+
+    // Pass 1: Parse structure, compute offsets, and record labels (including functions)
+    for (line_idx, line) in source.lines().enumerate() {
+        let line_num = line_idx + 1;
+        
+        // Strip comments (find first occurrence of either ';' or '#')
+        let cleaned = match (line.find(';'), line.find('#')) {
+            (Some(i1), Some(i2)) => &line[..std::cmp::min(i1, i2)],
+            (Some(i1), None) => &line[..i1],
+            (None, Some(i2)) => &line[..i2],
+            (None, None) => line,
+        };
+
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        if cleaned.ends_with(':') {
+            let label_name = cleaned[..cleaned.len() - 1].trim().to_string();
+            if label_name.is_empty() {
+                return Err(format!("Empty label name on line {}", line_num));
+            }
+            if labels.contains_key(&label_name) {
+                return Err(format!("Duplicate label '{}' on line {}", label_name, line_num));
+            }
+            labels.insert(label_name.clone(), current_offset);
+            
+            // Extract function names from labels like __fn_name
+            if label_name.starts_with("__fn_") {
+                if let Some(fn_name) = label_name.strip_prefix("__fn_") {
+                    functions.insert(current_offset, fn_name.to_string());
+                }
+            }
+        } else {
+            let args = tokenize_line(cleaned, line_num)?;
+            if args.is_empty() {
+                continue;
+            }
+            let name = args[0].to_lowercase();
+            let inst_args = args[1..].to_vec();
+
+            let size = match name.as_str() {
+                "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
+                "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "throw" | "catch_pop" => {
+                    if !inst_args.is_empty() {
+                        return Err(format!("'{}' expects no arguments, got {} on line {}", name, inst_args.len(), line_num));
+                    }
+                    1
+                }
+                "halt" => {
+                    if inst_args.len() > 1 {
+                        return Err(format!("'halt' expects at most 1 argument, got {} on line {}", inst_args.len(), line_num));
+                    }
+                    2
+                }
+                "const" => {
+                    if inst_args.len() != 1 {
+                        return Err(format!("'const' expects 1 argument, got {} on line {}", inst_args.len(), line_num));
+                    }
+                    get_const_size(&inst_args[0])?
+                }
+                "load" | "store" => {
+                    if inst_args.len() != 1 {
+                        return Err(format!("'{}' expects 1 argument, got {} on line {}", name, inst_args.len(), line_num));
+                    }
+                    5
+                }
+                "jz" | "jmp" | "try" => {
+                    if inst_args.len() != 1 {
+                        return Err(format!("'{}' expects 1 argument (label), got {} on line {}", name, inst_args.len(), line_num));
+                    }
+                    9
+                }
+                "call" => {
+                    if inst_args.len() != 2 {
+                        return Err(format!("'call' expects 2 arguments (label, num_args), got {} on line {}", inst_args.len(), line_num));
+                    }
+                    13
+                }
+                _ => return Err(format!("Unknown instruction '{}' on line {}", name, line_num)),
+            };
+
+            statements.push(Statement::Instruction {
+                name,
+                args: inst_args,
+                line_num,
+            });
+            
+            current_offset += size;
+        }
+    }
+
+    // Pass 2: Generate bytecode using the label offsets
+    let bytecode = assemble_internal(&statements, &labels)?;
+    Ok((bytecode, functions))
+}
+
+/// Internal helper that uses already-computed labels
+fn assemble_internal(statements: &[Statement], labels: &HashMap<String, usize>) -> Result<Vec<u8>, String> {
+    let mut bytecode = Vec::new();
+
+    for stmt in statements {
+        match stmt {
+            Statement::Instruction { name, args, line_num } => {
+                match name.as_str() {
+                    "nop" => bytecode.push(0x00),
+                    "pop" => bytecode.push(0x04),
+                    "add" => bytecode.push(0x05),
+                    "sub" => bytecode.push(0x06),
+                    "mul" => bytecode.push(0x07),
+                    "div" => bytecode.push(0x08),
+                    "eq" => bytecode.push(0x09),
+                    "lt" => bytecode.push(0x0A),
+                    "ret" => bytecode.push(0x0C),
+                    "dup" => bytecode.push(0x10),
+                    "newobj" => bytecode.push(0x11),
+                    "getattr" => bytecode.push(0x12),
+                    "setattr" => bytecode.push(0x13),
+                    "and" => bytecode.push(0x14),
+                    "or" => bytecode.push(0x15),
+                    "xor" => bytecode.push(0x16),
+                    "not" => bytecode.push(0x17),
+                    "shl" => bytecode.push(0x18),
+                    "shr" => bytecode.push(0x19),
+                    "throw" => bytecode.push(0x1A),
+                    "catch_pop" => bytecode.push(0x1C),
+                    "const" => {
+                        let arg = &args[0];
+                        bytecode.push(0x01);
+                        if arg == "null" {
+                            bytecode.push(0x00);
+                        } else if arg.starts_with('"') && arg.ends_with('"') {
+                            bytecode.push(0x04);
+                            let parsed = parse_string_literal(arg)?;
+                            let bytes = parsed.as_bytes();
+                            let len = bytes.len() as u32;
+                            bytecode.extend_from_slice(&len.to_le_bytes());
+                            bytecode.extend_from_slice(bytes);
+                        } else if arg.starts_with('\'') && arg.ends_with('\'') {
+                            bytecode.push(0x03);
+                            let parsed = parse_char_literal(arg)?;
+                            bytecode.extend_from_slice(&(parsed as u32).to_le_bytes());
+                        } else if arg.contains('.') {
+                            bytecode.push(0x02);
+                            let val = arg.parse::<f64>()
+                                .map_err(|e| format!("Failed to parse float '{}' on line {}: {}", arg, line_num, e))?;
+                            bytecode.extend_from_slice(&val.to_le_bytes());
+                        } else {
+                            bytecode.push(0x01);
+                            let val = parse_int(arg)
+                                .map_err(|e| format!("Failed to parse integer '{}' on line {}: {}", arg, line_num, e))?;
+                            bytecode.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                    "load" | "store" => {
+                        bytecode.push(if name == "load" { 0x02 } else { 0x03 });
+                        let idx = args[0].parse::<u32>()
+                            .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", args[0], line_num, e))?;
+                        bytecode.extend_from_slice(&idx.to_le_bytes());
+                    }
+                    "halt" => {
+                        bytecode.push(0x0F);
+                        if args.is_empty() {
+                            bytecode.push(0);
+                        } else {
+                            let code = args[0].parse::<u8>()
+                                .map_err(|e| format!("Failed to parse exit code '{}' on line {}: {}", args[0], line_num, e))?;
+                            bytecode.push(code);
+                        }
+                    }
+                    "jz" | "jmp" | "try" => {
+                        bytecode.push(if name == "jz" { 0x0D } else if name == "jmp" { 0x0E } else { 0x1B });
+                        let label = &args[0];
+                        let offset = labels.get(label)
+                            .ok_or_else(|| format!("Undefined label '{}' on line {}", label, line_num))?;
+                        bytecode.extend_from_slice(&(*offset as u64).to_le_bytes());
+                    }
+                    "call" => {
+                        if args.len() != 2 {
+                            return Err(format!("'call' expects 2 arguments (label, num_args), got {} on line {}", args.len(), line_num));
+                        }
+                        let label = &args[0];
+                        let num_args = args[1].parse::<u32>()
+                            .map_err(|e| format!("Failed to parse num_args '{}' on line {}: {}", args[1], line_num, e))?;
+                        let offset = labels.get(label)
+                            .ok_or_else(|| format!("Undefined label '{}' on line {}", label, line_num))?;
+                        bytecode.push(0x0B);
+                        bytecode.extend_from_slice(&(*offset as u64).to_le_bytes());
+                        bytecode.extend_from_slice(&num_args.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    Ok(bytecode)
+}
+
 fn tokenize_line(s: &str, line_num: usize) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut chars = s.chars().peekable();

@@ -1,0 +1,24 @@
+// Comprehensive stacktrace test demonstrating various scenarios
+
+fn level_4() {
+    throw "Critical error at level 4";
+}
+
+fn level_3() {
+    level_4();
+}
+
+fn level_2() {
+    level_3();
+}
+
+fn level_1() {
+    level_2();
+}
+
+fn test_deep_stack() {
+    level_1();
+}
+
+// This will demonstrate a deep call stack with an uncaught exception
+test_deep_stack();

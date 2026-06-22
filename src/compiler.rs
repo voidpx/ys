@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+// use crate::compiler::Expr::FnExpr;
+
 // ===== Token Types =====
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13,7 +15,7 @@ pub enum Token {
     // Identifier
     Ident(String),
     // Keywords
-    Let, Const, If, Else, For, Continue, Break, Return, Fn,
+    Let, Const, If, Else, For, Continue, Break, Return, Fn, Try, Catch, Finally,
     // Operators
     Plus, Minus, Star, Slash,
     Eq, EqEq, BangEq,
@@ -125,6 +127,7 @@ impl Lexer {
                         "for" => Token::For, "continue" => Token::Continue,
                         "break" => Token::Break, "return" => Token::Return,
                         "fn" => Token::Fn, "null" => Token::Null,
+                        "try" => Token::Try, "catch" => Token::Catch, "finally" => Token::Finally,
                         _ => Token::Ident(ident),
                     }
                 }
@@ -266,6 +269,7 @@ pub enum Expr {
     Call { name: String, args: Vec<Expr> },
     ObjectLit(Vec<(String, Expr)>),
     FieldAccess { object: Box<Expr>, field: String },
+    // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +295,12 @@ pub enum Stmt {
     Continue,
     ExprStmt(Expr),
     FnDecl { name: String, params: Vec<String>, body: Vec<Stmt> },
+    Try {
+        try_block: Vec<Stmt>,
+        catch_block: Option<(String, Vec<Stmt>)>, // variable name and block
+        finally_block: Option<Vec<Stmt>>,
+    },
+    Throw(Expr),
 }
 
 // ===== Parser =====
@@ -350,10 +360,19 @@ impl Parser {
             Token::If => self.parse_if(),
             Token::For => self.parse_for(),
             Token::Return => self.parse_return(),
+            Token::Try => self.parse_try(),
             Token::Break => { let _ = self.line(); self.advance(); self.expect(&Token::Semicolon)?; Ok(Stmt::Break) }
             Token::Continue => { let _ = self.line(); self.advance(); self.expect(&Token::Semicolon)?; Ok(Stmt::Continue) }
+            Token::Ident(name) if name == "throw" => self.parse_throw(),
             _ => self.parse_assign_or_expr_stmt(true),
         }
+    }
+
+    fn parse_throw(&mut self) -> Result<Stmt, String> {
+        self.advance(); // consume throw
+        let expr = self.parse_expr()?;
+        self.expect(&Token::Semicolon)?;
+        Ok(Stmt::Throw(expr))
     }
 
     fn parse_fn_decl(&mut self) -> Result<Stmt, String> {
@@ -474,6 +493,40 @@ impl Parser {
             self.expect(&Token::Semicolon)?;
             Ok(Stmt::Return(Some(expr)))
         }
+    }
+
+    fn parse_try(&mut self) -> Result<Stmt, String> {
+        self.advance(); // consume try
+        let try_block = self.parse_block()?;
+        
+        let mut catch_block = None;
+        let mut finally_block = None;
+        
+        // Parse optional catch block
+        if *self.peek() == Token::Catch {
+            self.advance(); // consume catch
+            self.expect(&Token::LParen)?;
+            let var_name = self.expect_ident()?;
+            self.expect(&Token::RParen)?;
+            let block = self.parse_block()?;
+            catch_block = Some((var_name, block));
+        }
+        
+        // Parse optional finally block
+        if *self.peek() == Token::Finally {
+            self.advance(); // consume finally
+            finally_block = Some(self.parse_block()?);
+        }
+        
+        if catch_block.is_none() && finally_block.is_none() {
+            return Err(format!("try block must have catch or finally on line {}", self.line()));
+        }
+        
+        Ok(Stmt::Try {
+            try_block,
+            catch_block,
+            finally_block,
+        })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -745,28 +798,27 @@ impl Parser {
 struct VarInfo {
     slot: usize,
     is_const: bool,
+    is_global: bool,  // True if this is a global variable
 }
 
-struct Scope<'a> {
-    parent: Option<&'a Scope<'a>>,
+struct Scope{
     vars: Vec<HashMap<String, VarInfo>>,
     next_slot: usize,
     loop_stack: Vec<(String, String)>, // (continue_label, break_label)
     is_top_level: bool,
 }
 
-impl <'a> Scope<'a> {
-    fn new(is_top_level: bool, parent: Option<&'a Scope>) -> Self {
-        Scope {parent: parent, vars: vec![HashMap::new()], next_slot: 0, loop_stack: Vec::new(), is_top_level }
+impl Scope {
+    fn new(is_top_level: bool) -> Self {
+        Scope {vars: vec![HashMap::new()], next_slot: 0, loop_stack: Vec::new(), is_top_level }
     }
 
-    fn with_params(params: &[String], parent: Option<&'a Scope>) -> Self {
+    fn with_params(params: &[String]) -> Self {
         let mut map = HashMap::new();
         for (i, p) in params.iter().enumerate() {
-            map.insert(p.clone(), VarInfo { slot: i, is_const: false });
+            map.insert(p.clone(), VarInfo { slot: i, is_const: false, is_global: false });
         }
         Scope {
-            parent: parent,
             vars: vec![map],
             next_slot: params.len(),
             loop_stack: Vec::new(),
@@ -783,7 +835,8 @@ impl <'a> Scope<'a> {
         }
         let slot = self.next_slot;
         self.next_slot += 1;
-        self.vars.last_mut().unwrap().insert(name.to_string(), VarInfo { slot, is_const });
+        let is_global = self.is_top_level;
+        self.vars.last_mut().unwrap().insert(name.to_string(), VarInfo { slot, is_const, is_global });
         Ok(slot)
     }
 
@@ -797,15 +850,16 @@ impl <'a> Scope<'a> {
     }
 }
 
-struct CodeGen {
+struct CodeGen<'a> {
     output: Vec<String>,
     label_counter: usize,
-    functions: HashMap<String, usize>, // name -> param count
+    // functions: HashMap<String, usize>, // name -> param count
+    globals: HashMap<&'a String, &'a Stmt>
 }
 
-impl CodeGen {
+impl<'a> CodeGen<'a> {
     fn new() -> Self {
-        CodeGen { output: Vec::new(), label_counter: 0, functions: HashMap::new() }
+        CodeGen { output: Vec::new(), label_counter: 0, globals: HashMap::new() }
     }
 
     fn emit(&mut self, line: &str) {
@@ -818,63 +872,73 @@ impl CodeGen {
         label
     }
 
-    fn generate(&mut self, program: Vec<Stmt>) -> Result<String, String> {
+    fn generate(&mut self, program: Vec<&'a Stmt>) -> Result<String, String> {
         // Separate function declarations from top-level statements
-        let mut fn_decls = Vec::new();
-        let mut top_stmts = Vec::new();
+        // let mut fn_decls = Vec::new();
+        // let mut var_decls = Vec::new();
+        let mut other = Vec::new();
         for stmt in program {
             match stmt {
-                Stmt::FnDecl { name, params, body } => fn_decls.push((name, params, body)),
-                s => top_stmts.push(s),
+                Stmt::FnDecl { name, .. } => {self.globals.insert(name,  &stmt);}
+                Stmt::Let { name, .. } => {self.globals.insert(name, &stmt);}
+                Stmt::Const { name, ..} => {self.globals.insert(name, &stmt);}
+                 s => other.push(s),
+                }
             }
-        }
-
-        // Register all functions first (for forward references)
-        for (name, params, _) in &fn_decls {
-            if self.functions.contains_key(name) {
-                return Err(format!("Duplicate function declaration '{}'", name));
-            }
-            self.functions.insert(name.clone(), params.len());
-        }
-
+            
         self.emit("jmp __main");
-
-        // Generate function bodies
-        for (name, params, body) in &fn_decls {
-            self.emit(&format!("__fn_{}:", name));
-            let mut scope = Scope::with_params(params, None);
-            self.gen_stmts(body, &mut scope)?;
-            self.emit("const null");
-            self.emit("ret");
+        let globals: Vec<&Stmt> = self.globals.values().copied().collect();
+        for stmt in globals {
+            match stmt {
+                Stmt::Let {..}   | Stmt::Const { .. } => {
+                    self.gen_stmt(stmt, None)?;
+                }
+    
+                Stmt::FnDecl { name, params, body } => {
+                    self.emit(&format!("__fn_{}:", name));
+                    let mut fs = Scope::with_params(params);
+                    self.gen_stmts(body, &mut fs)?;
+                    self.emit("const null");
+                    self.emit("ret");
+                },
+                s => panic!("Unexpected global statement: {:?}", s),
+            }
         }
-
+        
         // Generate main
         self.emit("__main:");
-        let mut scope = Scope::new(true, None);
-        self.gen_stmts(&top_stmts, &mut scope)?;
+        self.gen_stmts(&other, None)?;
         self.emit("halt 0");
 
         Ok(self.output.join("\n"))
     }
 
-    fn gen_stmts(&mut self, stmts: &[Stmt], scope: &mut Scope) -> Result<(), String> {
+    fn gen_stmts(&mut self, stmts: &[Stmt], mut scope: Option<&mut Scope>) -> Result<(), String> {
         for stmt in stmts {
-            self.gen_stmt(stmt, scope)?;
+            self.gen_stmt(stmt, scope.as_deref_mut())?;
         }
         Ok(())
     }
 
-    fn gen_stmt(&mut self, stmt: &Stmt, scope: &mut Scope) -> Result<(), String> {
+    fn gen_stmt(&mut self, stmt: &Stmt, mut scope: Option<&mut Scope>) -> Result<(), String> {
         match stmt {
             Stmt::Let { name, value } => {
-                self.gen_expr(value, scope)?;
+                self.gen_expr(value, scope.as_deref_mut())?;
                 let slot = scope.declare(name, false)?;
-                self.emit(&format!("store {}", slot));
+                if scope.is_top_level {
+                    self.emit(&format!("gstore \"{}\"", escape_string(name)));
+                } else {
+                    self.emit(&format!("store {}", slot));
+                }
             }
             Stmt::Const { name, value } => {
                 self.gen_expr(value, scope)?;
                 let slot = scope.declare(name, true)?;
-                self.emit(&format!("store {}", slot));
+                if scope.is_top_level {
+                    self.emit(&format!("gstore \"{}\"", escape_string(name)));
+                } else {
+                    self.emit(&format!("store {}", slot));
+                }
             }
             Stmt::Assign { name, value } => {
                 let info = scope.lookup(name)
@@ -882,9 +946,14 @@ impl CodeGen {
                 if info.is_const {
                     return Err(format!("Cannot reassign const variable '{}'", name));
                 }
+                let is_global = info.is_global;
                 let slot = info.slot;
                 self.gen_expr(value, scope)?;
-                self.emit(&format!("store {}", slot));
+                if is_global {
+                    self.emit(&format!("gstore \"{}\"", escape_string(name)));
+                } else {
+                    self.emit(&format!("store {}", slot));
+                }
             }
             Stmt::FieldAssign { object, field, value } => {
                 self.gen_expr(object, scope)?;
@@ -999,11 +1068,61 @@ impl CodeGen {
             Stmt::FnDecl { .. } => {
                 return Err("Function declarations are only allowed at the top level".to_string());
             }
+            Stmt::Try {
+                try_block,
+                catch_block,
+                finally_block,
+            } => {
+                let catch_label = self.new_label("try_catch_");
+                let end_label = self.new_label("try_end_");
+                
+                // Setup exception handler to jump to catch block
+                self.emit(&format!("try {}", catch_label));
+                
+                // Generate try block
+                scope.push();
+                self.gen_stmts(try_block, scope)?;
+                scope.pop();
+                
+                // Pop the handler after successful try
+                self.emit("catch_pop");
+                self.emit("pop"); // discard the exception message
+                self.emit(&format!("jmp {}", end_label));
+                
+                // Catch block
+                if let Some((var_name, catch_stmts)) = catch_block {
+                    self.emit(&format!("{}:", catch_label));
+                    self.emit("catch_pop"); // get exception as string
+                    scope.push();
+                    let slot = scope.declare(&var_name, false)?;
+                    self.emit(&format!("store {}", slot));
+                    self.gen_stmts(catch_stmts, scope)?;
+                    scope.pop();
+                    self.emit(&format!("jmp {}", end_label));
+                } else {
+                    self.emit(&format!("{}:", catch_label));
+                    self.emit("catch_pop");
+                    self.emit("pop");
+                    self.emit(&format!("jmp {}", end_label));
+                }
+                
+                // Finally block (always executes)
+                self.emit(&format!("{}:", end_label));
+                if let Some(finally_stmts) = finally_block {
+                    scope.push();
+                    self.gen_stmts(finally_stmts, scope)?;
+                    scope.pop();
+                }
+            }
+            Stmt::Throw(expr) => {
+                self.gen_expr(expr, scope)?;
+                self.emit("throw");
+            }
         }
         Ok(())
     }
 
-    fn gen_expr(&mut self, expr: &Expr, scope: &Scope) -> Result<(), String> {
+    fn gen_expr(&mut self, expr: &Expr, mut scope: Option<&mut Scope>) -> Result<(), String> {
         match expr {
             Expr::IntLit(n) => self.emit(&format!("const {}", n)),
             Expr::FloatLit(f) => {
@@ -1017,7 +1136,11 @@ impl CodeGen {
             Expr::Ident(name) => {
                 let info = scope.lookup(name)
                     .ok_or_else(|| format!("Undefined variable '{}'", name))?;
-                self.emit(&format!("load {}", info.slot));
+                if info.is_global {
+                    self.emit(&format!("gload \"{}\"", escape_string(name)));
+                } else {
+                    self.emit(&format!("load {}", info.slot));
+                }
             }
             Expr::Binary { op, left, right } => {
                 match op {
@@ -1098,6 +1221,15 @@ impl CodeGen {
                 self.emit(&format!("const \"{}\"", escape_string(field)));
                 self.emit("getattr");
             }
+            FnExpr { name, params, body } => {
+                let fn_label = self.new_label("lambda_");
+                self.emit(&format!("jmp {}", fn_label));
+                let mut fs = Scope::with_params(params, Some(scope));
+                self.emit(&format!("{}:", fn_label));
+                self.gen_stmts(body, &mut fs)?;
+                self.emit("const null");
+                self.emit("ret");
+            }
         }
         Ok(())
     }
@@ -1146,6 +1278,25 @@ pub fn compile(source: &str) -> Result<String, String> {
     let program = parser.parse_program()?;
     let mut codegen = CodeGen::new();
     codegen.generate(program)
+}
+
+/// Extract function metadata from assembly code
+/// Returns a vector of (function_name, line_number) tuples
+pub fn extract_function_metadata(assembly: &str) -> Vec<(String, usize)> {
+    let mut functions: Vec<(String, usize)> = Vec::new();
+    
+    for (line_idx, line) in assembly.lines().enumerate() {
+        let trimmed = line.trim();
+        // Look for labels like __fn_name: and extract the function name
+        if trimmed.starts_with("__fn_") && trimmed.ends_with(':') {
+            let label = &trimmed[..trimmed.len() - 1];  // Remove trailing ':'
+            if let Some(fn_name) = label.strip_prefix("__fn_") {
+                functions.push((fn_name.to_string(), line_idx));
+            }
+        }
+    }
+    
+    functions
 }
 
 // ===== Tests =====
