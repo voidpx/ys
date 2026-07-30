@@ -28,12 +28,12 @@ pub const SHR: u8 = 0x19;
 pub const THROW: u8 = 0x1A;
 pub const TRY: u8 = 0x1B;
 pub const CATCH_POP: u8 = 0x1C;
-pub const GLOAD: u8 = 0x1D;      // Load global variable
-pub const GSTORE: u8 = 0x1E;     // Store global variable
-pub const CLOSURE: u8 = 0x1F;    // Create closure
-pub const CALL_CLOSURE: u8 = 0x20; // Call closure
+pub const CLOSURE: u8 = 0x1D;    // Create closure
+pub const CALL_CLOSURE: u8 = 0x1E; // Call closure
+pub const LOAD_UPVALUE: u8 = 0x1F; // Load upvalue
+pub const STORE_UPVALUE: u8 = 0x20; // Store upvalue
 
-pub const MAX_INSTR: u8 = CALL_CLOSURE;
+pub const MAX_INSTR: u8 = STORE_UPVALUE;
 
 pub fn check_instruction(instruction: u8) -> bool {
     instruction <= MAX_INSTR

@@ -170,7 +170,7 @@ fn print_vm_dump(vm: &vm::VM) {
     println!("\n[Call Stack] (len={}):", vm.call_stack.len());
     for (i, frame) in vm.call_stack.iter().enumerate() {
         let vars_str: Vec<String> = frame.local_variables.iter()
-            .map(|v| v.format(&vm.heap))
+            .map(|v| v.0.format(&vm.heap))
             .collect();
         println!("  [{}] Return Addr: {}, Locals: [{}]", i, frame.return_address, vars_str.join(", "));
     }
@@ -198,7 +198,11 @@ fn print_vm_dump(vm: &vm::VM) {
                 active_count += 1;
             }
             vm::HeapObject::Closure(closure) => {
-                println!("  Heap[{}] Closure: func_addr=0x{:x}, captures={}", idx, closure.function_address, closure.captured_vars.len());
+                println!("  Heap[{}] Closure: func_addr=0x{:x}, captures={}", idx, closure.function_address, closure.upvalues.len());
+                active_count += 1;
+            }
+            _ => {
+                println!("  Heap[{}] Other: {:?}", idx, obj);
                 active_count += 1;
             }
         }

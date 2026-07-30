@@ -54,7 +54,7 @@ pub struct ExceptionHandler {
     pub stack_level: usize,    // Stack level when handler was set
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Value {
     Null,
     Integer(i64),
@@ -62,6 +62,7 @@ pub enum Value {
     Bool(bool),
     StringRef(usize), // Index into Heap
     ObjectRef(usize), // Index into Heap
+    ArrayRef(usize),  // Index into Heap
     ByteArrayRef(usize), // Index into Heap
     ClosureRef(usize), // Index into Heap (Closure object)
 }
@@ -82,6 +83,18 @@ impl Value {
                 match heap.get_string(*idx) {
                     Ok(s) => format!("\"{}\"", s),
                     Err(_) => format!("StringRef(<invalid index {}>)", idx),
+                }
+            }
+            Value::ArrayRef(idx) => {
+                match heap.get_array(*idx) {
+                    Ok(array) => {
+                        let mut parts = Vec::new();
+                        for v in array {
+                            parts.push(v.format_recursive(heap, visited));
+                        }
+                        format!("[ {} ]", parts.join(", "))
+                    }
+                    Err(_) => format!("ArrayRef(<invalid index {}>)", idx),
                 }
             }
             Value::ByteArrayRef(idx) => {
@@ -114,10 +127,41 @@ impl Value {
     }
 }
 
+// #[derive(Debug, Copy, Clone)]
+// pub enum UpValueInner {
+// }
+
 #[derive(Debug, Clone)]
-pub struct ClosureObject {
+pub enum UpValue {
+    // pub value: Cell<UpValueInner>,
+    Open {
+        frame_index: usize,
+        slot_index: usize,
+    },
+    Closed(Value),
+}
+
+impl UpValue {
+    pub fn new(frame_index: usize, slot_index: usize) -> Self {
+        UpValue::Open { frame_index, slot_index }
+    }
+
+    pub fn new_closed(v:Value) -> Self {
+        UpValue::Closed(v)
+    }
+
+    pub fn close(
+        &mut self,
+        value: Value,
+    ) {
+        *self = UpValue::Closed(value);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Closure {
     pub function_address: usize,
-    pub captured_vars: HashMap<String, Value>,
+    pub upvalues: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,8 +169,10 @@ pub enum HeapObject {
     Free,
     String(String),
     Object(HashMap<String, Value>),
+    Array(Vec<Value>),
     ByteArray(Vec<u8>),
-    Closure(ClosureObject),
+    Closure(Closure),
+    UpValue(UpValue),
 }
 
 pub struct VMHeap {
@@ -146,6 +192,10 @@ impl VMHeap {
         }
     }
 
+    pub fn alloc_upvalue(&mut self, s: UpValue) -> usize {
+        self.alloc(HeapObject::UpValue(s))
+    }
+
     pub fn alloc_string(&mut self, s: String) -> usize {
         self.alloc(HeapObject::String(s))
     }
@@ -154,14 +204,18 @@ impl VMHeap {
         self.alloc(HeapObject::Object(HashMap::new()))
     }
 
+    pub fn alloc_array(&mut self, array: Vec<Value>) -> usize {
+        self.alloc(HeapObject::Array(array))
+    }
+
     pub fn alloc_byte_array(&mut self, bytes: Vec<u8>) -> usize {
         self.alloc(HeapObject::ByteArray(bytes))
     }
 
-    pub fn alloc_closure(&mut self, function_address: usize, captured_vars: HashMap<String, Value>) -> usize {
-        self.alloc(HeapObject::Closure(ClosureObject {
+    pub fn alloc_closure(&mut self, function_address: usize, upvalues: Vec<usize>) -> usize {
+        self.alloc(HeapObject::Closure(Closure {
             function_address,
-            captured_vars,
+            upvalues,
         }))
     }
 
@@ -177,9 +231,30 @@ impl VMHeap {
         }
     }
 
-    pub fn get_string(&self, idx: usize) -> Result<&str, String> {
+    pub fn get_upvalue(&self, idx: usize) -> Result<&UpValue, String> {
         match self.objects.get(idx) {
-            Some(HeapObject::String(s)) => Ok(s.as_str()),
+            Some(HeapObject::UpValue(s)) => Ok(s),
+            _ => Err(format!("Heap index {} is not an UpValue", idx)),
+        }
+    }
+
+    pub fn get_upvalue_mut(&mut self, idx: usize) -> Result<&mut UpValue, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::UpValue(s)) => Ok(s),
+            _ => Err(format!("Heap index {} is not an UpValue", idx)),
+        }
+    }
+
+    pub fn get_string(&self, idx: usize) -> Result<&String, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::String(s)) => Ok(s),
+            _ => Err(format!("Heap index {} is not a String", idx)),
+        }
+    }
+
+    pub fn get_string_mut(&mut self, idx: usize) -> Result<&mut String, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::String(s)) => Ok(s),
             _ => Err(format!("Heap index {} is not a String", idx)),
         }
     }
@@ -198,6 +273,13 @@ impl VMHeap {
         }
     }
 
+    pub fn get_byte_array_mut(&mut self, idx: usize) -> Result<&mut Vec<u8>, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::ByteArray(bytes)) => Ok(bytes),
+            _ => Err(format!("Heap index {} is not a ByteArray", idx)),
+        }
+    }
+
     pub fn get_byte_array(&self, idx: usize) -> Result<&Vec<u8>, String> {
         match self.objects.get(idx) {
             Some(HeapObject::ByteArray(bytes)) => Ok(bytes),
@@ -205,14 +287,28 @@ impl VMHeap {
         }
     }
 
-    pub fn get_closure(&self, idx: usize) -> Result<&ClosureObject, String> {
+    pub fn get_array(&self, idx: usize) -> Result<&Vec<Value>, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::Array(array)) => Ok(array),
+            _ => Err(format!("Heap index {} is not an Array", idx)),
+        }
+    }
+
+    pub fn get_array_mut(&mut self, idx: usize) -> Result<&mut Vec<Value>, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::Array(array)) => Ok(array),
+            _ => Err(format!("Heap index {} is not an Array", idx)),
+        }
+    }
+
+    pub fn get_closure(&self, idx: usize) -> Result<&Closure, String> {
         match self.objects.get(idx) {
             Some(HeapObject::Closure(closure)) => Ok(closure),
             _ => Err(format!("Heap index {} is not a Closure", idx)),
         }
     }
 
-    pub fn get_closure_mut(&mut self, idx: usize) -> Result<&mut ClosureObject, String> {
+    pub fn get_closure_mut(&mut self, idx: usize) -> Result<&mut Closure, String> {
         match self.objects.get_mut(idx) {
             Some(HeapObject::Closure(closure)) => Ok(closure),
             _ => Err(format!("Heap index {} is not a Closure", idx)),
@@ -250,50 +346,93 @@ impl Stack {
     }
 }
 
+
 #[derive(Debug, Clone)]
 pub struct CallFrame {
+    pub closure: Value,
     pub return_address: usize,
-    pub local_variables: Vec<Value>,
+    pub local_variables: Vec<(Value, i32)>,
     pub function_name: String,  // Name of the function for debugging
-    pub captured_vars: HashMap<String, usize>,  // Maps captured var names to local variable slots
 }
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum OpCode {
-    NOP,
-    CONST,
-    LOAD,
-    STORE,
-    POP,
-    ADD,
-    SUB,
-    MUL,
-    DIV,
-    EQ,
-    LT,
-    CALL,
-    RET,
-    JZ,
-    JMP,
-    HALT,
-    DUP,
-    NEW_OBJ,
-    GET_ATTR,
-    SET_ATTR,
-    AND,
-    OR,
-    XOR,
-    NOT,
-    SHL,
-    SHR,
-    THROW,
-    TRY,
-    CATCH_POP,
-    GLOAD,
-    GSTORE,
-    CLOSURE,
-    CALL_CLOSURE,
+    NOP = 0x00,
+    CONST = 0x01,
+    LOAD = 0x02,
+    STORE = 0x03,
+    POP = 0x04,
+    ADD = 0x05,
+    SUB = 0x06,
+    MUL = 0x07,
+    DIV = 0x08,
+    EQ = 0x09,
+    LT = 0x0A,
+    CALL = 0x0B,
+    RET = 0x0C,
+    JZ = 0x0D,
+    JMP = 0x0E,
+    HALT = 0x0F,
+    DUP = 0x10,
+    NEW_OBJ = 0x11,
+    GET_ATTR = 0x12,
+    SET_ATTR = 0x13,
+    AND = 0x14,
+    OR = 0x15,
+    XOR = 0x16,
+    NOT = 0x17,
+    SHL = 0x18,
+    SHR = 0x19,
+    THROW = 0x1A,
+    TRY = 0x1B,
+    CATCH_POP = 0x1C,
+    CLOSURE = 0x1D,
+    LOAD_UPVALUE = 0x1E,
+    STORE_UPVALUE = 0x1F,
+}
+
+impl TryFrom<u8> for OpCode {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0x00 => Ok(OpCode::NOP),
+            0x01 => Ok(OpCode::CONST),
+            0x02 => Ok(OpCode::LOAD),
+            0x03 => Ok(OpCode::STORE),
+            0x04 => Ok(OpCode::POP),
+            0x05 => Ok(OpCode::ADD),
+            0x06 => Ok(OpCode::SUB),
+            0x07 => Ok(OpCode::MUL),
+            0x08 => Ok(OpCode::DIV),
+            0x09 => Ok(OpCode::EQ),
+            0x0A => Ok(OpCode::LT),
+            0x0B => Ok(OpCode::CALL),
+            0x0C => Ok(OpCode::RET),
+            0x0D => Ok(OpCode::JZ),
+            0x0E => Ok(OpCode::JMP),
+            0x0F => Ok(OpCode::HALT),
+            0x10 => Ok(OpCode::DUP),
+            0x11 => Ok(OpCode::NEW_OBJ),
+            0x12 => Ok(OpCode::GET_ATTR),
+            0x13 => Ok(OpCode::SET_ATTR),
+            0x14 => Ok(OpCode::AND),
+            0x15 => Ok(OpCode::OR),
+            0x16 => Ok(OpCode::XOR),
+            0x17 => Ok(OpCode::NOT),
+            0x18 => Ok(OpCode::SHL),
+            0x19 => Ok(OpCode::SHR),
+            0x1A => Ok(OpCode::THROW),
+            0x1B => Ok(OpCode::TRY),
+            0x1C => Ok(OpCode::CATCH_POP),
+            0x1D => Ok(OpCode::CLOSURE),
+            0x1E => Ok(OpCode::LOAD_UPVALUE),
+            0x1F => Ok(OpCode::STORE_UPVALUE),  
+            _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -315,22 +454,34 @@ pub struct VM {
     pub current_exception: Option<Exception>,
     pub stack_trace: Vec<StackFrame>,           // Call stack for debugging
     pub function_map: HashMap<usize, String>,   // IP -> function name mapping
-    pub globals: HashMap<String, Value>,        // Global variables
 }
 
 impl VM {
-    pub fn new(instructions: Vec<u8>) -> Self {
+    pub fn make_closure(&mut self, function_address: usize, upvalues: Vec<usize>) -> Value {
+        Self::make_closure0(&mut self.heap, function_address, upvalues)
+    }
+
+    pub fn make_closure0(heap:&mut VMHeap, function_address: usize, upvalues: Vec<usize>) -> Value {
+        let closure_idx = heap.alloc_closure(function_address, upvalues);
+        Value::ClosureRef(closure_idx)
+    }
+
+    pub fn new(instrucitons: Vec<u8>) -> Self {
+        let mut heap = VMHeap::new();
+        let start_ip: usize = 0;
+        let start = Self::make_closure0(&mut heap, start_ip, vec![]);
         VM {
-            instructions,
-            ip: 0,
+            instructions: instrucitons,
+            ip: start_ip,
             stack: Stack::new(),
             call_stack: vec![CallFrame {
+                closure: start,
                 return_address: 0,
                 local_variables: Vec::new(),
-                function_name: "<main>".to_string(),
-                captured_vars: HashMap::new(),
+                function_name: "<__start>".to_string(),
+                // upvalue_refs: vec![],
             }],
-            heap: VMHeap::new(),
+            heap: heap,
             halted: false,
             exit_code: 0,
             debug: false,
@@ -338,7 +489,6 @@ impl VM {
             current_exception: None,
             stack_trace: Vec::new(),
             function_map: HashMap::new(),
-            globals: HashMap::new(),
         }
     }
 
@@ -383,6 +533,15 @@ impl VM {
         Ok(self.exit_code)
     }
 
+    pub fn get_current_closure(&self) -> Result<&Closure, String> {
+        let current_frame = self.call_stack.last().ok_or("No active call frame")?;
+        let idx = match current_frame.closure {
+            Value::ClosureRef(i) => i,
+            _ => return Err("Invalid closure".to_string())
+        };
+        return self.heap.get_closure(idx);
+    }
+
     pub fn step(&mut self) -> Result<(), String> {
         if self.halted {
             return Ok(());
@@ -417,7 +576,7 @@ impl VM {
                 if idx >= current_frame.local_variables.len() {
                     return Err(format!("Local variable index {} out of bounds (len {})", idx, current_frame.local_variables.len()));
                 }
-                self.stack.push(current_frame.local_variables[idx].clone());
+                self.stack.push(current_frame.local_variables[idx].0);
             }
             OpCode::STORE => {
                 let idx = match inst.operands[0] {
@@ -428,9 +587,10 @@ impl VM {
                 let current_frame = self.call_stack.last_mut()
                     .ok_or_else(|| "No active call frame".to_string())?;
                 if idx >= current_frame.local_variables.len() {
-                    current_frame.local_variables.resize(idx + 1, Value::Null);
+                    current_frame.local_variables.resize(idx + 1, (val, -1));
+                } else {
+                    current_frame.local_variables[idx].0 = val;
                 }
-                current_frame.local_variables[idx] = val;
             }
             OpCode::POP => {
                 self.stack.pop()?;
@@ -542,6 +702,7 @@ impl VM {
                     Value::Bool(x) => x == false,
                     Value::StringRef(_) => false,
                     Value::ObjectRef(_) => false,
+                    Value::ArrayRef(_) => false,
                     Value::ByteArrayRef(_) => false,
                     Value::ClosureRef(_) => false,
                 };
@@ -550,18 +711,23 @@ impl VM {
                 }
             }
             OpCode::CALL => {
-                let addr = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for CALL address".to_string()),
+                let closure = self.stack.pop()?; // Pop the function reference
+                let addr = match closure {
+                    Value::ClosureRef(idx) => {
+                        let closure_obj = self.heap.get_closure(idx)?;
+                        closure_obj.function_address
+                    }
+                    _ => return Err(format!("CALL target must be a closure, got {:?}", closure)),
                 };
-                let num_args = match inst.operands[1] {
+
+                let num_args = match inst.operands[0] {
                     Value::Integer(i) => i as usize,
                     _ => return Err("Invalid operand for CALL args".to_string()),
                 };
 
                 let mut args = Vec::with_capacity(num_args);
                 for _ in 0..num_args {
-                    args.push(self.stack.pop()?);
+                    args.push((self.stack.pop()?, -1));
                 }
                 args.reverse();
 
@@ -569,10 +735,11 @@ impl VM {
                 let function_name = self.lookup_function(addr);
 
                 let new_frame = CallFrame {
+                    closure: closure,
                     return_address: self.ip,
                     local_variables: args,
                     function_name,
-                    captured_vars: HashMap::new(),
+                    // upvalue_refs: vec![],
                 };
                 self.call_stack.push(new_frame);
                 self.ip = addr;
@@ -582,6 +749,18 @@ impl VM {
                     self.halted = true;
                 } else {
                     let frame = self.call_stack.pop().unwrap();
+                    let mut gc_done = false;
+                    for i in frame.local_variables {
+                        if i.1 >= 0 {
+                            if !gc_done {
+                                self.collect_garbage(); // gc first, and close upvalues
+                                gc_done = true;
+                            }
+                            self.heap.get_upvalue_mut(i.1 as usize)?.close(i.0);
+
+                        }
+                    }
+
                     self.ip = frame.return_address;
                 }
             }
@@ -700,80 +879,91 @@ impl VM {
                     self.stack.push(Value::Null);
                 }
             }
-            OpCode::GLOAD => {
-                let var_name_val = inst.operands[0].clone();
-                let var_name = match var_name_val {
-                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                    _ => return Err("Invalid operand for GLOAD".to_string()),
-                };
-                let val = self.globals.get(&var_name).cloned().unwrap_or(Value::Null);
-                self.stack.push(val);
-            }
-            OpCode::GSTORE => {
-                let var_name_val = inst.operands[0].clone();
-                let var_name = match var_name_val {
-                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                    _ => return Err("Invalid operand for GSTORE".to_string()),
-                };
-                let val = self.stack.pop()?;
-                self.globals.insert(var_name, val);
-            }
             OpCode::CLOSURE => {
                 let func_addr = match inst.operands[0] {
                     Value::Integer(i) => i as usize,
                     _ => return Err("Invalid operand for CLOSURE address".to_string()),
                 };
-                let num_captures = match inst.operands[1] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for CLOSURE num_captures".to_string()),
-                };
-                
-                let mut captured_vars = HashMap::new();
-                for _ in 0..num_captures {
-                    let var_name_val = self.stack.pop()?;
-                    let var_name = match var_name_val {
-                        Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                        _ => return Err("Invalid captured variable name".to_string()),
+                let num_captures = inst.operands.len() - 1; // remaining are captures
+                let mut upvalues = vec![];
+                for i in 0..num_captures {
+                    let cap = match inst.operands[1 + i] { 
+                        Value::Integer(idx) => idx as u32,
+                        _ => return Err("Invalid closure capture".to_string())
                     };
-                    let val = self.stack.pop()?;
-                    captured_vars.insert(var_name, val);
+                    let mut idx:usize = cap as usize;
+                    let mut up = false;
+                    if cap & (1<<31) != 0 {
+                        idx = (cap & 0x7FFFFFFF) as usize;
+                        up = true;
+                    }
+                    if up {
+                        // Upvalue capture
+                        let c = self.get_current_closure()?;
+                        let i = c.upvalues.get(idx).ok_or("upvalue not found")?;
+                        // let uv = self.heap.get_upvalue(*i)?;
+                        
+                        upvalues.push(*i);
+                    } else {
+                        // Local variable capture
+                        let frame_index = self.call_stack.len() - 1;
+                        let current_frame = self.call_stack.last_mut().ok_or("No active call frame")?;
+                        let lv = current_frame.local_variables.get_mut(idx).ok_or("local variable not found")?;
+                        let ui: usize;
+                        if lv.1 >= 0 { // already captured
+                            ui = lv.1 as usize;
+                        } else {
+                            let uv = UpValue::new(frame_index, idx);
+                            ui = self.heap.alloc_upvalue(uv);
+                            lv.1 = ui as i32;
+                        }
+                        upvalues.push(ui);
+                    }
                 }
-                
-                let closure_idx = self.heap.alloc_closure(func_addr, captured_vars);
+                let closure_idx = self.heap.alloc_closure(func_addr, upvalues);
                 self.stack.push(Value::ClosureRef(closure_idx));
             }
-            OpCode::CALL_CLOSURE => {
-                let closure_val = self.stack.pop()?;
-                let closure_idx = match closure_val {
-                    Value::ClosureRef(idx) => idx,
-                    _ => return Err(format!("Cannot call non-closure: {:?}", closure_val)),
+            OpCode::LOAD_UPVALUE | OpCode::STORE_UPVALUE => {
+                let upvalue_idx = match inst.operands[0] {
+                    Value::Integer(i) => i as usize,
+                    _ => return Err("Invalid operand for LOAD_UPVALUE".to_string()),
                 };
-                
-                let closure = self.heap.get_closure(closure_idx)?;
-                let func_addr = closure.function_address;
-                let captured_vars = closure.captured_vars.clone();
-                
-                // Create mapping of captured var names to their local slots
-                let mut captured_map = HashMap::new();
-                let mut local_variables = Vec::new();
-                
-                // Add captured variables to local variables (they come after parameters in the calling convention)
-                // For now, we'll add them in order
-                let mut slot = 0;
-                for (var_name, var_value) in &captured_vars {
-                    captured_map.insert(var_name.clone(), slot);
-                    local_variables.push(var_value.clone());
-                    slot += 1;
+                let current_frame = self.call_stack.last()
+                    .ok_or_else(|| "No active call frame".to_string())?;
+                let closure = match &current_frame.closure {
+                    Value::ClosureRef(idx) => self.heap.get_closure(*idx)?,
+                    _ => return Err("Current frame does not have a closure".to_string()),
+                };
+                if upvalue_idx >= closure.upvalues.len() {
+                    return Err(format!("Upvalue index {} out of bounds", upvalue_idx));
                 }
-                
-                let new_frame = CallFrame {
-                    return_address: self.ip,
-                    local_variables,
-                    function_name: "<closure>".to_string(),
-                    captured_vars: captured_map,
+                let i = closure.upvalues[upvalue_idx];
+                let uv = self.heap.get_upvalue_mut(i)?;
+                match uv {
+                    UpValue::Open { frame_index, slot_index } => {
+                        let frame = self.call_stack.get_mut(*frame_index)
+                            .ok_or_else(|| format!("Invalid frame index {} for upvalue", *frame_index))?;
+                        if *slot_index >= frame.local_variables.len() {
+                            return Err(format!("Invalid slot index {} for upvalue", *slot_index));
+                        }
+                        if inst.opcode == OpCode::LOAD_UPVALUE {
+                            let val = frame.local_variables[*slot_index];
+                            self.stack.push(val.0);
+                        } else {
+                            let new_val = self.stack.pop()?;
+                            frame.local_variables[*slot_index].0 = new_val;
+                        }
+                        
+                    }
+                    UpValue::Closed(v) => {
+                        if inst.opcode == OpCode::LOAD_UPVALUE {
+                            self.stack.push(*v);
+                        } else {
+                            let new_val = self.stack.pop()?;
+                            uv.close(new_val);
+                        }
+                    }
                 };
-                self.call_stack.push(new_frame);
-                self.ip = func_addr;
             }
         }
 
@@ -789,42 +979,7 @@ impl VM {
         let opcode_byte = self.instructions[self.ip];
         self.ip += 1;
 
-        let opcode = match opcode_byte {
-            0x00 => OpCode::NOP,
-            0x01 => OpCode::CONST,
-            0x02 => OpCode::LOAD,
-            0x03 => OpCode::STORE,
-            0x04 => OpCode::POP,
-            0x05 => OpCode::ADD,
-            0x06 => OpCode::SUB,
-            0x07 => OpCode::MUL,
-            0x08 => OpCode::DIV,
-            0x09 => OpCode::EQ,
-            0x0A => OpCode::LT,
-            0x0B => OpCode::CALL,
-            0x0C => OpCode::RET,
-            0x0D => OpCode::JZ,
-            0x0E => OpCode::JMP,
-            0x0F => OpCode::HALT,
-            0x10 => OpCode::DUP,
-            0x11 => OpCode::NEW_OBJ,
-            0x12 => OpCode::GET_ATTR,
-            0x13 => OpCode::SET_ATTR,
-            0x14 => OpCode::AND,
-            0x15 => OpCode::OR,
-            0x16 => OpCode::XOR,
-            0x17 => OpCode::NOT,
-            0x18 => OpCode::SHL,
-            0x19 => OpCode::SHR,
-            0x1A => OpCode::THROW,
-            0x1B => OpCode::TRY,
-            0x1C => OpCode::CATCH_POP,
-            0x1D => OpCode::GLOAD,
-            0x1E => OpCode::GSTORE,
-            0x1F => OpCode::CLOSURE,
-            0x20 => OpCode::CALL_CLOSURE,
-            _ => return Err(format!("Unknown opcode byte 0x{:02x} at ip {}", opcode_byte, self.ip - 1)),
-        };
+        let opcode = OpCode::try_from(opcode_byte)?;
 
         let operands = match opcode {
             OpCode::NOP | OpCode::POP | OpCode::ADD | OpCode::SUB |
@@ -832,29 +987,23 @@ impl VM {
             OpCode::RET | OpCode::DUP | OpCode::NEW_OBJ |
             OpCode::GET_ATTR | OpCode::SET_ATTR |
             OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::NOT |
-            OpCode::SHL | OpCode::SHR | OpCode::THROW | OpCode::CATCH_POP | 
-            OpCode::CALL_CLOSURE => {
+            OpCode::SHL | OpCode::SHR | OpCode::THROW | OpCode::CATCH_POP => {
                 vec![]
-            }
-            OpCode::GLOAD | OpCode::GSTORE => {
-                let len_bytes = self.read_bytes::<4>()?;
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                if self.ip + len > self.instructions.len() {
-                    return Err(format!("String operand out of bounds: length {}", len));
-                }
-                let s_bytes = &self.instructions[self.ip..self.ip + len];
-                self.ip += len;
-                let s = std::str::from_utf8(s_bytes)
-                    .map_err(|e| format!("Invalid UTF-8 string: {}", e))?;
-                let idx = self.heap.alloc_string(s.to_string());
-                vec![Value::StringRef(idx)]
             }
             OpCode::CLOSURE => {
                 let addr_bytes = self.read_bytes::<8>()?;
                 let addr = u64::from_le_bytes(addr_bytes);
                 let num_captures_bytes = self.read_bytes::<4>()?;
                 let num_captures = u32::from_le_bytes(num_captures_bytes);
-                vec![Value::Integer(addr as i64), Value::Integer(num_captures as i64)]
+                let mut operands = vec![];
+                operands.push(Value::Integer(addr as i64));
+                // let mut upvalues: Vec<UpValue> = Vec::new();
+                for _ in 0..num_captures {
+                    let bcap = self.read_bytes::<4>()?;
+                    let cap = u32::from_le_bytes(bcap);
+                    operands.push(Value::Integer(cap as i64));
+                }
+                operands
             }
             OpCode::TRY => {
                 let addr_bytes = self.read_bytes::<8>()?;
@@ -915,11 +1064,14 @@ impl VM {
                 vec![Value::Integer(addr as i64)]
             }
             OpCode::CALL => {
-                let addr_bytes = self.read_bytes::<8>()?;
-                let addr = u64::from_le_bytes(addr_bytes);
                 let num_args_bytes = self.read_bytes::<4>()?;
                 let num_args = u32::from_le_bytes(num_args_bytes);
-                vec![Value::Integer(addr as i64), Value::Integer(num_args as i64)]
+                vec![Value::Integer(num_args as i64)]
+            }
+            OpCode::LOAD_UPVALUE | OpCode::STORE_UPVALUE => {
+                let idx_bytes = self.read_bytes::<4>()?;
+                let idx = u32::from_le_bytes(idx_bytes);
+                vec![Value::Integer(idx as i64)]
             }
         };
 
@@ -991,7 +1143,7 @@ impl VM {
         // 2. Mark roots from call stack
         for frame in &self.call_stack {
             for val in &frame.local_variables {
-                self.mark_value(val, &mut marked);
+                self.mark_value(&val.0, &mut marked);
             }
         }
 
@@ -1042,8 +1194,12 @@ impl VM {
             Value::ClosureRef(idx) => {
                 if marked.insert(*idx) {
                     if let Some(HeapObject::Closure(closure)) = self.heap.objects.get(*idx) {
-                        for val in closure.captured_vars.values() {
-                            self.mark_value(val, marked);
+                        for i in &closure.upvalues {
+                            marked.insert(*i);
+                            let uv = self.heap.get_upvalue(*i).unwrap();
+                            if let UpValue::Closed(v) = uv {
+                                self.mark_value(&v, marked);
+                            }
                         }
                     }
                 }
