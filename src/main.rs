@@ -2,6 +2,7 @@ mod instr;
 mod vm;
 mod assembler;
 mod compiler;
+mod module;
 
 use std::env;
 use std::fs;

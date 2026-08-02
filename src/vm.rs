@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use crate::module::*;
 
 /// Exception types for the VM
 #[derive(Debug, Clone, PartialEq)]
