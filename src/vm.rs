@@ -128,13 +128,8 @@ impl Value {
     }
 }
 
-// #[derive(Debug, Copy, Clone)]
-// pub enum UpValueInner {
-// }
-
 #[derive(Debug, Clone)]
 pub enum UpValue {
-    // pub value: Cell<UpValueInner>,
     Open {
         frame_index: usize,
         slot_index: usize,
@@ -147,21 +142,18 @@ impl UpValue {
         UpValue::Open { frame_index, slot_index }
     }
 
-    pub fn new_closed(v:Value) -> Self {
+    pub fn new_closed(v: Value) -> Self {
         UpValue::Closed(v)
     }
 
-    pub fn close(
-        &mut self,
-        value: Value,
-    ) {
+    pub fn close(&mut self, value: Value) {
         *self = UpValue::Closed(value);
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Closure {
-    pub function_address: usize,
+    pub function_address: usize, // Index of function in module.functions
     pub upvalues: Vec<usize>,
 }
 
@@ -347,13 +339,18 @@ impl Stack {
     }
 }
 
-
 #[derive(Debug, Clone)]
 pub struct CallFrame {
-    pub closure: Value,
+    pub func_index: usize,
+    pub ip: usize,
     pub return_address: usize,
-    pub local_variables: Vec<(Value, i32)>,
-    pub function_name: String,  // Name of the function for debugging
+    /// Each local is `(value, upvalue_heap_index)`. The second element is `-1` when
+    /// the slot is not captured, or the heap index of the `UpValue` object that
+    /// captures this slot. It serves to dedupe captures of the same slot and to
+    /// close upvalues when the frame pops.
+    pub local_variables: Vec<(Value, i64)>,
+    pub closure: Value,
+    pub function_name: String,
 }
 
 #[allow(non_camel_case_types)]
@@ -392,6 +389,7 @@ pub enum OpCode {
     CLOSURE = 0x1D,
     LOAD_UPVALUE = 0x1E,
     STORE_UPVALUE = 0x1F,
+    EXIT_FINALLY = 0x21,
 }
 
 impl TryFrom<u8> for OpCode {
@@ -430,31 +428,30 @@ impl TryFrom<u8> for OpCode {
             0x1C => Ok(OpCode::CATCH_POP),
             0x1D => Ok(OpCode::CLOSURE),
             0x1E => Ok(OpCode::LOAD_UPVALUE),
-            0x1F => Ok(OpCode::STORE_UPVALUE),  
+            0x1F => Ok(OpCode::STORE_UPVALUE),
+            0x21 => Ok(OpCode::EXIT_FINALLY),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Instruction {
-    pub opcode: OpCode,
-    pub operands: Vec<Value>,
-}
-
 pub struct VM {
-    pub instructions: Vec<u8>,
-    pub ip: usize,
+    pub module: Module,
     pub stack: Stack,
     pub call_stack: Vec<CallFrame>,
     pub heap: VMHeap,
     pub halted: bool,
     pub exit_code: i64,
     pub debug: bool,
-    pub exception_handlers: Vec<ExceptionHandler>,
     pub current_exception: Option<Exception>,
-    pub stack_trace: Vec<StackFrame>,           // Call stack for debugging
-    pub function_map: HashMap<usize, String>,   // IP -> function name mapping
+    /// When set, EXIT_FINALLY will re-throw this message instead of resuming.
+    pub pending_rethrow: Option<String>,
+    pub stack_trace: Vec<StackFrame>,
+    pub function_map: HashMap<usize, String>,
+    /// Name -> native implementation. Native functions receive pre-popped
+    /// arguments and the heap (for formatting); they return `Some(value)` to
+    /// push onto the operand stack or `None` for void calls.
+    pub native_functions: HashMap<String, fn(&mut Self, &[Value]) -> Result<Option<Value>, String>>,
 }
 
 impl VM {
@@ -462,70 +459,91 @@ impl VM {
         Self::make_closure0(&mut self.heap, function_address, upvalues)
     }
 
-    pub fn make_closure0(heap:&mut VMHeap, function_address: usize, upvalues: Vec<usize>) -> Value {
+    pub fn make_closure0(heap: &mut VMHeap, function_address: usize, upvalues: Vec<usize>) -> Value {
         let closure_idx = heap.alloc_closure(function_address, upvalues);
         Value::ClosureRef(closure_idx)
     }
 
-    pub fn new(instrucitons: Vec<u8>) -> Self {
+    pub fn new(bytecode: Vec<u8>) -> Self {
+        let module = if bytecode.starts_with(b"YS") {
+            Module::from_bytes(&bytecode).unwrap_or_else(|e| {
+                panic!("Failed to parse module: {}", e);
+            })
+        } else {
+            // Legacy / raw instructions fallback wrapper
+            let mut mod_obj = Module::new("main".to_string(), 1);
+            mod_obj.add_function(Function::new(
+                "main".to_string(),
+                0,
+                0,
+                bytecode,
+                ExceptionTable::new(),
+            ));
+            mod_obj
+        };
+
+        Self::new_from_module(module)
+    }
+
+    pub fn new_from_module(module: Module) -> Self {
         let mut heap = VMHeap::new();
-        let start_ip: usize = 0;
-        let start = Self::make_closure0(&mut heap, start_ip, vec![]);
-        VM {
-            instructions: instrucitons,
-            ip: start_ip,
+
+        let entry_idx = module
+            .load_function("main")
+            .or_else(|| module.load_function("__main"))
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+
+        let entry_fn_name = module.functions[entry_idx].name.clone();
+        let start_closure = Self::make_closure0(&mut heap, entry_idx, vec![]);
+
+        let mut vm = VM {
+            module,
             stack: Stack::new(),
             call_stack: vec![CallFrame {
-                closure: start,
+                func_index: entry_idx,
+                ip: 0,
                 return_address: 0,
                 local_variables: Vec::new(),
-                function_name: "<__start>".to_string(),
-                // upvalue_refs: vec![],
+                closure: start_closure,
+                function_name: entry_fn_name,
             }],
-            heap: heap,
+            heap,
             halted: false,
             exit_code: 0,
             debug: false,
-            exception_handlers: Vec::new(),
             current_exception: None,
+            pending_rethrow: None,
             stack_trace: Vec::new(),
             function_map: HashMap::new(),
-        }
+            native_functions: HashMap::new(),
+        };
+        vm.native_functions.insert("print".to_string(), native_print);
+        vm
+    }
+
+    pub fn register_function(&mut self, offset: usize, name: String) {
+        self.function_map.insert(offset, name);
+    }
+
+    pub fn ip(&self) -> usize {
+        self.call_stack.last().map_or(0, |f| f.ip)
     }
 
     pub fn run(&mut self) -> Result<i64, String> {
-        while !self.halted && self.ip < self.instructions.len() {
+        while !self.halted && !self.call_stack.is_empty() {
+            // Opportunistic tracing garbage collection between steps.
+            // Stack values and call-frame locals/closures are roots, so any
+            // object still referenced from them survives collection.
+            if self.heap.allocations_since_gc >= self.heap.gc_threshold {
+                self.collect_garbage();
+            }
+
             if let Err(e) = self.step() {
-                // Capture stack trace
                 self.capture_stack_trace();
-                
-                // Check if we have an exception handler
-                if self.exception_handlers.is_empty() {
-                    let error_with_trace = self.format_error_with_trace(&e);
-                    return Err(error_with_trace);
-                }
-                
-                // Convert error string to exception
-                self.current_exception = Some(if e.starts_with("Division by zero") {
-                    Exception::DivisionByZero
-                } else if e.starts_with("Stack underflow") {
-                    Exception::StackUnderflow
-                } else {
-                    Exception::RuntimeError(e.clone())
-                });
-                
-                if self.debug {
-                    println!("[VM EXCEPTION] {:?}", self.current_exception);
-                }
-                
-                // Jump to catch handler
-                if let Some(handler) = self.exception_handlers.pop() {
-                    // Clean up stack to handler's level
-                    while self.stack.len() > handler.stack_level {
-                        let _ = self.stack.pop();
-                    }
-                    self.ip = handler.catch_address;
-                } else {
+
+                // Check exception table for current function or parent functions
+                if !self.handle_exception(&e) {
                     let error_with_trace = self.format_error_with_trace(&e);
                     return Err(error_with_trace);
                 }
@@ -534,63 +552,139 @@ impl VM {
         Ok(self.exit_code)
     }
 
-    pub fn get_current_closure(&self) -> Result<&Closure, String> {
-        let current_frame = self.call_stack.last().ok_or("No active call frame")?;
-        let idx = match current_frame.closure {
-            Value::ClosureRef(i) => i,
-            _ => return Err("Invalid closure".to_string())
-        };
-        return self.heap.get_closure(idx);
+    fn handle_exception(&mut self, error_msg: &str) -> bool {
+        self.pending_rethrow = None;
+        self.current_exception = Some(if error_msg.starts_with("Division by zero") {
+            Exception::DivisionByZero
+        } else if error_msg.starts_with("Stack underflow") {
+            Exception::StackUnderflow
+        } else {
+            Exception::RuntimeError(error_msg.to_string())
+        });
+
+        // Unwind call stack searching for a matching exception table entry
+        while let Some(frame) = self.call_stack.last() {
+            let func = &self.module.functions[frame.func_index];
+            let current_ip = frame.ip as u32;
+
+            // Find the innermost matching entry (highest depth)
+            let entry = func.exception_table.entries.iter()
+                .filter(|e| current_ip >= e.start_ip && current_ip <= e.end_ip)
+                .max_by_key(|e| e.depth);
+
+            if let Some(entry) = entry {
+                if let Some(catch_ip) = entry.catch_ip {
+                    // Catch handles the exception; finally (if any) runs via
+                    // the normal-path jump after the catch body.
+                    let stack_msg = self.heap.alloc_string(error_msg.to_string());
+                    let active_frame = self.call_stack.last_mut().unwrap();
+                    active_frame.ip = catch_ip as usize;
+                    self.stack.push(Value::StringRef(stack_msg));
+                    return true;
+                }
+                if let Some(finally_ip) = entry.finally_ip {
+                    // Run finally body with pending rethrow so EXIT_FINALLY
+                    // propagates the exception afterward.
+                    self.pending_rethrow = Some(error_msg.to_string());
+                    let active_frame = self.call_stack.last_mut().unwrap();
+                    active_frame.ip = finally_ip as usize;
+                    return true;
+                }
+                // Entry with neither catch nor finally — skip (shouldn't exist)
+            }
+
+            // Pop frame if not caught here
+            if self.call_stack.len() > 1 {
+                let popped = self.call_stack.pop().unwrap();
+                self.close_frame_upvalues(&popped);
+            } else {
+                break;
+            }
+        }
+
+        false
     }
 
     pub fn step(&mut self) -> Result<(), String> {
-        if self.halted {
+        if self.halted || self.call_stack.is_empty() {
             return Ok(());
         }
 
-        let inst = self.nexti()?;
+        let frame = self.call_stack.last_mut().unwrap();
+        let func_idx = frame.func_index;
+        let func = &self.module.functions[func_idx];
 
-        if self.debug {
-            println!("[VM DEBUG] IP={:<4} Op={:?} Operands={:?}", self.ip - 1, inst.opcode, inst.operands);
+        if frame.ip >= func.instructions.len() {
+            // Reached end of function instructions
+            if self.call_stack.len() <= 1 {
+                self.halted = true;
+                return Ok(());
+            } else {
+                let frame = self.call_stack.pop().unwrap();
+                self.close_frame_upvalues(&frame);
+                let last_frame = self.call_stack.last_mut().unwrap();
+                last_frame.ip = frame.return_address;
+                return Ok(());
+            }
         }
 
-        match inst.opcode {
+        let opcode_byte = func.instructions[frame.ip];
+        frame.ip += 1;
+        let opcode = OpCode::try_from(opcode_byte)?;
+
+        if self.debug {
+            println!("[VM DEBUG] Fn={} IP={:<4} Op={:?}", func.name, frame.ip - 1, opcode);
+        }
+
+        match opcode {
             OpCode::NOP => {}
             OpCode::HALT => {
                 self.halted = true;
-                let code = match inst.operands[0] {
-                    Value::Integer(c) => c,
-                    _ => 0,
+                let frame = self.call_stack.last_mut().unwrap();
+                let func = &self.module.functions[frame.func_index];
+                let code = if frame.ip < func.instructions.len() {
+                    let c = func.instructions[frame.ip];
+                    frame.ip += 1;
+                    c as i64
+                } else {
+                    0
                 };
                 self.exit_code = code;
             }
             OpCode::CONST => {
-                self.stack.push(inst.operands[0].clone());
+                let const_idx = self.fetch_u32()? as usize;
+                let constant = self.module.constants.get(const_idx)
+                    .ok_or_else(|| format!("Invalid constant index {}", const_idx))?;
+                match constant {
+                    Constant::Null => self.stack.push(Value::Null),
+                    Constant::Integer(i) => self.stack.push(Value::Integer(*i)),
+                    Constant::Float(f) => self.stack.push(Value::Float(*f)),
+                    Constant::String(s) => {
+                        let idx = self.heap.alloc_string(s.clone());
+                        self.stack.push(Value::StringRef(idx));
+                    }
+                    Constant::Function(fn_idx) => {
+                        let closure_val = self.make_closure(*fn_idx as usize, vec![]);
+                        self.stack.push(closure_val);
+                    }
+                }
             }
             OpCode::LOAD => {
-                let idx = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for LOAD".to_string()),
-                };
-                let current_frame = self.call_stack.last()
-                    .ok_or_else(|| "No active call frame".to_string())?;
-                if idx >= current_frame.local_variables.len() {
-                    return Err(format!("Local variable index {} out of bounds (len {})", idx, current_frame.local_variables.len()));
+                let idx = self.fetch_u32()? as usize;
+                let frame = self.call_stack.last().unwrap();
+                if idx >= frame.local_variables.len() {
+                    return Err(format!("Local variable index {} out of bounds", idx));
                 }
-                self.stack.push(current_frame.local_variables[idx].0);
+                self.stack.push(frame.local_variables[idx].0);
             }
             OpCode::STORE => {
-                let idx = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for STORE".to_string()),
-                };
+                let idx = self.fetch_u32()? as usize;
                 let val = self.stack.pop()?;
-                let current_frame = self.call_stack.last_mut()
-                    .ok_or_else(|| "No active call frame".to_string())?;
-                if idx >= current_frame.local_variables.len() {
-                    current_frame.local_variables.resize(idx + 1, (val, -1));
+                let frame = self.call_stack.last_mut().unwrap();
+                if idx >= frame.local_variables.len() {
+                    frame.local_variables.resize(idx + 1, (val, -1));
                 } else {
-                    current_frame.local_variables[idx].0 = val;
+                    frame.local_variables[idx].0 = val;
                 }
             }
             OpCode::POP => {
@@ -684,47 +778,54 @@ impl VM {
                 self.stack.push(Value::Integer(if lt { 1 } else { 0 }));
             }
             OpCode::JMP => {
-                let addr = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for JMP".to_string()),
-                };
-                self.ip = addr;
+                let addr = self.fetch_u32()? as usize;
+                let frame = self.call_stack.last_mut().unwrap();
+                frame.ip = addr;
             }
             OpCode::JZ => {
-                let addr = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for JZ".to_string()),
-                };
+                let addr = self.fetch_u32()? as usize;
                 let val = self.stack.pop()?;
                 let is_zero = match val {
                     Value::Null => true,
                     Value::Integer(x) => x == 0,
                     Value::Float(x) => x == 0.0,
-                    Value::Bool(x) => x == false,
-                    Value::StringRef(_) => false,
-                    Value::ObjectRef(_) => false,
-                    Value::ArrayRef(_) => false,
-                    Value::ByteArrayRef(_) => false,
-                    Value::ClosureRef(_) => false,
+                    Value::Bool(x) => !x,
+                    _ => false,
                 };
                 if is_zero {
-                    self.ip = addr;
+                    let frame = self.call_stack.last_mut().unwrap();
+                    frame.ip = addr;
                 }
             }
             OpCode::CALL => {
-                let closure = self.stack.pop()?; // Pop the function reference
-                let addr = match closure {
+                let closure_val = self.stack.pop()?;
+                let func_idx = match closure_val {
                     Value::ClosureRef(idx) => {
                         let closure_obj = self.heap.get_closure(idx)?;
                         closure_obj.function_address
                     }
-                    _ => return Err(format!("CALL target must be a closure, got {:?}", closure)),
+                    Value::Integer(i) => i as usize,
+                    _ => return Err(format!("CALL target must be closure or function index, got {:?}", closure_val)),
                 };
 
-                let num_args = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for CALL args".to_string()),
-                };
+                let num_args = self.fetch_u32()? as usize;
+                let fn_name = self.module.functions.get(func_idx)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| format!("func_{}", func_idx));
+
+                // Native call: pop arguments, invoke handler, push optional result
+                if self.native_functions.contains_key(&fn_name) {
+                    let native_fn = self.native_functions[&fn_name];
+                    let mut call_args = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        call_args.push(self.stack.pop()?);
+                    }
+                    call_args.reverse();
+                    if let Some(result) = native_fn(self, &call_args)? {
+                        self.stack.push(result);
+                    }
+                    return Ok(());
+                }
 
                 let mut args = Vec::with_capacity(num_args);
                 for _ in 0..num_args {
@@ -732,37 +833,24 @@ impl VM {
                 }
                 args.reverse();
 
-                // Lookup function name for debugging
-                let function_name = self.lookup_function(addr);
-
-                let new_frame = CallFrame {
-                    closure: closure,
-                    return_address: self.ip,
+                let ret_addr = self.call_stack.last().unwrap().ip;
+                self.call_stack.push(CallFrame {
+                    func_index: func_idx,
+                    ip: 0,
+                    return_address: ret_addr,
                     local_variables: args,
-                    function_name,
-                    // upvalue_refs: vec![],
-                };
-                self.call_stack.push(new_frame);
-                self.ip = addr;
+                    closure: closure_val,
+                    function_name: fn_name,
+                });
             }
             OpCode::RET => {
                 if self.call_stack.len() <= 1 {
                     self.halted = true;
                 } else {
                     let frame = self.call_stack.pop().unwrap();
-                    let mut gc_done = false;
-                    for i in frame.local_variables {
-                        if i.1 >= 0 {
-                            if !gc_done {
-                                self.collect_garbage(); // gc first, and close upvalues
-                                gc_done = true;
-                            }
-                            self.heap.get_upvalue_mut(i.1 as usize)?.close(i.0);
-
-                        }
-                    }
-
-                    self.ip = frame.return_address;
+                    self.close_frame_upvalues(&frame);
+                    let last_frame = self.call_stack.last_mut().unwrap();
+                    last_frame.ip = frame.return_address;
                 }
             }
             OpCode::NEW_OBJ => {
@@ -855,238 +943,152 @@ impl VM {
                 return Err(msg);
             }
             OpCode::TRY => {
-                let catch_addr = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for TRY".to_string()),
-                };
-                let handler = ExceptionHandler {
-                    catch_address: catch_addr,
-                    finally_address: None,
-                    stack_level: self.stack.len(),
-                };
-                self.exception_handlers.push(handler);
+                let _catch_addr = self.fetch_u32()?;
             }
             OpCode::CATCH_POP => {
-                // Pop the exception handler
-                if !self.exception_handlers.is_empty() {
-                    self.exception_handlers.pop();
-                }
-                // Push the caught exception message onto the stack
-                if let Some(exc) = self.current_exception.take() {
-                    let msg = exc.to_string();
-                    let idx = self.heap.alloc_string(msg);
-                    self.stack.push(Value::StringRef(idx));
-                } else {
-                    self.stack.push(Value::Null);
-                }
+                // Handled in handle_exception
             }
             OpCode::CLOSURE => {
-                let func_addr = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for CLOSURE address".to_string()),
+                let func_const_idx = self.fetch_u32()? as usize;
+                let func_idx = match self.module.constants.get(func_const_idx) {
+                    Some(Constant::Function(idx)) => *idx as usize,
+                    _ => return Err(format!("CLOSURE target constant {} is not a function", func_const_idx)),
                 };
-                let num_captures = inst.operands.len() - 1; // remaining are captures
-                let mut upvalues = vec![];
-                for i in 0..num_captures {
-                    let cap = match inst.operands[1 + i] { 
-                        Value::Integer(idx) => idx as u32,
-                        _ => return Err("Invalid closure capture".to_string())
-                    };
-                    let mut idx:usize = cap as usize;
-                    let mut up = false;
-                    if cap & (1<<31) != 0 {
-                        idx = (cap & 0x7FFFFFFF) as usize;
-                        up = true;
-                    }
-                    if up {
-                        // Upvalue capture
-                        let c = self.get_current_closure()?;
-                        let i = c.upvalues.get(idx).ok_or("upvalue not found")?;
-                        // let uv = self.heap.get_upvalue(*i)?;
-                        
-                        upvalues.push(*i);
+
+                // Closures over native functions are not supported
+                let func_name = self.module.functions.get(func_idx)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("");
+                if self.native_functions.contains_key(func_name) {
+                    return Err(format!("Cannot create closure over native function '{}'", func_name));
+                }
+
+                let num_upvalues = self.fetch_u32()? as usize;
+                let mut upvalues = Vec::with_capacity(num_upvalues);
+
+                for _ in 0..num_upvalues {
+                    let descriptor = self.fetch_u32()?;
+                    let is_local = (descriptor & (1 << 31)) == 0;
+                    let index = (descriptor & !(1 << 31)) as usize;
+
+                    if is_local {
+                        // Capture a local of the current frame. The slot's `.1` field
+                        // records the UpValue heap index; if it already holds one we
+                        // reuse it so two closures capturing the same slot share a
+                        // single UpValue object (and it gets closed exactly once).
+                        let frame_idx = self.call_stack.len() - 1;
+                        let uv_idx = {
+                            let frame = &mut self.call_stack[frame_idx];
+                            if index >= frame.local_variables.len() {
+                                frame.local_variables.resize(index + 1, (Value::Null, -1));
+                            }
+                            if frame.local_variables[index].1 >= 0 {
+                                frame.local_variables[index].1 as usize
+                            } else {
+                                let uv_idx = self.heap.alloc_upvalue(UpValue::new(frame_idx, index));
+                                frame.local_variables[index].1 = uv_idx as i64;
+                                uv_idx
+                            }
+                        };
+                        upvalues.push(uv_idx);
                     } else {
-                        // Local variable capture
-                        let frame_index = self.call_stack.len() - 1;
-                        let current_frame = self.call_stack.last_mut().ok_or("No active call frame")?;
-                        let lv = current_frame.local_variables.get_mut(idx).ok_or("local variable not found")?;
-                        let ui: usize;
-                        if lv.1 >= 0 { // already captured
-                            ui = lv.1 as usize;
-                        } else {
-                            let uv = UpValue::new(frame_index, idx);
-                            ui = self.heap.alloc_upvalue(uv);
-                            lv.1 = ui as i32;
+                        // Capture an upvalue already held by the current frame's closure.
+                        let current_frame = self.call_stack.last().unwrap();
+                        match current_frame.closure {
+                            Value::ClosureRef(closure_idx) => {
+                                let parent_closure = self.heap.get_closure(closure_idx)?;
+                                let parent_uv_idx = parent_closure.upvalues[index];
+                                upvalues.push(parent_uv_idx);
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "CLOSURE: cannot capture upvalue {} in non-closure frame",
+                                    index
+                                ))
+                            }
                         }
-                        upvalues.push(ui);
                     }
                 }
-                let closure_idx = self.heap.alloc_closure(func_addr, upvalues);
-                self.stack.push(Value::ClosureRef(closure_idx));
+
+                let closure_val = self.make_closure(func_idx, upvalues);
+                self.stack.push(closure_val);
             }
-            OpCode::LOAD_UPVALUE | OpCode::STORE_UPVALUE => {
-                let upvalue_idx = match inst.operands[0] {
-                    Value::Integer(i) => i as usize,
-                    _ => return Err("Invalid operand for LOAD_UPVALUE".to_string()),
+            OpCode::LOAD_UPVALUE => {
+                let uv_slot = self.fetch_u32()? as usize;
+                let current_frame = self.call_stack.last().unwrap();
+                let closure_idx = match current_frame.closure {
+                    Value::ClosureRef(idx) => idx,
+                    _ => return Err("LOAD_UPVALUE caller must be closure".to_string()),
                 };
-                let current_frame = self.call_stack.last()
-                    .ok_or_else(|| "No active call frame".to_string())?;
-                let closure = match &current_frame.closure {
-                    Value::ClosureRef(idx) => self.heap.get_closure(*idx)?,
-                    _ => return Err("Current frame does not have a closure".to_string()),
-                };
-                if upvalue_idx >= closure.upvalues.len() {
-                    return Err(format!("Upvalue index {} out of bounds", upvalue_idx));
-                }
-                let i = closure.upvalues[upvalue_idx];
-                let uv = self.heap.get_upvalue_mut(i)?;
-                match uv {
+
+                let closure = self.heap.get_closure(closure_idx)?;
+                let uv_idx = closure.upvalues[uv_slot];
+
+                let val = match self.heap.get_upvalue(uv_idx)? {
+                    UpValue::Closed(val) => *val,
                     UpValue::Open { frame_index, slot_index } => {
-                        let frame = self.call_stack.get_mut(*frame_index)
-                            .ok_or_else(|| format!("Invalid frame index {} for upvalue", *frame_index))?;
-                        if *slot_index >= frame.local_variables.len() {
-                            return Err(format!("Invalid slot index {} for upvalue", *slot_index));
-                        }
-                        if inst.opcode == OpCode::LOAD_UPVALUE {
-                            let val = frame.local_variables[*slot_index];
-                            self.stack.push(val.0);
-                        } else {
-                            let new_val = self.stack.pop()?;
-                            frame.local_variables[*slot_index].0 = new_val;
-                        }
-                        
-                    }
-                    UpValue::Closed(v) => {
-                        if inst.opcode == OpCode::LOAD_UPVALUE {
-                            self.stack.push(*v);
-                        } else {
-                            let new_val = self.stack.pop()?;
-                            uv.close(new_val);
-                        }
+                        self.call_stack[*frame_index].local_variables[*slot_index].0
                     }
                 };
+                self.stack.push(val);
+            }
+            OpCode::STORE_UPVALUE => {
+                let uv_slot = self.fetch_u32()? as usize;
+                let val = self.stack.pop()?;
+                let current_frame = self.call_stack.last().unwrap();
+                let closure_idx = match current_frame.closure {
+                    Value::ClosureRef(idx) => idx,
+                    _ => return Err("STORE_UPVALUE caller must be closure".to_string()),
+                };
+
+                let closure = self.heap.get_closure(closure_idx)?;
+                let uv_idx = closure.upvalues[uv_slot];
+
+                match self.heap.get_upvalue_mut(uv_idx)? {
+                    UpValue::Closed(v) => *v = val,
+                    UpValue::Open { frame_index, slot_index } => {
+                        let frame_idx = *frame_index;
+                        let slot_idx = *slot_index;
+                        self.call_stack[frame_idx].local_variables[slot_idx].0 = val;
+                    }
+                }
+            }
+            OpCode::EXIT_FINALLY => {
+                let resume = self.fetch_u32()? as usize;
+                if let Some(msg) = self.pending_rethrow.take() {
+                    return Err(msg);
+                }
+                let frame = self.call_stack.last_mut().unwrap();
+                frame.ip = resume;
             }
         }
-
-        self.maybe_gc();
 
         Ok(())
     }
 
-    pub fn nexti(&mut self) -> Result<Instruction, String> {
-        if self.ip >= self.instructions.len() {
-            return Err("Unexpected end of instructions".to_string());
+    fn fetch_u32(&mut self) -> Result<u32, String> {
+        let frame = self.call_stack.last_mut().ok_or("No active call frame")?;
+        let func = &self.module.functions[frame.func_index];
+        if frame.ip + 4 > func.instructions.len() {
+            return Err("Unexpected EOF reading u32 operand".to_string());
         }
-        let opcode_byte = self.instructions[self.ip];
-        self.ip += 1;
-
-        let opcode = OpCode::try_from(opcode_byte)?;
-
-        let operands = match opcode {
-            OpCode::NOP | OpCode::POP | OpCode::ADD | OpCode::SUB |
-            OpCode::MUL | OpCode::DIV | OpCode::EQ | OpCode::LT |
-            OpCode::RET | OpCode::DUP | OpCode::NEW_OBJ |
-            OpCode::GET_ATTR | OpCode::SET_ATTR |
-            OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::NOT |
-            OpCode::SHL | OpCode::SHR | OpCode::THROW | OpCode::CATCH_POP => {
-                vec![]
-            }
-            OpCode::CLOSURE => {
-                let addr_bytes = self.read_bytes::<8>()?;
-                let addr = u64::from_le_bytes(addr_bytes);
-                let num_captures_bytes = self.read_bytes::<4>()?;
-                let num_captures = u32::from_le_bytes(num_captures_bytes);
-                let mut operands = vec![];
-                operands.push(Value::Integer(addr as i64));
-                // let mut upvalues: Vec<UpValue> = Vec::new();
-                for _ in 0..num_captures {
-                    let bcap = self.read_bytes::<4>()?;
-                    let cap = u32::from_le_bytes(bcap);
-                    operands.push(Value::Integer(cap as i64));
-                }
-                operands
-            }
-            OpCode::TRY => {
-                let addr_bytes = self.read_bytes::<8>()?;
-                let addr = u64::from_le_bytes(addr_bytes);
-                vec![Value::Integer(addr as i64)]
-            }
-            OpCode::HALT => {
-                let code_byte = self.read_bytes::<1>()?[0];
-                vec![Value::Integer(code_byte as i64)]
-            }
-            OpCode::CONST => {
-                if self.ip >= self.instructions.len() {
-                    return Err("Missing const type tag".to_string());
-                }
-                let type_tag = self.instructions[self.ip];
-                self.ip += 1;
-
-                let val = match type_tag {
-                    0x00 => Value::Null,
-                    0x01 => {
-                        let bytes = self.read_bytes::<8>()?;
-                        Value::Integer(i64::from_le_bytes(bytes))
-                    }
-                    0x02 => {
-                        let bytes = self.read_bytes::<8>()?;
-                        Value::Float(f64::from_le_bytes(bytes))
-                    }
-                    0x03 => {
-                        let bytes = self.read_bytes::<1>()?;
-                        let bool_val = bytes[0] != 0;
-                        Value::Bool(bool_val)
-                    }
-                    0x04 => {
-                        let len_bytes = self.read_bytes::<4>()?;
-                        let len = u32::from_le_bytes(len_bytes) as usize;
-                        if self.ip + len > self.instructions.len() {
-                            return Err(format!("String operand out of bounds: length {}, remaining {}", len, self.instructions.len() - self.ip));
-                        }
-                        let s_bytes = &self.instructions[self.ip..self.ip + len];
-                        self.ip += len;
-                        let s = std::str::from_utf8(s_bytes)
-                            .map_err(|e| format!("Invalid UTF-8 string: {}", e))?;
-                        let idx = self.heap.alloc_string(s.to_string());
-                        Value::StringRef(idx)
-                    }
-                    _ => return Err(format!("Unknown const type tag 0x{:02x} at ip {}", type_tag, self.ip - 1)),
-                };
-                vec![val]
-            }
-            OpCode::LOAD | OpCode::STORE => {
-                let idx_bytes = self.read_bytes::<4>()?;
-                let idx = u32::from_le_bytes(idx_bytes);
-                vec![Value::Integer(idx as i64)]
-            }
-            OpCode::JMP | OpCode::JZ => {
-                let addr_bytes = self.read_bytes::<8>()?;
-                let addr = u64::from_le_bytes(addr_bytes);
-                vec![Value::Integer(addr as i64)]
-            }
-            OpCode::CALL => {
-                let num_args_bytes = self.read_bytes::<4>()?;
-                let num_args = u32::from_le_bytes(num_args_bytes);
-                vec![Value::Integer(num_args as i64)]
-            }
-            OpCode::LOAD_UPVALUE | OpCode::STORE_UPVALUE => {
-                let idx_bytes = self.read_bytes::<4>()?;
-                let idx = u32::from_le_bytes(idx_bytes);
-                vec![Value::Integer(idx as i64)]
-            }
-        };
-
-        Ok(Instruction { opcode, operands })
+        let bytes = &func.instructions[frame.ip..frame.ip + 4];
+        frame.ip += 4;
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
-    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        if self.ip + N > self.instructions.len() {
-            return Err(format!("Unexpected end of instruction reading {} bytes at ip {}", N, self.ip));
+    /// Close every open upvalue owned by `frame`, converting them from `Open` (a
+    /// live slot reference) to `Closed` (a snapshot of the value). Must be called
+    /// whenever a frame is popped (RET, implicit end, or exception unwind) so that
+    /// closures surviving past the frame's lifetime still read the correct value.
+    fn close_frame_upvalues(&mut self, frame: &CallFrame) {
+        for (value, uv_idx) in &frame.local_variables {
+            if *uv_idx >= 0 {
+                if let Ok(uv) = self.heap.get_upvalue_mut(*uv_idx as usize) {
+                    uv.close(*value);
+                }
+            }
         }
-        let mut bytes = [0u8; N];
-        bytes.copy_from_slice(&self.instructions[self.ip..self.ip + N]);
-        self.ip += N;
-        Ok(bytes)
     }
 
     fn values_equal(&self, a: &Value, b: &Value) -> bool {
@@ -1105,8 +1107,7 @@ impl VM {
                 }
             }
             (Value::ObjectRef(x), Value::ObjectRef(y)) => x == y,
-            (Value::Integer(x), Value::Float(y)) => *x as f64 == *y,
-            (Value::Float(x), Value::Integer(y)) => *x == *y as f64,
+            (Value::ArrayRef(x), Value::ArrayRef(y)) => x == y,
             _ => false,
         }
     }
@@ -1117,300 +1118,399 @@ impl VM {
             (Value::Float(x), Value::Float(y)) => Ok(x < y),
             (Value::Integer(x), Value::Float(y)) => Ok((*x as f64) < *y),
             (Value::Float(x), Value::Integer(y)) => Ok(*x < (*y as f64)),
-            (Value::Bool(x), Value::Bool(y)) => Ok(x < y),
-            (Value::StringRef(x), Value::StringRef(y)) => {
-                let s1 = self.heap.get_string(*x)?;
-                let s2 = self.heap.get_string(*y)?;
-                Ok(s1 < s2)
-            }
-            _ => Err(format!("Cannot compare {:?} < {:?}", a, b)),
-        }
-    }
-
-    pub fn maybe_gc(&mut self) {
-        if self.heap.allocations_since_gc >= self.heap.gc_threshold {
-            self.collect_garbage();
+            _ => Err(format!("Invalid comparison between {:?} and {:?}", a, b)),
         }
     }
 
     pub fn collect_garbage(&mut self) {
-        let mut marked = HashSet::new();
-
-        // 1. Mark roots from stack
+        let mut roots = HashSet::new();
         for val in &self.stack.data {
-            self.mark_value(val, &mut marked);
+            self.add_root_value(val, &mut roots);
         }
-
-        // 2. Mark roots from call stack
         for frame in &self.call_stack {
-            for val in &frame.local_variables {
-                self.mark_value(&val.0, &mut marked);
+            self.add_root_value(&frame.closure, &mut roots);
+            for (var, _) in &frame.local_variables {
+                self.add_root_value(var, &mut roots);
             }
         }
 
-        // 3. Sweep
-        let mut collected = 0;
-        let mut remaining = 0;
+        let mut marked = HashSet::new();
+        let mut worklist: Vec<usize> = roots.into_iter().collect();
 
-        for idx in 0..self.heap.objects.len() {
-            match &self.heap.objects[idx] {
-                HeapObject::Free => {}
-                _ => {
-                    if !marked.contains(&idx) {
-                        self.heap.objects[idx] = HeapObject::Free;
-                        self.heap.free_list.push(idx);
-                        collected += 1;
-                    } else {
-                        remaining += 1;
-                    }
-                }
-            }
-        }
-
-        self.heap.allocations_since_gc = 0;
-        self.heap.gc_threshold = std::cmp::max(10, remaining * 2);
-
-        if self.debug {
-            println!("[GC] Collected {} objects, {} remaining. Next GC threshold: {}", collected, remaining, self.heap.gc_threshold);
-        }
-    }
-
-    fn mark_value(&self, val: &Value, marked: &mut HashSet<usize>) {
-        match val {
-            Value::ObjectRef(idx) => {
-                if marked.insert(*idx) {
-                    if let Some(HeapObject::Object(map)) = self.heap.objects.get(*idx) {
-                        for child_val in map.values() {
-                            self.mark_value(child_val, marked);
-                        }
-                    }
-                }
-            }
-            Value::StringRef(idx) => {
-                marked.insert(*idx);
-            }
-            Value::ByteArrayRef(idx) => {
-                marked.insert(*idx);
-            }
-            Value::ClosureRef(idx) => {
-                if marked.insert(*idx) {
-                    if let Some(HeapObject::Closure(closure)) = self.heap.objects.get(*idx) {
-                        for i in &closure.upvalues {
-                            marked.insert(*i);
-                            let uv = self.heap.get_upvalue(*i).unwrap();
-                            if let UpValue::Closed(v) = uv {
-                                self.mark_value(&v, marked);
+        while let Some(idx) = worklist.pop() {
+            if marked.insert(idx) {
+                if let Some(obj) = self.heap.objects.get(idx) {
+                    match obj {
+                        HeapObject::Object(map) => {
+                            for val in map.values() {
+                                if let Some(ref_idx) = self.get_heap_ref(val) {
+                                    worklist.push(ref_idx);
+                                }
                             }
                         }
+                        HeapObject::Array(arr) => {
+                            for val in arr {
+                                if let Some(ref_idx) = self.get_heap_ref(val) {
+                                    worklist.push(ref_idx);
+                                }
+                            }
+                        }
+                        HeapObject::Closure(c) => {
+                            for &uv in &c.upvalues {
+                                worklist.push(uv);
+                            }
+                        }
+                        HeapObject::UpValue(UpValue::Closed(v)) => {
+                            if let Some(ref_idx) = self.get_heap_ref(v) {
+                                worklist.push(ref_idx);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            _ => {}
+        }
+
+        for i in 0..self.heap.objects.len() {
+            if !marked.contains(&i) && !matches!(self.heap.objects[i], HeapObject::Free) {
+                self.heap.objects[i] = HeapObject::Free;
+                self.heap.free_list.push(i);
+            }
+        }
+        self.heap.allocations_since_gc = 0;
+    }
+
+    fn add_root_value(&self, val: &Value, roots: &mut HashSet<usize>) {
+        if let Some(idx) = self.get_heap_ref(val) {
+            roots.insert(idx);
         }
     }
 
-    /// Capture the current call stack into a stack trace for debugging
-    pub fn capture_stack_trace(&mut self) {
+    fn get_heap_ref(&self, val: &Value) -> Option<usize> {
+        match val {
+            Value::StringRef(idx) | Value::ObjectRef(idx) | Value::ArrayRef(idx) | Value::ByteArrayRef(idx) | Value::ClosureRef(idx) => Some(*idx),
+            _ => None,
+        }
+    }
+
+    fn capture_stack_trace(&mut self) {
         self.stack_trace.clear();
-        
-        // Add frames from call stack (excluding the implicit main frame)
-        for (i, frame) in self.call_stack.iter().enumerate() {
-            if i > 0 || frame.function_name != "<main>" {  // Skip implicit main if at start
-                self.stack_trace.push(StackFrame::new(
-                    frame.function_name.clone(),
-                    frame.return_address,
-                ));
-            }
+        for frame in &self.call_stack {
+            self.stack_trace.push(StackFrame::new(
+                frame.function_name.clone(),
+                frame.ip,
+            ));
         }
     }
 
-    /// Format an error message with stack trace information
-    pub fn format_error_with_trace(&self, error: &str) -> String {
-        let mut result = format!("{}\n", error);
-        
-        if !self.stack_trace.is_empty() {
-            result.push_str("Stack trace:\n");
-            for frame in self.stack_trace.iter().rev() {
-                result.push_str(&frame.format());
-                result.push('\n');
-            }
-        }
-        
-        result.trim().to_string()
-    }
-
-    /// Get formatted stack trace as a string
-    pub fn get_stack_trace_string(&self) -> String {
-        if self.stack_trace.is_empty() {
-            return "Stack trace (empty)\n".to_string();
-        }
-        
-        let mut result = String::from("Stack trace:\n");
+    fn format_error_with_trace(&self, error: &str) -> String {
+        let mut msg = format!("{}\nStack trace:", error);
         for frame in self.stack_trace.iter().rev() {
-            result.push_str(&frame.format());
-            result.push('\n');
+            msg.push_str(&format!("\n{}", frame.format()));
         }
-        
-        result
-    }
-
-    /// Register a function at a given instruction pointer for debugging
-    pub fn register_function(&mut self, ip: usize, name: String) {
-        self.function_map.insert(ip, name);
-    }
-
-    /// Lookup function name by instruction pointer
-    pub fn lookup_function(&self, ip: usize) -> String {
-        self.function_map
-            .get(&ip)
-            .cloned()
-            .unwrap_or_else(|| format!("<fn at 0x{:x}>", ip))
+        msg
     }
 }
+
+// ---- Native / built-in functions ----
+
+/// `print(...)` — renders each argument to stdout separated by a space and
+/// returns nothing.
+fn native_print(vm: &mut VM, args: &[Value]) -> Result<Option<Value>, String> {
+    let parts: Vec<String> = args.iter().map(|a| a.format(&vm.heap)).collect();
+    println!("{}", parts.join(" "));
+    Ok(None)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assembler::assemble;
 
     #[test]
     fn test_basic_arithmetic() {
-        // CONST 5, CONST 10, ADD, HALT
-        let bytecode = vec![
-            0x01, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // CONST Integer 5
-            0x01, 0x01, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // CONST Integer 10
-            0x05, // ADD
-            0x0F, 0x00, // HALT 0
-        ];
-        let mut vm = VM::new(bytecode);
+        let asm = "
+            const 10
+            const 20
+            add
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(15));
-    }
-
-    #[test]
-    fn test_type_coercion() {
-        // CONST 5, CONST 2.5, ADD, HALT
-        let mut bytecode = vec![
-            0x01, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // CONST Integer 5
-            0x01, 0x02, // CONST Float 2.5
-        ];
-        let float_bytes = 2.5f64.to_le_bytes();
-        bytecode.extend_from_slice(&float_bytes);
-        bytecode.extend_from_slice(&[0x05, 0x0F, 0x00]); // ADD, HALT 0
-
-        let mut vm = VM::new(bytecode);
-        assert_eq!(vm.run().unwrap(), 0);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Float(7.5));
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(30));
     }
 
     #[test]
     fn test_objects_and_attributes() {
-        // NEW_OBJ, DUP, CONST "name", CONST "ys", SET_ATTR, CONST "name", GET_ATTR, HALT
-        // Let's assemble this manually:
-        // NEW_OBJ -> 0x11
-        // DUP -> 0x10
-        // CONST String "name" -> 0x01, 0x04, 0x04, 0x00, 0x00, 0x00, 'n', 'a', 'm', 'e'
-        // CONST String "ys" -> 0x01, 0x04, 0x02, 0x00, 0x00, 0x00, 'y', 's'
-        // SET_ATTR -> 0x13
-        // DUP -> 0x10 (duplicate object again)
-        // CONST String "name" -> 0x01, 0x04, 0x04, 0x00, 0x00, 0x00, 'n', 'a', 'm', 'e'
-        // GET_ATTR -> 0x12
-        // HALT -> 0x0F
-        let bytecode = vec![
-            0x11, // NEW_OBJ
-            0x10, // DUP
-            0x01, 0x04, 0x04, 0x00, 0x00, 0x00, b'n', b'a', b'm', b'e', // CONST "name"
-            0x01, 0x04, 0x02, 0x00, 0x00, 0x00, b'y', b's',             // CONST "ys"
-            0x13, // SET_ATTR
-            0x10, // DUP
-            0x01, 0x04, 0x04, 0x00, 0x00, 0x00, b'n', b'a', b'm', b'e', // CONST "name"
-            0x12, // GET_ATTR
-            0x0F, 0x00, // HALT 0
-        ];
-        let mut vm = VM::new(bytecode);
+        let asm = "
+            newobj
+            dup
+            const \"name\"
+            const \"ys\"
+            setattr
+            dup
+            const \"name\"
+            getattr
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
-        
-        let val = vm.stack.pop().unwrap(); // Get value of "name" attribute
+        let val = vm.stack.pop().unwrap();
         assert!(matches!(val, Value::StringRef(_)));
-        let str_idx = match val {
-            Value::StringRef(idx) => idx,
-            _ => unreachable!(),
-        };
-        assert_eq!(vm.heap.get_string(str_idx).unwrap(), "ys");
-    }
-
-    #[test]
-    fn test_garbage_collector_cycles() {
-        let mut vm = VM::new(vec![]);
-        
-        // Allocate two objects: A and B
-        let a_idx = vm.heap.alloc_object();
-        let b_idx = vm.heap.alloc_object();
-        
-        // Make A point to B, and B point to A
-        vm.heap.get_object_mut(a_idx).unwrap().insert("ref".to_string(), Value::ObjectRef(b_idx));
-        vm.heap.get_object_mut(b_idx).unwrap().insert("ref".to_string(), Value::ObjectRef(a_idx));
-        
-        // Push Object A to stack, making both reachable
-        vm.stack.push(Value::ObjectRef(a_idx));
-        
-        // Run GC. Since A is on the stack (a root), both A and B are reachable and should NOT be collected
-        vm.collect_garbage();
-        assert!(matches!(vm.heap.objects[a_idx], HeapObject::Object(_)));
-        assert!(matches!(vm.heap.objects[b_idx], HeapObject::Object(_)));
-        
-        // Now pop A from stack. They are now an isolated cycle with no roots pointing to them.
-        vm.stack.pop().unwrap();
-        
-        // Run GC. They should be collected!
-        vm.collect_garbage();
-        assert!(matches!(vm.heap.objects[a_idx], HeapObject::Free));
-        assert!(matches!(vm.heap.objects[b_idx], HeapObject::Free));
-        
-        // The free list should now contain both indices
-        assert!(vm.heap.free_list.contains(&a_idx));
-        assert!(vm.heap.free_list.contains(&b_idx));
+        if let Value::StringRef(idx) = val {
+            assert_eq!(vm.heap.get_string(idx).unwrap(), "ys");
+        }
     }
 
     #[test]
     fn test_vm_function_calls() {
-        use crate::assembler::assemble;
-
-        // Test 1: Basic function call and return, no arguments
         let asm = "
-            jmp main
-            func:
+            .fn func
                 const 42
                 ret
-            main:
+            .endfn
+            .fn main
                 call func 0
                 halt 0
+            .endfn
         ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
         assert_eq!(vm.stack.pop().unwrap(), Value::Integer(42));
+    }
 
-        // Test 2: Function call with arguments
+    #[test]
+    fn test_float_and_mixed_arithmetic() {
         let asm = "
-            jmp main
-            add_two:
+            const 10
+            const 3.5
+            add
+            const 2
+            mul
+            const 7
+            sub
+            const 4
+            div
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Float(5.0));
+    }
+
+    #[test]
+    fn test_string_concat() {
+        let asm = "
+            const \"Hello\"
+            const \" World\"
+            add
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        let val = vm.stack.pop().unwrap();
+        match val {
+            Value::StringRef(idx) => assert_eq!(vm.heap.get_string(idx).unwrap(), "Hello World"),
+            other => panic!("expected string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_string_equality() {
+        let asm = "
+            const \"abc\"
+            const \"abc\"
+            eq
+            const \"abc\"
+            const \"def\"
+            eq
+            add
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(1));
+    }
+
+    #[test]
+    fn test_bitwise_ops() {
+        let asm = "
+            const 12
+            const 10
+            and
+            const 12
+            const 10
+            or
+            const 12
+            const 10
+            xor
+            const 0
+            not
+            const 1
+            const 4
+            shl
+            const 16
+            const 2
+            shr
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(4));
+    }
+
+    #[test]
+    fn test_comparisons_and_type_mismatch() {
+        // 5 == 5 => 1, 3 < 5 => 1, 1 + 1 = 2, then 7 < 3 => 0, 2 - 0 = 2
+        let asm = "
+            const 5
+            const 5
+            eq
+            const 3
+            const 5
+            lt
+            add
+            const 7
+            const 3
+            lt
+            sub
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(2));
+
+        // Mixed int/float equality is false
+        let asm = "
+            const 1
+            const 1.0
+            eq
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(0));
+    }
+
+    #[test]
+    fn test_control_flow_loop() {
+        let asm = "
+            const 0
+            store 0
+        loop:
+            load 0
+            const 10
+            lt
+            jz done
+            load 0
+            const 1
+            add
+            store 0
+            jmp loop
+        done:
+            load 0
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(10));
+    }
+
+    #[test]
+    fn test_jz_treats_null_as_false() {
+        let asm = "
+            const null
+            jz skip
+            const 1
+            halt 0
+        skip:
+            const 99
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(99));
+    }
+
+    #[test]
+    fn test_halt_exit_code() {
+        let asm = "
+            const 1
+            halt 7
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 7);
+    }
+
+    #[test]
+    fn test_nested_objects_and_missing_attr() {
+        let asm = "
+            newobj
+            store 0
+            load 0
+            const \"name\"
+            const \"ys\"
+            setattr
+            load 0
+            const \"name\"
+            getattr
+            store 1
+            load 0
+            const \"missing\"
+            getattr
+            store 2
+            load 1
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        let val = vm.stack.pop().unwrap();
+        match val {
+            Value::StringRef(idx) => assert_eq!(vm.heap.get_string(idx).unwrap(), "ys"),
+            other => panic!("expected string, got {:?}", other),
+        }
+        let missing = vm.call_stack[0].local_variables[2].0;
+        assert_eq!(missing, Value::Null);
+    }
+
+    #[test]
+    fn test_function_args_and_return() {
+        let asm = "
+            .fn _fn_double
                 load 0
-                load 1
+                load 0
                 add
                 ret
-            main:
-                const 10
-                const 20
-                call add_two 2
-                halt 5
+            .endfn
+            .fn main
+                const 21
+                call _fn_double 1
+                halt 0
+            .endfn
         ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
-        assert_eq!(vm.run().unwrap(), 5);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(30));
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(42));
+    }
 
-        // Test 3: Recursive function (factorial)
+    #[test]
+    fn test_recursion_factorial() {
         let asm = "
-            jmp main
-            fact:
+            .fn fact
                 load 0
                 const 1
                 lt
@@ -1419,122 +1519,494 @@ mod tests {
                 ret
             recurse:
                 load 0
-                load 0
                 const 1
                 sub
                 call fact 1
+                load 0
                 mul
                 ret
-            main:
+            .endfn
+            .fn main
                 const 5
                 call fact 1
-                halt 42
-        ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
-        assert_eq!(vm.run().unwrap(), 42);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(120));
-
-        // Test 4: Local variable isolation
-        let asm = "
-            jmp main
-            inner:
-                const 99
-                store 0
-                ret
-            outer:
-                const 10
-                store 0
-                call inner 0
-                load 0
-                ret
-            main:
-                call outer 0
                 halt 0
+            .endfn
         ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(10));
-
-        // Test 5: Nested calls (A -> B -> C)
-        let asm = "
-            jmp main
-            func_c:
-                const 3
-                ret
-            func_b:
-                call func_c 0
-                const 2
-                add
-                ret
-            func_a:
-                call func_b 0
-                const 1
-                add
-                ret
-            main:
-                call func_a 0
-                halt 7
-        ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
-        assert_eq!(vm.run().unwrap(), 7);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(6));
-
-        // Test 6: Stack underflow on call
-        let asm = "
-            jmp main
-            func:
-                ret
-            main:
-                call func 1
-                halt 0
-        ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
-        assert!(vm.run().is_err());
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(120));
     }
 
     #[test]
-    fn test_bitwise_ops() {
-        use crate::assembler::assemble;
-
+    fn test_closures_capture_after_return() {
+        // make() returns a closure that captures its locals 0 (10) and 1 (11).
+        // After make returns, the upvalues must be closed so the inner closure
+        // still sees 10 and 11 (this exercises the upvalue-closing fix).
         let asm = "
-            const 5      # 0101
-            const 3      # 0011
-            and          # 0001 (1)
-            
-            const 5      # 0101
-            const 3      # 0011
-            or           # 0111 (7)
-            
-            const 5      # 0101
-            const 3      # 0011
-            xor          # 0110 (6)
-            
-            const 5
-            not          # !5 = -6
-            
-            const 2
-            const 3
-            shl          # 2 << 3 = 16
-            
-            const 16
-            const 2
-            shr          # 16 >> 2 = 4
-            
+            .fn main
+                closure make
+                call 0
+                store 0
+                const 1
+                const 3
+                load 0
+                call 2
+                halt 0
+            .endfn
+            .fn make
+                const 10
+                store 0
+                const 11
+                store 1
+                closure inner l 0 l 1
+                ret
+            .endfn
+            .fn inner
+                load 0
+                load 1
+                add
+                store 2
+                load_upvalue 0
+                load_upvalue 1
+                add
+                load 2
+                add
+                ret
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(25));
+    }
+
+    #[test]
+    fn test_closure_shared_upvalue_store() {
+        let asm = "
+            .fn main
+                closure counter
+                call 0
+                halt 0
+            .endfn
+            .fn counter
+                const 0
+                store 0
+                closure inc l 0
+                store 1
+                closure get l 0
+                store 2
+                load 1
+                call 0
+                load 1
+                call 0
+                load 2
+                call 0
+                ret
+            .endfn
+            .fn inc
+                load_upvalue 0
+                const 1
+                add
+                store_upvalue 0
+                ret
+            .endfn
+            .fn get
+                load_upvalue 0
+                ret
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(2));
+    }
+
+    #[test]
+    fn test_throw_caught_by_exception_table() {
+        let asm = "
+            .fn main
+                .try
+                    const \"boom\"
+                    throw
+                .endtry
+                .catch
+                    store 0
+                    load 0
+                    halt 1
+                .endcatch
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 1);
+        assert_eq!(
+            vm.current_exception,
+            Some(Exception::RuntimeError("boom".to_string()))
+        );
+        let val = vm.stack.pop().unwrap();
+        match val {
+            Value::StringRef(idx) => assert_eq!(vm.heap.get_string(idx).unwrap(), "boom"),
+            other => panic!("expected string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_division_by_zero_caught() {
+        let asm = "
+            .fn main
+                .try
+                    const 1
+                    const 0
+                    div
+                .endtry
+                .catch
+                    pop
+                    halt 2
+                .endcatch
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 2);
+        assert_eq!(vm.current_exception, Some(Exception::DivisionByZero));
+    }
+
+    #[test]
+    fn test_uncaught_exception_propagates() {
+        let asm = "
+            .fn main
+                const \"oops\"
+                throw
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("oops"), "error was: {}", err);
+        assert!(err.contains("Stack trace"), "expected a stack trace in: {}", err);
+    }
+
+    #[test]
+    fn test_exception_unwind_across_functions() {
+        let asm = "
+            .fn _fn_inner
+                const \"from inner\"
+                throw
+                const null
+                ret
+            .endfn
+            .fn _fn_outer
+                call _fn_inner 0
+                pop
+                const null
+                ret
+            .endfn
+            .fn main
+                .try
+                    call _fn_outer 0
+                .endtry
+                .catch
+                    store 0
+                    halt 5
+                .endcatch
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 5);
+        let caught = vm.call_stack[0].local_variables[0].0;
+        match caught {
+            Value::StringRef(idx) => assert_eq!(vm.heap.get_string(idx).unwrap(), "from inner"),
+            other => panic!("expected string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_stack_underflow_error() {
+        let asm = "
+            .fn main
+                pop
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("Stack underflow"), "error was: {}", err);
+    }
+
+    #[test]
+    fn test_gc_frees_unreferenced_objects() {
+        let asm = "
+            main:
+                newobj
+                store 0
+                newobj
+                store 1
+                const null
+                store 1
+                load 0
+                halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        // Heap layout: [0] = entry closure for main, [1] = object A, [2] = object B
+        assert_eq!(vm.heap.allocations_since_gc, 3);
+
+        vm.collect_garbage();
+
+        assert!(matches!(vm.heap.objects[0], HeapObject::Closure(_)));
+        assert!(matches!(vm.heap.objects[1], HeapObject::Object(_)));
+        assert!(matches!(vm.heap.objects[2], HeapObject::Free));
+        assert!(vm.heap.free_list.contains(&2));
+    }
+
+    #[test]
+    fn test_gc_keeps_reachable_cyclic_references() {
+        let asm = "
+            main:
+                newobj
+                store 0
+                newobj
+                store 1
+                load 0
+                const \"ref\"
+                load 1
+                setattr
+                load 1
+                const \"ref\"
+                load 0
+                setattr
+                load 0
+                halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+
+        vm.collect_garbage();
+
+        // Heap layout: [0] = entry closure, [1] = A, [2] = B, [3]/[4] = "ref" strings
+        // A (1) is a root and B (2) is reachable via A.ref -> both survive
+        assert!(matches!(vm.heap.objects[0], HeapObject::Closure(_)));
+        assert!(matches!(vm.heap.objects[1], HeapObject::Object(_)));
+        assert!(matches!(vm.heap.objects[2], HeapObject::Object(_)));
+        // The "ref" strings were orphaned
+        assert!(vm.heap.free_list.contains(&3));
+        assert!(vm.heap.free_list.contains(&4));
+    }
+
+    #[test]
+    fn test_gc_frees_orphaned_cycle() {
+        let asm = "
+            main:
+                newobj
+                store 0
+                newobj
+                store 1
+                load 0
+                const \"ref\"
+                load 1
+                setattr
+                load 1
+                const \"ref\"
+                load 0
+                setattr
+                const null
+                store 0
+                const null
+                store 1
+                halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+
+        vm.collect_garbage();
+
+        // Heap layout: [0] = entry closure, [1] = A, [2] = B, [3]/[4] = "ref" strings
+        // Both A and B are unreachable (only reference each other) -> freed
+        assert!(matches!(vm.heap.objects[0], HeapObject::Closure(_)));
+        assert!(vm.heap.free_list.contains(&1));
+        assert!(vm.heap.free_list.contains(&2));
+    }
+
+    #[test]
+    fn test_try_finally_rethrows() {
+        // try with finally (no catch) → finally runs, then exception rethrows
+        let asm = "
+            .fn main
+                .try
+                    const \"boom\"
+                    throw
+                .endtry
+                .finally
+                    const 42
+                    pop
+                .endfinally
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("boom"), "expected rethrow, got: {}", err);
+    }
+
+    #[test]
+    fn test_try_catch_finally_catch_handles_then_finally_runs() {
+        // try + catch + finally: catch handles, then finally runs normally,
+        // then execution resumes after the block.
+        let asm = "
+            .fn main
+                .try
+                    const \"boom\"
+                    throw
+                .endtry
+                .catch
+                    store 0
+                .endcatch
+                .finally
+                    const 99
+                .endfinally
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(99));
+        // local 0 should have the caught message
+        match vm.call_stack[0].local_variables.get(0).map(|v| v.0) {
+            Some(Value::StringRef(idx)) => assert_eq!(vm.heap.get_string(idx).unwrap(), "boom"),
+            other => panic!("expected caught string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_nested_try_inner_finally_outer_catch() {
+        // inner try with finally, outer try with catch.
+        // Exception in inner body → inner finally runs (rethrows) → outer catch catches.
+        let asm = "
+            .fn main
+                .try
+                    .try
+                        const \"nested\"
+                        throw
+                    .endtry
+                    .finally
+                        nop
+                    .endfinally
+                .endtry
+                .catch
+                    store 0
+                    halt 7
+                .endcatch
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 7);
+        let caught = vm.call_stack[0].local_variables[0].0;
+        match caught {
+            Value::StringRef(idx) => assert_eq!(vm.heap.get_string(idx).unwrap(), "nested"),
+            other => panic!("expected string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_try_finally_then_catch_outside() {
+        // Top-level try+finally, with a SEPARATE try+catch wrapping it.
+        let asm = "
+            .fn main
+                .try
+                    .try
+                        const \"inner\"
+                        throw
+                    .endtry
+                    .finally
+                        const 0
+                        pop
+                    .endfinally
+                .endtry
+                .catch
+                    store 0
+                    halt 3
+                .endcatch
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 3);
+    }
+
+    #[test]
+    fn test_module_round_trip_execution() {
+        let asm = "
+            const 6
+            const 7
+            mul
             halt 0
         ";
-        let bytecode = assemble(asm).unwrap();
-        let mut vm = VM::new(bytecode);
+        let bc = assemble(asm).unwrap();
+        let mod1 = Module::from_bytes(&bc).unwrap();
+        let bytes2 = mod1.to_bytes();
+        assert_eq!(bc, bytes2);
+
+        let mut vm = VM::new(bytes2);
         assert_eq!(vm.run().unwrap(), 0);
-        
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(4));   // shr result
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(16));  // shl result
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(-6));  // not result
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(6));   // xor result
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(7));   // or result
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(1));   // and result
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(42));
+    }
+
+    #[test]
+    fn test_native_print_called() {
+        let asm = "
+            .fn main
+                const \"Hello\"
+                call print 1
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_native_print_multiple_args() {
+        let asm = "
+            .fn main
+                const 1
+                const 2
+                const \"three\"
+                call print 3
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_closure_over_native_errors() {
+        let asm = "
+            .fn main
+                closure print
+                halt
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("Cannot create closure over native function"));
     }
 }

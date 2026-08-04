@@ -1,68 +1,416 @@
-pub struct Module {
-    name: String,
-    version: u16,
-    num_constants: u32,
-    num_functions: u32,
-    constants: ConstantPool,
-    functions: Vec<Function>,
-}
-
-pub struct Function {
-    name: String,
-    num_args: u32,
-    num_upvalues: u32,
-    instructions: Vec<u8>,
-    exception_table: ExceptionTable,
-}
-
-pub struct ExceptionEntry {
-    start_ip: u32,
-    end_ip: u32,
-    catch_ip: u32,
-    finally_ip: Option<u32>,
-}
-pub struct ExceptionTable {
-    entries: Vec<ExceptionEntry>,
-}
-
+#[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
+    Null,
     Integer(i64),
     Float(f64),
     String(String),
-
+    Function(u32), // Index of the function in Module.functions
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConstantPool {
-    constants: Vec<Constant>,
+    pub constants: Vec<Constant>,
 }
 
+impl ConstantPool {
+    pub fn new() -> Self {
+        ConstantPool {
+            constants: Vec::new(),
+        }
+    }
 
+    pub fn add(&mut self, constant: Constant) -> usize {
+        if let Some(idx) = self.constants.iter().position(|c| c == &constant) {
+            idx
+        } else {
+            self.constants.push(constant);
+            self.constants.len() - 1
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Constant> {
+        self.constants.get(index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.constants.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.constants.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExceptionEntry {
+    /// Start (inclusive) of the protected try-body byte range.
+    pub start_ip: u32,
+    /// End (inclusive) of the protected try-body byte range.
+    pub end_ip: u32,
+    /// Address of the catch handler, if this try has a `catch`.
+    pub catch_ip: Option<u32>,
+    /// Address of the finally block, if this try has a `finally`.
+    pub finally_ip: Option<u32>,
+    /// Nesting depth of the try block (0 = outermost). Used to pick the
+    /// innermost matching handler for an exception.
+    pub depth: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExceptionTable {
+    pub entries: Vec<ExceptionEntry>,
+}
+
+impl ExceptionTable {
+    pub fn new() -> Self {
+        ExceptionTable {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, entry: ExceptionEntry) {
+        self.entries.push(entry);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub num_args: u32,
+    pub num_upvalues: u32,
+    pub instructions: Vec<u8>,
+    pub exception_table: ExceptionTable,
+}
+
+impl Function {
+    pub fn new(
+        name: String,
+        num_args: u32,
+        num_upvalues: u32,
+        instructions: Vec<u8>,
+        exception_table: ExceptionTable,
+    ) -> Self {
+        Function {
+            name,
+            num_args,
+            num_upvalues,
+            instructions,
+            exception_table,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Module {
+    pub name: String,
+    pub version: u16,
+    pub constants: ConstantPool,
+    pub functions: Vec<Function>,
+}
 
 impl Module {
     pub fn new(name: String, version: u16) -> Self {
         Module {
             name,
             version,
-            num_constants: 0,
-            num_functions: 0,
-            constants: ConstantPool { constants: Vec::new() },
+            constants: ConstantPool::new(),
             functions: Vec::new(),
         }
     }
 
-    pub fn load_function(&self, name: &str) -> Option<&Function> {
-        self.functions.iter().find(|f| f.name == name)
+    pub fn load_function(&self, name: &str) -> Option<(usize, &Function)> {
+        self.functions.iter().enumerate().find(|(_, f)| f.name == name)
     }
 
     pub fn add_constant(&mut self, constant: Constant) -> usize {
-        self.constants.constants.push(constant);
-        self.num_constants += 1;
-        self.num_constants as usize - 1
+        self.constants.add(constant)
     }
 
     pub fn add_function(&mut self, function: Function) -> usize {
         self.functions.push(function);
-        self.num_functions += 1;
-        self.num_functions as usize - 1
+        self.functions.len() - 1
+    }
+
+    /// Serialize module to binary bytecode format
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+
+        // 1. Magic Header "YS" (2 bytes)
+        buf.extend_from_slice(b"YS");
+
+        // 2. Version (2 bytes u16 LE)
+        buf.extend_from_slice(&self.version.to_le_bytes());
+
+        // 3. Module Name string
+        write_string(&mut buf, &self.name);
+
+        // 4. Constant Pool
+        let num_consts = self.constants.len() as u32;
+        buf.extend_from_slice(&num_consts.to_le_bytes());
+        for c in &self.constants.constants {
+            match c {
+                Constant::Null => {
+                    buf.push(0x00);
+                }
+                Constant::Integer(i) => {
+                    buf.push(0x01);
+                    buf.extend_from_slice(&i.to_le_bytes());
+                }
+                Constant::Float(f) => {
+                    buf.push(0x02);
+                    buf.extend_from_slice(&f.to_le_bytes());
+                }
+                Constant::String(s) => {
+                    buf.push(0x03);
+                    write_string(&mut buf, s);
+                }
+                Constant::Function(idx) => {
+                    buf.push(0x04);
+                    buf.extend_from_slice(&idx.to_le_bytes());
+                }
+            }
+        }
+
+        // 5. Functions
+        let num_funcs = self.functions.len() as u32;
+        buf.extend_from_slice(&num_funcs.to_le_bytes());
+        for f in &self.functions {
+            write_string(&mut buf, &f.name);
+            buf.extend_from_slice(&f.num_args.to_le_bytes());
+            buf.extend_from_slice(&f.num_upvalues.to_le_bytes());
+
+            // Instructions
+            let inst_len = f.instructions.len() as u32;
+            buf.extend_from_slice(&inst_len.to_le_bytes());
+            buf.extend_from_slice(&f.instructions);
+
+            // Exception Table
+            let num_entries = f.exception_table.entries.len() as u32;
+            buf.extend_from_slice(&num_entries.to_le_bytes());
+            for entry in &f.exception_table.entries {
+                buf.extend_from_slice(&entry.start_ip.to_le_bytes());
+                buf.extend_from_slice(&entry.end_ip.to_le_bytes());
+                // catch_ip (Option<u32>)
+                if let Some(ci) = entry.catch_ip {
+                    buf.push(1);
+                    buf.extend_from_slice(&ci.to_le_bytes());
+                } else {
+                    buf.push(0);
+                }
+                // finally_ip (Option<u32>)
+                if let Some(fi) = entry.finally_ip {
+                    buf.push(1);
+                    buf.extend_from_slice(&fi.to_le_bytes());
+                } else {
+                    buf.push(0);
+                }
+                // depth
+                buf.extend_from_slice(&entry.depth.to_le_bytes());
+            }
+        }
+
+        buf
+    }
+
+    /// Deserialize module from binary bytecode format
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = 0;
+
+        if bytes.len() < 4 {
+            return Err("Bytecode too short for header".to_string());
+        }
+
+        // 1. Magic Header check
+        if &bytes[0..2] != b"YS" {
+            return Err(format!(
+                "Invalid bytecode header: expected 'YS', got {:?}",
+                &bytes[0..2]
+            ));
+        }
+        cursor += 2;
+
+        // 2. Version
+        let version = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+        cursor += 2;
+
+        // 3. Module Name
+        let name = read_string(bytes, &mut cursor)?;
+
+        // 4. Constant Pool
+        let num_consts = read_u32(bytes, &mut cursor)?;
+        let mut constants = ConstantPool::new();
+        for _ in 0..num_consts {
+            if cursor >= bytes.len() {
+                return Err("Unexpected end of bytecode in constant pool".to_string());
+            }
+            let tag = bytes[cursor];
+            cursor += 1;
+            match tag {
+                0x00 => {
+                    constants.add(Constant::Null);
+                }
+                0x01 => {
+                    let i = read_i64(bytes, &mut cursor)?;
+                    constants.add(Constant::Integer(i));
+                }
+                0x02 => {
+                    let f = read_f64(bytes, &mut cursor)?;
+                    constants.add(Constant::Float(f));
+                }
+                0x03 => {
+                    let s = read_string(bytes, &mut cursor)?;
+                    constants.add(Constant::String(s));
+                }
+                0x04 => {
+                    let idx = read_u32(bytes, &mut cursor)?;
+                    constants.add(Constant::Function(idx));
+                }
+                _ => return Err(format!("Unknown constant tag 0x{:02x}", tag)),
+            }
+        }
+
+        // 5. Functions
+        let num_funcs = read_u32(bytes, &mut cursor)?;
+        let mut functions = Vec::with_capacity(num_funcs as usize);
+        for _ in 0..num_funcs {
+            let func_name = read_string(bytes, &mut cursor)?;
+            let num_args = read_u32(bytes, &mut cursor)?;
+            let num_upvalues = read_u32(bytes, &mut cursor)?;
+
+            let inst_len = read_u32(bytes, &mut cursor)? as usize;
+            if cursor + inst_len > bytes.len() {
+                return Err("Unexpected end of bytecode in function instructions".to_string());
+            }
+            let instructions = bytes[cursor..cursor + inst_len].to_vec();
+            cursor += inst_len;
+
+            let num_entries = read_u32(bytes, &mut cursor)?;
+            let mut exception_table = ExceptionTable::new();
+            for _ in 0..num_entries {
+                let start_ip = read_u32(bytes, &mut cursor)?;
+                let end_ip = read_u32(bytes, &mut cursor)?;
+                // catch_ip
+                let catch_ip = if read_byte(bytes, &mut cursor)? == 1 {
+                    Some(read_u32(bytes, &mut cursor)?)
+                } else {
+                    None
+                };
+                // finally_ip
+                let finally_ip = if read_byte(bytes, &mut cursor)? == 1 {
+                    Some(read_u32(bytes, &mut cursor)?)
+                } else {
+                    None
+                };
+                let depth = read_u32(bytes, &mut cursor)?;
+
+                exception_table.add(ExceptionEntry {
+                    start_ip,
+                    end_ip,
+                    catch_ip,
+                    finally_ip,
+                    depth,
+                });
+            }
+
+            functions.push(Function {
+                name: func_name,
+                num_args,
+                num_upvalues,
+                instructions,
+                exception_table,
+            });
+        }
+
+        Ok(Module {
+            name,
+            version,
+            constants,
+            functions,
+        })
+    }
+}
+
+// Helpers for binary serialization/deserialization
+fn write_string(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len() as u32;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
+    if *cursor + 4 > bytes.len() {
+        return Err("Unexpected EOF reading u32".to_string());
+    }
+    let val = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+    *cursor += 4;
+    Ok(val)
+}
+
+fn read_byte(bytes: &[u8], cursor: &mut usize) -> Result<u8, String> {
+    if *cursor >= bytes.len() {
+        return Err("Unexpected EOF reading byte".to_string());
+    }
+    let val = bytes[*cursor];
+    *cursor += 1;
+    Ok(val)
+}
+
+fn read_i64(bytes: &[u8], cursor: &mut usize) -> Result<i64, String> {
+    if *cursor + 8 > bytes.len() {
+        return Err("Unexpected EOF reading i64".to_string());
+    }
+    let val = i64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+    *cursor += 8;
+    Ok(val)
+}
+
+fn read_f64(bytes: &[u8], cursor: &mut usize) -> Result<f64, String> {
+    if *cursor + 8 > bytes.len() {
+        return Err("Unexpected EOF reading f64".to_string());
+    }
+    let val = f64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+    *cursor += 8;
+    Ok(val)
+}
+
+fn read_string(bytes: &[u8], cursor: &mut usize) -> Result<String, String> {
+    let len = read_u32(bytes, cursor)? as usize;
+    if *cursor + len > bytes.len() {
+        return Err("Unexpected EOF reading string".to_string());
+    }
+    let s = String::from_utf8(bytes[*cursor..*cursor + len].to_vec())
+        .map_err(|e| format!("Invalid UTF-8 string: {}", e))?;
+    *cursor += len;
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_module_serialization_deserialization() {
+        let mut module = Module::new("test_mod".to_string(), 1);
+        let c1 = module.add_constant(Constant::Integer(42));
+        let c2 = module.add_constant(Constant::Float(3.14));
+        let c3 = module.add_constant(Constant::String("hello".to_string()));
+        let f0_idx = module.add_function(Function::new(
+            "main".to_string(),
+            0,
+            0,
+            vec![0x01, c1 as u8, 0x01, c2 as u8, 0x01, c3 as u8, 0x0F, 0x00],
+            ExceptionTable::new(),
+        ));
+        let _ = module.add_constant(Constant::Function(f0_idx as u32));
+
+        let bytes = module.to_bytes();
+        let decoded = Module::from_bytes(&bytes).unwrap();
+
+        assert_eq!(decoded.name, "test_mod");
+        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.constants.len(), 4);
+        assert_eq!(decoded.functions.len(), 1);
+        assert_eq!(decoded.functions[0].name, "main");
     }
 }

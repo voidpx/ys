@@ -1,33 +1,61 @@
 use std::collections::HashMap;
 
+use crate::module::{Constant, ExceptionEntry, ExceptionTable, Function, Module};
 use crate::vm::OpCode;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Statement {
     Instruction {
         name: String,
         args: Vec<String>,
         line_num: usize,
     },
+    Label {
+        name: String,
+        line_num: usize,
+    },
+    Directive {
+        name: String,
+        args: Vec<String>,
+        line_num: usize,
+    },
 }
+
+pub const FN:&str = ".fn";
+pub const END_FN:&str = ".endfn";
+
+pub const TRY:&str = ".try";
+pub const END_TRY:&str = ".endtry";
+pub const CATCH:&str = ".catch";
+pub const END_CATCH:&str = ".endcatch";
+pub const FINALLY:&str = ".finally";
+pub const END_FINALLY:&str = ".endfinally";
 
 pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
-    assemble_with_metadata(source).map(|(bc, _)| bc)
+    let module = assemble_to_module(source)?;
+    Ok(module.to_bytes())
 }
 
-/// Assemble source code and extract function metadata
-/// Returns (bytecode, function_map) where function_map is a HashMap of instruction_offset -> function_name
-pub fn assemble_with_metadata(source: &str) -> Result<(Vec<u8>, HashMap<usize, String>), String> {
-    let mut labels = HashMap::new();
-    let mut current_offset = 0;
-    let mut statements = Vec::new();
-    let mut functions = HashMap::new();
+pub fn assemble_with_metadata(
+    source: &str,
+) -> Result<(Vec<u8>, HashMap<usize, String>), String> {
+    let module = assemble_to_module(source)?;
+    let mut metadata = HashMap::new();
+    for (idx, func) in module.functions.iter().enumerate() {
+        metadata.insert(idx, func.name.clone());
+    }
+    let bytes = module.to_bytes();
+    Ok((bytes, metadata))
+}
 
-    // Pass 1: Parse structure, compute offsets, and record labels (including functions)
+pub fn assemble_to_module(source: &str) -> Result<Module, String> {
+    let mut statements = Vec::new();
+
+    // Pass 1: Tokenize lines into instructions, labels, and directives
     for (line_idx, line) in source.lines().enumerate() {
         let line_num = line_idx + 1;
-        
-        // Strip comments (find first occurrence of either ';' or '#')
+
+        // Strip comments (; or #)
         let cleaned = match (line.find(';'), line.find('#')) {
             (Some(i1), Some(i2)) => &line[..std::cmp::min(i1, i2)],
             (Some(i1), None) => &line[..i1],
@@ -40,22 +68,24 @@ pub fn assemble_with_metadata(source: &str) -> Result<(Vec<u8>, HashMap<usize, S
             continue;
         }
 
-        if cleaned.ends_with(':') {
+        if cleaned.starts_with('.') {
+            let args = tokenize_line(cleaned, line_num)?;
+            if !args.is_empty() {
+                statements.push(Statement::Directive {
+                    name: args[0].to_lowercase(),
+                    args: args[1..].to_vec(),
+                    line_num,
+                });
+            }
+        } else if cleaned.ends_with(':') {
             let label_name = cleaned[..cleaned.len() - 1].trim().to_string();
             if label_name.is_empty() {
                 return Err(format!("Empty label name on line {}", line_num));
             }
-            if labels.contains_key(&label_name) {
-                return Err(format!("Duplicate label '{}' on line {}", label_name, line_num));
-            }
-            labels.insert(label_name.clone(), current_offset);
-            
-            // Extract function names from labels like __fn_name
-            if label_name.starts_with("__fn_") {
-                if let Some(fn_name) = label_name.strip_prefix("__fn_") {
-                    functions.insert(current_offset, fn_name.to_string());
-                }
-            }
+            statements.push(Statement::Label {
+                name: label_name,
+                line_num,
+            });
         } else {
             let args = tokenize_line(cleaned, line_num)?;
             if args.is_empty() {
@@ -64,207 +94,635 @@ pub fn assemble_with_metadata(source: &str) -> Result<(Vec<u8>, HashMap<usize, S
             let name = args[0].to_lowercase();
             let inst_args = args[1..].to_vec();
 
-            let size = match name.as_str() {
-                "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
-                "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "throw" | "catch_pop" => {
-                    if !inst_args.is_empty() {
-                        return Err(format!("'{}' expects no arguments, got {} on line {}", name, inst_args.len(), line_num));
-                    }
-                    1
-                }
-                "load_upvalue" | "store_upvalue" => {
-                    if inst_args.len() != 1 {
-                        return Err(format!("'{}' expects 1 argument (index), got {} on line {}", name, inst_args.len(), line_num));
-                    }
-                    5
-                }
-                "closure" => {
-                    if inst_args.len() < 1 {
-                        return Err(format!("'closure' expects at least 1 arguments, got {} on line {}", inst_args.len(), line_num));
-                    }
-                    if (inst_args.len() - 1) & 1 != 0 {
-                        return Err(format!("'closure' expects an even number of arguments after the first, got {} on line {}", inst_args.len() - 1, line_num));
-                    }
-                    let n_upvalues = (inst_args.len() - 1) / 2;
-                    1 + 8 + 4 + 4 * n_upvalues // 1 opcode + 8 address + 4 num_upvalues + 4 bytes per upvalue (is_local + index)
-                }
-                "halt" => {
-                    if inst_args.len() > 1 {
-                        return Err(format!("'halt' expects at most 1 argument, got {} on line {}", inst_args.len(), line_num));
-                    }
-                    2
-                }
-                "const" => {
-                    if inst_args.len() != 1 {
-                        return Err(format!("'const' expects 1 argument, got {} on line {}", inst_args.len(), line_num));
-                    }
-                    get_const_size(&inst_args[0])?
-                }
-                "load" | "store" => {
-                    if inst_args.len() != 1 {
-                        return Err(format!("'{}' expects 1 argument, got {} on line {}", name, inst_args.len(), line_num));
-                    }
-                    5
-                }
-                "jz" | "jmp" | "try" => {
-                    if inst_args.len() != 1 {
-                        return Err(format!("'{}' expects 1 argument (label), got {} on line {}", name, inst_args.len(), line_num));
-                    }
-                    9
-                }
-                "call" => {
-                    if inst_args.len() != 1 {
-                        return Err(format!("'call' expects 1 arguments (label, num_args), got {} on line {}", inst_args.len(), line_num));
-                    }
-                    5
-                }
-                _ => return Err(format!("Unknown instruction '{}' on line {}", name, line_num)),
-            };
-
             statements.push(Statement::Instruction {
                 name,
                 args: inst_args,
                 line_num,
             });
-            
-            current_offset += size;
         }
     }
 
-    // Pass 2: Generate bytecode using the label offsets
-    let bytecode = assemble_internal(&statements, &labels)?;
-    Ok((bytecode, functions))
-}
+    // Split into functions by .fn/.endfn directives
+    let (functions, entry_name) = split_functions(&statements)?;
 
-/// Internal helper that uses already-computed labels
-fn assemble_internal(statements: &[Statement], labels: &HashMap<String, usize>) -> Result<Vec<u8>, String> {
-    let mut bytecode = Vec::new();
+    // Build module + function name -> index map
+    let mut module = Module::new("main".to_string(), 1);
+    let mut func_name_to_idx = HashMap::new();
 
-    for stmt in statements {
-        match stmt {
-            Statement::Instruction { name, args, line_num } => {
-                match name.as_str() {
-                    "nop" => bytecode.push(OpCode::NOP as u8),
-                    "pop" => bytecode.push(OpCode::POP as u8),
-                    "add" => bytecode.push(OpCode::ADD as u8),
-                    "sub" => bytecode.push(OpCode::SUB as u8),
-                    "mul" => bytecode.push(OpCode::MUL as u8),
-                    "div" => bytecode.push(OpCode::DIV as u8),
-                    "eq" => bytecode.push(OpCode::EQ as u8),
-                    "lt" => bytecode.push(OpCode::LT as u8),
-                    "ret" => bytecode.push(OpCode::RET as u8),
-                    "dup" => bytecode.push(OpCode::DUP as u8),
-                    "newobj" => bytecode.push(OpCode::NEW_OBJ as u8),
-                    "getattr" => bytecode.push(OpCode::GET_ATTR as u8),
-                    "setattr" => bytecode.push(OpCode::SET_ATTR as u8),
-                    "and" => bytecode.push(OpCode::AND as u8),
-                    "or" => bytecode.push(OpCode::OR as u8),
-                    "xor" => bytecode.push(OpCode::XOR as u8),
-                    "not" => bytecode.push(OpCode::NOT as u8),
-                    "shl" => bytecode.push(OpCode::SHL as u8),
-                    "shr" => bytecode.push(OpCode::SHR as u8),
-                    "throw" => bytecode.push(OpCode::THROW as u8),
-                    "catch_pop" => bytecode.push(OpCode::CATCH_POP as u8),
-                    "closure" => {
-                        let label = &args[0];
-                        let offset = labels.get(label)
-                            .ok_or_else(|| format!("Undefined label '{}' on line {}", label, line_num))?;
+    // Order: entry function first
+    let mut ordered: Vec<String> = functions.iter().map(|(n, _, _)| n.clone()).collect();
+    if let Some(pos) = ordered.iter().position(|n| *n == entry_name) {
+        ordered.swap(0, pos);
+    }
 
-                        let num_upvalues = ((args.len() - 1) / 2) as u32;
-                        bytecode.push(OpCode::CLOSURE as u8); // OpCode::CLOSURE
-                        bytecode.extend_from_slice(&(*offset as u64).to_le_bytes());
-                        bytecode.extend_from_slice(&num_upvalues.to_le_bytes());
-                        
-                        for i in 0..(num_upvalues as usize) {
-                            let is_local_arg = &args[1 + 2 * i];
-                            let index_arg = &args[2 + 2 * i];
-                            
-                            let is_local = is_local_arg.eq("l"); // l: local, u: upvalue
-                            let mut index = index_arg.parse::<u32>()
-                                .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", index_arg, line_num, e))?;
-                            
-                            if !is_local {
-                                index |= 1 << 31; // Set the highest bit to indicate upvalue
-                            }
-                            bytecode.extend_from_slice(&index.to_le_bytes());
-                        }
+    // Build a map from function name -> declared upvalue count
+    let mut upvalue_counts: HashMap<String, u32> = HashMap::new();
+    for (name, uv, _) in &functions {
+        upvalue_counts.insert(name.clone(), *uv);
+    }
+
+    // Detect extra function names referenced by `closure` / `call` instructions
+    let mut closure_fn_names: Vec<String> = Vec::new();
+    for (_, _, stmts) in &functions {
+        for stmt in stmts {
+            if let Statement::Instruction { name, args, .. } = stmt {
+                if name == "closure" && !args.is_empty() {
+                    let t = args[0].clone();
+                    if !ordered.contains(&t) && !closure_fn_names.contains(&t) {
+                        closure_fn_names.push(t);
                     }
-                    "load_upvalue" => {
-                        let val = args[0].parse::<u32>()
-                            .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", args[0], line_num, e))?;
-                        bytecode.push(OpCode::LOAD_UPVALUE as u8); // OpCode::LOAD_UPVALUE
-                        bytecode.extend_from_slice(&val.to_le_bytes());
+                } else if name == "call" && args.len() >= 2 {
+                    let t = args[0].clone();
+                    if !ordered.contains(&t) && !closure_fn_names.contains(&t) {
+                        closure_fn_names.push(t);
                     }
-                    "store_upvalue" => {
-                        let val = args[0].parse::<u32>()
-                            .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", args[0], line_num, e))?;
-                        bytecode.push(OpCode::STORE_UPVALUE as u8); // OpCode::STORE_UPVALUE
-                        bytecode.extend_from_slice(&val.to_le_bytes());
-                    }
-                    "const" => {
-                        let arg = &args[0];
-                        bytecode.push(OpCode::CONST as u8);
-                        if arg == "null" {
-                            bytecode.push(0x00);
-                        } else if arg.starts_with('"') && arg.ends_with('"') {
-                            bytecode.push(0x04);
-                            let parsed = parse_string_literal(arg)?;
-                            let bytes = parsed.as_bytes();
-                            let len = bytes.len() as u32;
-                            bytecode.extend_from_slice(&len.to_le_bytes());
-                            bytecode.extend_from_slice(bytes);
-                        } else if arg.contains('.') {
-                            bytecode.push(0x02);
-                            let val = arg.parse::<f64>()
-                                .map_err(|e| format!("Failed to parse float '{}' on line {}: {}", arg, line_num, e))?;
-                            bytecode.extend_from_slice(&val.to_le_bytes());
-                        } else {
-                            bytecode.push(0x01);
-                            let val = parse_int(arg)
-                                .map_err(|e| format!("Failed to parse integer '{}' on line {}: {}", arg, line_num, e))?;
-                            bytecode.extend_from_slice(&val.to_le_bytes());
-                        }
-                    }
-                    "load" | "store" => {
-                        bytecode.push(if name == "load" { OpCode::LOAD as u8 } else { OpCode::STORE as u8 });
-                        let idx = args[0].parse::<u32>()
-                            .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", args[0], line_num, e))?;
-                        bytecode.extend_from_slice(&idx.to_le_bytes());
-                    }
-                    "halt" => {
-                        bytecode.push(OpCode::HALT as u8);
-                        if args.is_empty() {
-                            bytecode.push(0);
-                        } else {
-                            let code = args[0].parse::<u8>()
-                                .map_err(|e| format!("Failed to parse exit code '{}' on line {}: {}", args[0], line_num, e))?;
-                            bytecode.push(code);
-                        }
-                    }
-                    "jz" | "jmp" | "try" => {
-                        bytecode.push(if name == "jz" { OpCode::JZ as u8 } else if name == "jmp" { OpCode::JMP as u8 } else { OpCode::TRY as u8 });
-                        let label = &args[0];
-                        let offset = labels.get(label)
-                            .ok_or_else(|| format!("Undefined label '{}' on line {}", label, line_num))?;
-                        bytecode.extend_from_slice(&(*offset as u64).to_le_bytes());
-                    }
-                    "call" => {
-                        if args.len() != 1 {
-                            return Err(format!("'call' expects 1 arguments (label, num_args), got {} on line {}", args.len(), line_num));
-                        }
-                        let num_args = args[0].parse::<u32>()
-                            .map_err(|e| format!("Failed to parse num_args '{}' on line {}: {}", args[1], line_num, e))?;
-                        bytecode.push(OpCode::CALL as u8);
-                        // bytecode.extend_from_slice(&(*offset as u64).to_le_bytes());
-                        bytecode.extend_from_slice(&num_args.to_le_bytes());
-                    }
-                    _ => unreachable!(),
                 }
             }
         }
     }
+    for name in &closure_fn_names {
+        if !ordered.contains(name) {
+            ordered.push(name.clone());
+            upvalue_counts.entry(name.clone()).or_insert(0);
+        }
+    }
 
-    Ok(bytecode)
+    for name in &ordered {
+        let idx = module.functions.len();
+        func_name_to_idx.insert(name.clone(), idx);
+        let uv = upvalue_counts.get(name).copied().unwrap_or(0);
+        module.functions.push(Function::new(
+            name.clone(), 0, uv, vec![], ExceptionTable::new(),
+        ));
+    }
+
+    // Assemble each function
+    for name in &ordered {
+        let stmts = functions
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, _, s)| s.clone())
+            .unwrap_or_default();
+        let (instructions, exception_table) =
+            assemble_function(&stmts, &func_name_to_idx, &mut module)?;
+        let idx = func_name_to_idx[name];
+        module.functions[idx].instructions = instructions;
+        module.functions[idx].exception_table = exception_table;
+    }
+
+    Ok(module)
+}
+
+// ---- Function splitting by .fn / .endfn ----
+
+fn split_functions(
+    statements: &[Statement],
+) -> Result<(Vec<(String, u32, Vec<Statement>)>, String), String> {
+    let mut funcs: Vec<(String, u32, Vec<Statement>)> = Vec::new();
+    let mut current: Option<(String, u32)> = None;
+    let mut current_stmts: Vec<Statement> = Vec::new();
+
+    for stmt in statements {
+        if let Statement::Directive { name, args, line_num } = stmt {
+            match name.as_str() {
+                ".fn" => {
+                    if current.is_some() {
+                        return Err(format!(
+                            ".fn nested inside a function; missing .endfn before line {}",
+                            line_num
+                        ));
+                    }
+                    let fn_name = args.first().ok_or_else(|| {
+                        format!(".fn requires a function name on line {}", line_num)
+                    })?.clone();
+                    let num_upvalues: u32 = if let Some(arg) = args.get(1) {
+                        arg.parse::<u32>().map_err(|_| {
+                            format!(
+                                "Invalid upvalue count '{}' in .fn directive on line {}",
+                                arg, line_num
+                            )
+                        })?
+                    } else {
+                        0
+                    };
+                    current = Some((fn_name, num_upvalues));
+                    current_stmts = Vec::new();
+                }
+                ".endfn" => {
+                    let (name, upvals) = current.take().ok_or_else(|| {
+                        format!(".endfn without matching .fn on line {}", line_num)
+                    })?;
+                    funcs.push((name, upvals, std::mem::take(&mut current_stmts)));
+                }
+                _ => {
+                    if current.is_some() {
+                        current_stmts.push(stmt.clone());
+                    }
+                }
+            }
+        } else if current.is_some() {
+            current_stmts.push(stmt.clone());
+        }
+    }
+
+    if current.is_some() {
+        return Err(".fn without matching .endfn".to_string());
+    }
+
+    if funcs.is_empty() {
+        // Fallback: every statement goes into a single "main" function
+        return Ok((vec![("main".to_string(), 0, statements.to_vec())], "main".to_string()));
+    }
+
+    let entry = if funcs.iter().any(|(n, _, _)| n == "main") {
+        "main".to_string()
+    } else if funcs.iter().any(|(n, _, _)| n == "__main") {
+        "__main".to_string()
+    } else {
+        funcs[0].0.clone()
+    };
+
+    Ok((funcs, entry))
+}
+
+// ---- Tree data structures for try / catch / finally ----
+
+#[derive(Debug, Clone)]
+enum BodyItem {
+    Stmt(Statement),
+    Try(Box<TryNode>),
+}
+
+#[derive(Debug, Clone)]
+struct TryNode {
+    id: usize,
+    try_body: Vec<BodyItem>,
+    catch_body: Option<Vec<BodyItem>>,
+    finally_body: Option<Vec<BodyItem>>,
+}
+
+/// Offsets and metadata for one try block, filled during offset pass.
+#[derive(Debug, Clone, Default)]
+struct TryLayout {
+    depth: u32,
+    start_ip: u32,
+    end_ip: u32,
+    catch_ip: Option<u32>,
+    finally_ip: Option<u32>,
+    after_block: u32,
+}
+
+// ---- Emit-item list (per function) ----
+
+enum Emit {
+    Inst { name: String, args: Vec<String>, line_num: usize },
+    Label { name: String, line_num: usize },
+    TryStart { id: usize },
+    TryEnd { id: usize },
+    CatchStart { id: usize },
+    FinallyStart { id: usize },
+    FinallyEnd { id: usize },
+    JumpFinally { id: usize },
+    JumpAfter { id: usize },
+    AfterBlock { id: usize },
+}
+
+// ---- Per-function assembler ----
+
+fn assemble_function(
+    stmts: &[Statement],
+    func_name_to_idx: &HashMap<String, usize>,
+    module: &mut Module,
+) -> Result<(Vec<u8>, ExceptionTable), String> {
+    // 1. Parse statements into a try-node tree
+    let mut nodes: Vec<TryNode> = Vec::new();
+    let mut idx = 0;
+    let body = parse_body(stmts, &mut idx, &mut nodes)?;
+
+    // 2. Linearize tree into a flat emit list
+    let mut emit = Vec::new();
+    let mut layouts: Vec<TryLayout> = vec![TryLayout::default(); nodes.len()];
+    linearize(&body, &mut emit, &nodes, &mut layouts, 0)?;
+
+    // 3. Offset pass
+    let mut labels = HashMap::new();
+    let mut offset: u32 = 0;
+    for item in &emit {
+        match item {
+            Emit::Label { name, line_num } => {
+                if labels.contains_key(name) {
+                    return Err(format!(
+                        "Duplicate local label '{}' on line {}", name, line_num
+                    ));
+                }
+                labels.insert(name.clone(), offset);
+            }
+            Emit::Inst { name, args, line_num } => {
+                offset += get_instruction_size(name, args, *line_num)?;
+            }
+            Emit::TryStart { id } => layouts[*id].start_ip = offset,
+            Emit::TryEnd { id } => layouts[*id].end_ip = offset,
+            Emit::CatchStart { id } => layouts[*id].catch_ip = Some(offset),
+            Emit::FinallyStart { id } => layouts[*id].finally_ip = Some(offset),
+            Emit::FinallyEnd { .. } => offset += 5, // EXIT_FINALLY <u32 resume>
+            Emit::JumpFinally { .. } | Emit::JumpAfter { .. } => offset += 5, // jmp <u32>
+            Emit::AfterBlock { id } => layouts[*id].after_block = offset,
+        }
+    }
+
+    // 4. Exception table
+    let mut exception_table = ExceptionTable::new();
+    for (id, layout) in layouts.iter().enumerate() {
+        exception_table.add(ExceptionEntry {
+            start_ip: layout.start_ip,
+            end_ip: layout.end_ip,
+            catch_ip: layout.catch_ip,
+            finally_ip: layout.finally_ip,
+            depth: layout.depth,
+        });
+    }
+
+    // 5. Emit bytes
+    let mut instructions = Vec::new();
+    for item in &emit {
+        match item {
+            Emit::Inst { name, args, line_num } => {
+                assemble_instruction(
+                    name, args, *line_num,
+                    &mut instructions, &labels, func_name_to_idx, module,
+                )?;
+            }
+            Emit::Label { .. } => {}
+            Emit::JumpFinally { id } => {
+                let target = layouts[*id].finally_ip.expect("finally must exist");
+                instructions.push(OpCode::JMP as u8);
+                instructions.extend_from_slice(&target.to_le_bytes());
+            }
+            Emit::JumpAfter { id } => {
+                instructions.push(OpCode::JMP as u8);
+                instructions.extend_from_slice(&layouts[*id].after_block.to_le_bytes());
+            }
+            Emit::FinallyEnd { id } => {
+                let resume = layouts[*id].after_block;
+                instructions.push(OpCode::EXIT_FINALLY as u8);
+                instructions.extend_from_slice(&resume.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    Ok((instructions, exception_table))
+}
+
+// ---- Tree parse ----
+
+fn parse_body(
+    stmts: &[Statement],
+    idx: &mut usize,
+    nodes: &mut Vec<TryNode>,
+) -> Result<Vec<BodyItem>, String> {
+    let mut items = Vec::new();
+    while *idx < stmts.len() {
+        let stmt = &stmts[*idx];
+        match stmt {
+            Statement::Directive { name, line_num, .. } => match name.as_str() {
+                ".try" => {
+                    *idx += 1;
+                    let try_body = parse_body(stmts, idx, nodes)?;
+                    expect_directive(stmts, idx, END_TRY, *line_num)?;
+                    let mut catch_body = None;
+                    if peek_directive(stmts, *idx, CATCH) {
+                        *idx += 1;
+                        let cb = parse_body(stmts, idx, nodes)?;
+                        expect_directive(stmts, idx, END_CATCH, *line_num)?;
+                        catch_body = Some(cb);
+                    }
+                    let mut finally_body = None;
+                    if peek_directive(stmts, *idx, FINALLY) {
+                        *idx += 1;
+                        let fb = parse_body(stmts, idx, nodes)?;
+                        expect_directive(stmts, idx, END_FINALLY, *line_num)?;
+                        finally_body = Some(fb);
+                    }
+                    let id = nodes.len();
+                    nodes.push(TryNode { id, try_body, catch_body, finally_body });
+                    items.push(BodyItem::Try(Box::new(nodes[id].clone())));
+                }
+                ".endtry" | ".endcatch" | ".endfinally" | ".endfn" => {
+                    return Ok(items);
+                }
+                ".catch" | ".finally" => {
+                    return Err(format!(
+                        "Unexpected '{}' without matching '{}' on line {}",
+                        name, TRY, line_num
+                    ));
+                }
+                _ => {
+                    items.push(BodyItem::Stmt(stmt.clone()));
+                    *idx += 1;
+                }
+            },
+            Statement::Instruction { .. } | Statement::Label { .. } => {
+                items.push(BodyItem::Stmt(stmt.clone()));
+                *idx += 1;
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn peek_directive(stmts: &[Statement], idx: usize, name: &str) -> bool {
+    matches!(stmts.get(idx), Some(Statement::Directive { name: n, .. }) if n == name)
+}
+
+fn expect_directive(
+    stmts: &[Statement],
+    idx: &mut usize,
+    name: &str,
+    _open_line: usize,
+) -> Result<(), String> {
+    let stmt = stmts.get(*idx);
+    match stmt {
+        Some(Statement::Directive { name: n, line_num, .. }) if n == name => {
+            *idx += 1;
+            Ok(())
+        }
+        _ => Err(format!(
+            "Expected '{}', got {}",
+            name,
+            match stmt {
+                Some(Statement::Directive { name: n, line_num, .. }) =>
+                    format!("'{}' on line {}", n, line_num),
+                Some(_) => "non-directive".to_string(),
+                None => "end of input".to_string(),
+            }
+        )),
+    }
+}
+
+// ---- Linearize tree into emit list ----
+
+fn linearize(
+    items: &[BodyItem],
+    emit: &mut Vec<Emit>,
+    _nodes: &[TryNode],
+    layouts: &mut [TryLayout],
+    depth: u32,
+) -> Result<(), String> {
+    for item in items {
+        match item {
+            BodyItem::Stmt(Statement::Instruction { name, args, line_num }) => {
+                emit.push(Emit::Inst {
+                    name: name.clone(),
+                    args: args.clone(),
+                    line_num: *line_num,
+                });
+            }
+            BodyItem::Stmt(Statement::Label { name, line_num }) => {
+                emit.push(Emit::Label { name: name.clone(), line_num: *line_num });
+            }
+            BodyItem::Stmt(Statement::Directive { .. }) => {
+                // Other directives are consumed by the parser; ignore stray ones.
+            }
+            BodyItem::Try(node) => {
+                let id = node.id;
+                layouts[id].depth = depth;
+                emit.push(Emit::TryStart { id });
+                linearize(&node.try_body, emit, _nodes, layouts, depth + 1)?;
+                emit.push(Emit::TryEnd { id });
+                // jmp at end of try body: normal path enters finally or skips catch
+                if node.finally_body.is_some() {
+                    emit.push(Emit::JumpFinally { id });
+                } else if node.catch_body.is_some() {
+                    emit.push(Emit::JumpAfter { id });
+                }
+                if let Some(ref catch_body) = node.catch_body {
+                    emit.push(Emit::CatchStart { id });
+                    linearize(catch_body, emit, _nodes, layouts, depth + 1)?;
+                    if node.finally_body.is_some() {
+                        emit.push(Emit::JumpFinally { id });
+                    }
+                }
+                if let Some(ref finally_body) = node.finally_body {
+                    emit.push(Emit::FinallyStart { id });
+                    linearize(finally_body, emit, _nodes, layouts, depth + 1)?;
+                    emit.push(Emit::FinallyEnd { id }); // EXIT_FINALLY <resume>
+                }
+                emit.push(Emit::AfterBlock { id });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<u32, String> {
+    let size = match name {
+        "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
+        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "throw" => {
+            if !args.is_empty() {
+                return Err(format!("'{}' expects no arguments, got {} on line {}", name, args.len(), line_num));
+            }
+            1
+        }
+        "load_upvalue" | "store_upvalue" | "load" | "store" | "jz" | "jmp" => {
+            if args.len() != 1 {
+                return Err(format!("'{}' expects 1 argument, got {} on line {}", name, args.len(), line_num));
+            }
+            5
+        }
+        "halt" => {
+            if args.len() > 1 {
+                return Err(format!("'halt' expects at most 1 argument, got {} on line {}", args.len(), line_num));
+            }
+            2
+        }
+        "const" => {
+            if args.len() != 1 {
+                return Err(format!("'const' expects 1 argument, got {} on line {}", args.len(), line_num));
+            }
+            5
+        }
+        "call" => {
+            if args.len() == 1 {
+                5
+            } else if args.len() == 2 {
+                10
+            } else {
+                return Err(format!("'call' expects 1 or 2 arguments, got {} on line {}", args.len(), line_num));
+            }
+        }
+        "closure" => {
+            if args.is_empty() {
+                return Err(format!("'closure' expects at least 1 argument, got 0 on line {}", line_num));
+            }
+            // Remaining args must be (kind, index) pairs, e.g. "l 0" or "u 1"
+            if (args.len() - 1) % 2 != 0 {
+                return Err(format!(
+                    "'closure' expects upvalue (kind, index) pairs, got malformed args on line {}",
+                    line_num
+                ));
+            }
+            let n_upvalues = (args.len() - 1) / 2;
+            for i in 0..n_upvalues {
+                let kind = &args[1 + 2 * i];
+                if kind != "l" && kind != "u" {
+                    return Err(format!(
+                        "'closure' upvalue kind must be 'l' or 'u', got '{}' on line {}",
+                        kind, line_num
+                    ));
+                }
+                args[2 + 2 * i]
+                    .parse::<u32>()
+                    .map_err(|_| {
+                        format!(
+                            "'closure' invalid upvalue index '{}' on line {}",
+                            args[2 + 2 * i],
+                            line_num
+                        )
+                    })?;
+            }
+            1 + 4 + 4 + 4 * n_upvalues as u32
+        }
+        _ => return Err(format!("Unknown instruction '{}' on line {}", name, line_num)),
+    };
+    Ok(size)
+}
+
+fn assemble_instruction(
+    name: &str,
+    args: &[String],
+    line_num: usize,
+    bytecode: &mut Vec<u8>,
+    local_labels: &HashMap<String, u32>,
+    func_name_to_idx: &HashMap<String, usize>,
+    module: &mut Module,
+) -> Result<(), String> {
+    match name {
+        "nop" => bytecode.push(OpCode::NOP as u8),
+        "pop" => bytecode.push(OpCode::POP as u8),
+        "add" => bytecode.push(OpCode::ADD as u8),
+        "sub" => bytecode.push(OpCode::SUB as u8),
+        "mul" => bytecode.push(OpCode::MUL as u8),
+        "div" => bytecode.push(OpCode::DIV as u8),
+        "eq" => bytecode.push(OpCode::EQ as u8),
+        "lt" => bytecode.push(OpCode::LT as u8),
+        "ret" => bytecode.push(OpCode::RET as u8),
+        "dup" => bytecode.push(OpCode::DUP as u8),
+        "newobj" => bytecode.push(OpCode::NEW_OBJ as u8),
+        "getattr" => bytecode.push(OpCode::GET_ATTR as u8),
+        "setattr" => bytecode.push(OpCode::SET_ATTR as u8),
+        "and" => bytecode.push(OpCode::AND as u8),
+        "or" => bytecode.push(OpCode::OR as u8),
+        "xor" => bytecode.push(OpCode::XOR as u8),
+        "not" => bytecode.push(OpCode::NOT as u8),
+        "shl" => bytecode.push(OpCode::SHL as u8),
+        "shr" => bytecode.push(OpCode::SHR as u8),
+        "throw" => bytecode.push(OpCode::THROW as u8),
+        "halt" => {
+            bytecode.push(OpCode::HALT as u8);
+            if args.is_empty() {
+                bytecode.push(0);
+            } else {
+                let code = args[0].parse::<u8>()
+                    .map_err(|e| format!("Failed to parse exit code '{}' on line {}: {}", args[0], line_num, e))?;
+                bytecode.push(code);
+            }
+        }
+        "load" | "store" => {
+            bytecode.push(if name == "load" { OpCode::LOAD as u8 } else { OpCode::STORE as u8 });
+            let idx = args[0].parse::<u32>()
+                .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", args[0], line_num, e))?;
+            bytecode.extend_from_slice(&idx.to_le_bytes());
+        }
+        "load_upvalue" | "store_upvalue" => {
+            bytecode.push(if name == "load_upvalue" { OpCode::LOAD_UPVALUE as u8 } else { OpCode::STORE_UPVALUE as u8 });
+            let idx = args[0].parse::<u32>()
+                .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", args[0], line_num, e))?;
+            bytecode.extend_from_slice(&idx.to_le_bytes());
+        }
+        "const" => {
+            let arg = &args[0];
+            let constant = if arg == "null" {
+                Constant::Null
+            } else if arg.starts_with('"') && arg.ends_with('"') {
+                let s = parse_string_literal(arg)?;
+                Constant::String(s)
+            } else if arg.starts_with('\'') && arg.ends_with('\'') {
+                let ch = parse_char_literal(arg)?;
+                Constant::Integer(ch as i64)
+            } else if arg.contains('.') {
+                let f = arg.parse::<f64>()
+                    .map_err(|e| format!("Failed to parse float '{}' on line {}: {}", arg, line_num, e))?;
+                Constant::Float(f)
+            } else if let Ok(i) = parse_int(arg) {
+                Constant::Integer(i)
+            } else if let Some(&fn_idx) = func_name_to_idx.get(arg) {
+                Constant::Function(fn_idx as u32)
+            } else {
+                return Err(format!("Invalid const argument '{}' on line {}", arg, line_num));
+            };
+
+            let const_idx = module.add_constant(constant) as u32;
+            bytecode.push(OpCode::CONST as u8);
+            bytecode.extend_from_slice(&const_idx.to_le_bytes());
+        }
+        "jz" | "jmp" => {
+            bytecode.push(if name == "jz" { OpCode::JZ as u8 } else { OpCode::JMP as u8 });
+            let target_name = &args[0];
+            let offset = local_labels.get(target_name)
+                .cloned()
+                .or_else(|| func_name_to_idx.get(target_name).map(|&idx| idx as u32))
+                .ok_or_else(|| format!("Undefined label '{}' on line {}", target_name, line_num))?;
+            bytecode.extend_from_slice(&offset.to_le_bytes());
+        }
+        "call" => {
+            if args.len() == 1 {
+                let num_args = args[0].parse::<u32>()
+                    .map_err(|e| format!("Failed to parse num_args '{}' on line {}: {}", args[0], line_num, e))?;
+                bytecode.push(OpCode::CALL as u8);
+                bytecode.extend_from_slice(&num_args.to_le_bytes());
+            } else if args.len() == 2 {
+                let func_name = &args[0];
+                let num_args = args[1].parse::<u32>()
+                    .map_err(|e| format!("Failed to parse num_args '{}' on line {}: {}", args[1], line_num, e))?;
+                let &fn_idx = func_name_to_idx.get(func_name)
+                    .ok_or_else(|| format!("Undefined function '{}' on line {}", func_name, line_num))?;
+
+                let const_idx = module.add_constant(Constant::Function(fn_idx as u32)) as u32;
+                bytecode.push(OpCode::CONST as u8);
+                bytecode.extend_from_slice(&const_idx.to_le_bytes());
+
+                bytecode.push(OpCode::CALL as u8);
+                bytecode.extend_from_slice(&num_args.to_le_bytes());
+            }
+        }
+        "closure" => {
+            let func_name = &args[0];
+            let &fn_idx = func_name_to_idx.get(func_name)
+                .ok_or_else(|| format!("Undefined function '{}' on line {}", func_name, line_num))?;
+
+            let func_const_idx = module.add_constant(Constant::Function(fn_idx as u32)) as u32;
+            let num_upvalues = ((args.len() - 1) / 2) as u32;
+
+            bytecode.push(OpCode::CLOSURE as u8);
+            bytecode.extend_from_slice(&func_const_idx.to_le_bytes());
+            bytecode.extend_from_slice(&num_upvalues.to_le_bytes());
+
+            for i in 0..(num_upvalues as usize) {
+                let is_local_arg = &args[1 + 2 * i];
+                let index_arg = &args[2 + 2 * i];
+                let is_local = is_local_arg.eq("l");
+                let mut index = index_arg.parse::<u32>()
+                    .map_err(|e| format!("Failed to parse index '{}' on line {}: {}", index_arg, line_num, e))?;
+                if !is_local {
+                    index |= 1 << 31;
+                }
+                bytecode.extend_from_slice(&index.to_le_bytes());
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 fn tokenize_line(s: &str, line_num: usize) -> Result<Vec<String>, String> {
@@ -275,9 +733,8 @@ fn tokenize_line(s: &str, line_num: usize) -> Result<Vec<String>, String> {
         if c.is_whitespace() {
             chars.next();
         } else if c == '"' {
-            // Parse string token
             let mut str_tok = String::new();
-            str_tok.push(chars.next().unwrap()); // push opening quote
+            str_tok.push(chars.next().unwrap());
             let mut closed = false;
             while let Some(sc) = chars.next() {
                 str_tok.push(sc);
@@ -294,8 +751,26 @@ fn tokenize_line(s: &str, line_num: usize) -> Result<Vec<String>, String> {
                 return Err(format!("Unterminated string literal on line {}", line_num));
             }
             tokens.push(str_tok);
+        } else if c == '\'' {
+            let mut char_tok = String::new();
+            char_tok.push(chars.next().unwrap());
+            let mut closed = false;
+            while let Some(sc) = chars.next() {
+                char_tok.push(sc);
+                if sc == '\\' {
+                    if let Some(esc) = chars.next() {
+                        char_tok.push(esc);
+                    }
+                } else if sc == '\'' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return Err(format!("Unterminated char literal on line {}", line_num));
+            }
+            tokens.push(char_tok);
         } else {
-            // Regular token
             let mut tok = String::new();
             while let Some(&rc) = chars.peek() {
                 if rc.is_whitespace() {
@@ -308,19 +783,6 @@ fn tokenize_line(s: &str, line_num: usize) -> Result<Vec<String>, String> {
     }
 
     Ok(tokens)
-}
-
-fn get_const_size(arg: &str) -> Result<usize, String> {
-    if arg == "null" {
-        Ok(1 + 1) // 1 opcode + 1 tag
-    } else if arg.starts_with('"') && arg.ends_with('"') {
-        let parsed = parse_string_literal(arg)?;
-        Ok(1 + 1 + 4 + parsed.as_bytes().len())
-    } else if arg.contains('.') {
-        Ok(1 + 1 + 8) // 1 opcode + 1 tag + 8 f64 bytes
-    } else {
-        Ok(1 + 1 + 8) // 1 opcode + 1 tag + 8 i64 bytes
-    }
 }
 
 fn parse_string_literal(s: &str) -> Result<String, String> {
@@ -398,176 +860,395 @@ mod tests {
     #[test]
     fn test_assemble_simple() {
         let asm = "
-            # Comment
             nop
             pop
             halt
         ";
         let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        assert_eq!(module.functions.len(), 1);
+        let insts = &module.functions[0].instructions;
         let expected = vec![0x00, 0x04, 0x0F, 0x00];
-        assert_eq!(bc, expected);
+        assert_eq!(insts, &expected);
+    }
+
+    #[test]
+    fn test_assemble_try_catch_labels() {
+        let asm = "
+            .fn main
+                .try
+                    const \"Error message\"
+                    throw
+                .endtry
+                .catch
+                    store 0
+                    halt 1
+                .endcatch
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        let func = &module.functions[0];
+        assert_eq!(func.exception_table.entries.len(), 1);
+        let entry = &func.exception_table.entries[0];
+        assert_eq!(entry.depth, 0);
+        assert!(entry.catch_ip.is_some(), "should have catch_ip");
+        assert!(entry.finally_ip.is_none());
     }
 
     #[test]
     fn test_assemble_constants() {
         let asm = "
             const null
-            const 123
-            const -456
+            const 42
             const 3.14
+            const \"hello\"
             const 'A'
-            const '\\n'
-            const \"hello \\\"world\\\"\"
+            const 0x1F
+            halt
         ";
         let bc = assemble(asm).unwrap();
-        
-        let mut expected = vec![
-            0x01, 0x00, // CONST null
-            0x01, 0x01, // CONST Integer 123
+        let module = Module::from_bytes(&bc).unwrap();
+
+        let expected = vec![
+            Constant::Null,
+            Constant::Integer(42),
+            Constant::Float(3.14),
+            Constant::String("hello".to_string()),
+            Constant::Integer(65), // 'A'
+            Constant::Integer(31), // 0x1F
         ];
-        expected.extend_from_slice(&123i64.to_le_bytes());
-        
-        expected.extend_from_slice(&[0x01, 0x01]); // CONST Integer -456
-        expected.extend_from_slice(&((-456i64).to_le_bytes()));
-        
-        expected.extend_from_slice(&[0x01, 0x02]); // CONST Float 3.14
-        expected.extend_from_slice(&(3.14f64.to_le_bytes()));
-
-        expected.extend_from_slice(&[0x01, 0x03]); // CONST Char 'A'
-        expected.extend_from_slice(&(('A' as u32).to_le_bytes()));
-
-        expected.extend_from_slice(&[0x01, 0x03]); // CONST Char '\n'
-        expected.extend_from_slice(&(('\n' as u32).to_le_bytes()));
-
-        expected.extend_from_slice(&[0x01, 0x04]); // CONST String "hello \"world\""
-        let s = "hello \"world\"";
-        let s_len = s.len() as u32;
-        expected.extend_from_slice(&s_len.to_le_bytes());
-        expected.extend_from_slice(s.as_bytes());
-
-        assert_eq!(bc, expected);
+        assert_eq!(module.constants.constants, expected);
+        assert_eq!(module.functions[0].instructions.len(), 6 * 5 + 2);
     }
 
     #[test]
-    fn test_assemble_labels_and_jumps() {
+    fn test_assemble_all_opcodes() {
         let asm = "
-            start:
-                const 10
-                jz end
-                jmp start
-            end:
+            .fn main
+                nop
+                pop
+                add
+                sub
+                mul
+                div
+                eq
+                lt
+                dup
+                newobj
+                getattr
+                setattr
+                and
+                or
+                xor
+                not
+                shl
+                shr
+                throw
                 halt
+            .endfn
         ";
         let bc = assemble(asm).unwrap();
-        
-        // Let's compute expected offsets manually:
-        // offset 0: CONST 10 (1 opcode + 1 tag + 8 value = 10 bytes)
-        // offset 10: JZ end (1 opcode + 8 address = 9 bytes)
-        // offset 19: JMP start (1 opcode + 8 address = 9 bytes)
-        // offset 28: HALT (1 byte)
-        // Total size = 29 bytes.
-        // 'start' label = offset 0
-        // 'end' label = offset 28
-        
-        let mut expected = vec![];
-        // const 10
-        expected.extend_from_slice(&[0x01, 0x01]);
-        expected.extend_from_slice(&10i64.to_le_bytes());
-        // jz end (target offset = 28)
-        expected.push(0x0D);
-        expected.extend_from_slice(&28u64.to_le_bytes());
-        // jmp start (target offset = 0)
-        expected.push(0x0E);
-        expected.extend_from_slice(&0u64.to_le_bytes());
-        // halt
-        expected.push(0x0F);
-        expected.push(0x00);
-
-        assert_eq!(bc, expected);
+        let module = Module::from_bytes(&bc).unwrap();
+        let insts = &module.functions[0].instructions;
+        let expected = vec![
+            0x00, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+            0x16, 0x17, 0x18, 0x19, 0x1A, 0x0F, 0x00,
+        ];
+        assert_eq!(insts, &expected);
     }
 
     #[test]
-    fn test_assemble_subroutine_calls() {
+    fn test_assemble_load_store_and_jumps() {
+        // Offsets calculated by the new assembler (including inserted jmp for .endtry etc.)
         let asm = "
-            jmp main
-            func:
+            .fn main
+                const 0
+                store 0
+            loop:
+                load 0
+                const 10
+                lt
+                jz done
+                load 0
+                const 1
+                add
+                store 0
+                jmp loop
+            done:
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        let insts = &module.functions[0].instructions;
+        // Offsets: const0(5) store0(5) loop:10 load0(5) const10(5) lt(1) jz done(done=47)
+        // load0(5) const1(5) add(1) store0(5) jmp loop(loop=10) done:47 halt(2)
+        let expected = vec![
+            0x01, 0, 0, 0, 0,   // const 0
+            0x03, 0, 0, 0, 0,   // store 0
+            0x02, 0, 0, 0, 0,   // load 0
+            0x01, 1, 0, 0, 0,   // const 10
+            0x0A,                // lt
+            0x0D, 47, 0, 0, 0,  // jz done
+            0x02, 0, 0, 0, 0,   // load 0
+            0x01, 2, 0, 0, 0,   // const 1
+            0x05,                // add
+            0x03, 0, 0, 0, 0,   // store 0
+            0x0E, 10, 0, 0, 0,  // jmp loop
+            0x0F, 0,             // halt 0
+        ];
+        assert_eq!(insts, &expected);
+    }
+
+    #[test]
+    fn test_assemble_functions_and_calls() {
+        let asm = "
+            .fn main
+                call helper 2
+                halt 0
+            .endfn
+            .fn helper
+                ret
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        assert_eq!(module.functions.len(), 2);
+        assert_eq!(module.functions[0].name, "main");
+        assert_eq!(module.functions[1].name, "helper");
+        assert_eq!(
+            module.functions[0].instructions,
+            vec![0x01, 0, 0, 0, 0, 0x0B, 2, 0, 0, 0, 0x0F, 0]
+        );
+        assert_eq!(module.functions[1].instructions, vec![0x0C]);
+        assert_eq!(module.constants.constants, vec![Constant::Function(1)]);
+    }
+
+    #[test]
+    fn test_assemble_closure_upvalue_descriptors() {
+        let asm = "
+            .fn main
+                closure inner l 0 u 1
+                halt
+            .endfn
+            .fn inner
+                ret
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        // CLOSURE(func_const=0, num_upvalues=2, l 0 => 0x00000000, u 1 => 0x80000001)
+        assert_eq!(
+            module.functions[0].instructions,
+            vec![
+                0x1D, 0, 0, 0, 0,    // func constant
+                2, 0, 0, 0,           // num upvalues
+                0, 0, 0, 0,           // l 0
+                1, 0, 0, 0x80,        // u 1
+                0x0F, 0,              // halt
+            ]
+        );
+        assert_eq!(module.functions[1].instructions, vec![0x0C]);
+    }
+
+    #[test]
+    fn test_exception_table_directives() {
+        // try + catch
+        let asm = "
+            .fn main
+                .try
+                    nop
+                .endtry
+                .catch
+                    halt
+                .endcatch
+                halt
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        let func = &module.functions[0];
+        assert_eq!(func.exception_table.entries.len(), 1);
+        let e = &func.exception_table.entries[0];
+        assert!(e.catch_ip.is_some());
+        assert!(e.finally_ip.is_none());
+        assert_eq!(e.depth, 0);
+
+        // try + finally
+        let asm = "
+            .fn main
+                .try
+                    nop
+                .endtry
+                .finally
+                    nop
+                .endfinally
+                halt
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        let func = &module.functions[0];
+        assert_eq!(func.exception_table.entries.len(), 1);
+        let e = &func.exception_table.entries[0];
+        assert!(e.catch_ip.is_none());
+        assert!(e.finally_ip.is_some());
+
+        // try + catch + finally
+        let asm = "
+            .fn main
+                .try
+                    nop
+                .endtry
+                .catch
+                    nop
+                .endcatch
+                .finally
+                    nop
+                .endfinally
+                halt
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        let func = &module.functions[0];
+        assert_eq!(func.exception_table.entries.len(), 1);
+        let e = &func.exception_table.entries[0];
+        assert!(e.catch_ip.is_some());
+        assert!(e.finally_ip.is_some());
+        assert_eq!(e.depth, 0);
+    }
+
+    #[test]
+    fn test_nested_try_directives() {
+        // Nested try blocks: inner finally, outer catch
+        let asm = "
+            .fn main
+                .try
+                    .try
+                        const \"nested\"
+                        throw
+                    .endtry
+                    .finally
+                        nop
+                    .endfinally
+                .endtry
+                .catch
+                    halt
+                .endcatch
+                halt
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        let func = &module.functions[0];
+        assert_eq!(func.exception_table.entries.len(), 2);
+        // inner entry has deeper depth
+        let inner = func.exception_table.entries.iter().max_by_key(|e| e.depth).unwrap();
+        assert_eq!(inner.depth, 1);
+        assert!(inner.finally_ip.is_some());
+        let outer = func.exception_table.entries.iter().min_by_key(|e| e.depth).unwrap();
+        assert_eq!(outer.depth, 0);
+        assert!(outer.catch_ip.is_some());
+    }
+
+    #[test]
+    fn test_assemble_errors() {
+        // Unknown instruction
+        assert!(assemble("bogus\n").is_err());
+        // Undefined label
+        assert!(assemble("jmp nowhere\n").is_err());
+        // Unexpected argument
+        assert!(assemble("add 1\n").is_err());
+        // Missing required argument
+        assert!(assemble("load\n").is_err());
+        // Unterminated string literal
+        assert!(assemble("const \"abc\n").is_err());
+        // Invalid constant
+        assert!(assemble("const bogus\n").is_err());
+        // Invalid exit code for halt
+        assert!(assemble("halt notanumber\n").is_err());
+        // Duplicate local label
+        let dup = "
+            dup_lab:
+                nop
+            dup_lab:
+                nop
+            halt
+        ";
+        assert!(assemble(dup).is_err());
+        // Empty label name
+        assert!(assemble(":\n").is_err());
+        // call with too many args
+        assert!(assemble("call a 1 2\n").is_err());
+        // closure with missing upvalue index
+        assert!(assemble("closure inner l\n").is_err());
+    }
+
+    #[test]
+    fn test_halt_exit_code_encoding() {
+        let bc = assemble("halt 42\n").unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        assert_eq!(module.functions[0].instructions, vec![0x0F, 42]);
+
+        let bc = assemble("halt\n").unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+        assert_eq!(module.functions[0].instructions, vec![0x0F, 0]);
+    }
+
+    #[test]
+    fn test_module_round_trip() {
+        let asm = "
+            .fn main
+                const 1
+                const 2
+                add
+                halt 3
+            .endfn
+            .fn _fn_double
+                load 0
+                load 0
                 add
                 ret
-            main:
-                const 5
-                const 6
-                call func 2
-                halt
+            .endfn
         ";
         let bc = assemble(asm).unwrap();
-        
-        // Offset mapping:
-        // 0: JMP main (9 bytes) -> target = 11
-        // 9: func label
-        // 9: ADD (1 byte)
-        // 10: RET (1 byte)
-        // 11: main label
-        // 11: CONST 5 (10 bytes)
-        // 21: CONST 6 (10 bytes)
-        // 31: CALL func 2 (1 opcode + 8 addr + 4 args = 13 bytes) -> target = 9, args = 2
-        // 44: HALT (1 byte)
-        
-        let mut expected = vec![];
-        // jmp main (offset 11)
-        expected.push(0x0E);
-        expected.extend_from_slice(&11u64.to_le_bytes());
-        // add
-        expected.push(0x05);
-        // ret
-        expected.push(0x0C);
-        // const 5
-        expected.extend_from_slice(&[0x01, 0x01]);
-        expected.extend_from_slice(&5i64.to_le_bytes());
-        // const 6
-        expected.extend_from_slice(&[0x01, 0x01]);
-        expected.extend_from_slice(&6i64.to_le_bytes());
-        // call func 2 (addr = 9, args = 2)
-        expected.push(0x0B);
-        expected.extend_from_slice(&9u64.to_le_bytes());
-        expected.extend_from_slice(&2u32.to_le_bytes());
-        // halt
-        expected.push(0x0F);
-        expected.push(0x00);
+        let module = Module::from_bytes(&bc).unwrap();
+        let reb = module.to_bytes();
+        assert_eq!(bc, reb);
 
-        assert_eq!(bc, expected);
+        let decoded = Module::from_bytes(&reb).unwrap();
+        assert_eq!(decoded.name, "main");
+        assert_eq!(decoded.functions.len(), 2);
+        assert_eq!(decoded.functions[0].name, "main");
+        assert_eq!(decoded.functions[1].name, "_fn_double");
+        assert_eq!(decoded.constants.constants, module.constants.constants);
+        assert_eq!(
+            decoded.functions[0].instructions,
+            module.functions[0].instructions
+        );
     }
 
     #[test]
-    fn test_assembler_errors() {
-        assert!(assemble("const").is_err());
-        assert!(assemble("load").is_err());
-        assert!(assemble("load abc").is_err());
-        assert!(assemble("jz undefined_label").is_err());
-        assert!(assemble("duplicate:\nduplicate:\nhalt").is_err());
-        assert!(assemble("call func").is_err());
-        assert!(assemble("const \"unterminated").is_err());
-        assert!(assemble("halt 256").is_err());
-        assert!(assemble("halt -1").is_err());
-    }
-
-    #[test]
-    fn test_string_special_characters() {
-        // Test assembly of string with all escape sequences: \n, \r, \t, \\, \', \"
+    fn test_fn_directive_with_upvalue_count() {
         let asm = "
-            const \"line1\\nline2\\r\\twith\\\\slash\\\'single\\\"double\"
+            .fn counter 2
+                ret
+            .endfn
+            .fn main
+                halt
+            .endfn
         ";
         let bc = assemble(asm).unwrap();
-        
-        let mut expected = vec![0x01, 0x04]; // CONST String
-        let s = "line1\nline2\r\twith\\slash'single\"double";
-        let s_len = s.len() as u32;
-        expected.extend_from_slice(&s_len.to_le_bytes());
-        expected.extend_from_slice(s.as_bytes());
-        
-        assert_eq!(bc, expected);
-        
-        // Test invalid escape sequences
-        assert!(assemble("const \"invalid\\escape\"").is_err());
-        assert!(assemble("const \"dangling\\ \"").is_err());
+        let module = Module::from_bytes(&bc).unwrap();
+        let counter = module.functions.iter().find(|f| f.name == "counter").unwrap();
+        assert_eq!(counter.num_upvalues, 2);
+    }
+
+    #[test]
+    fn test_fn_directive_bad_upvalue_count() {
+        assert!(assemble(".fn foo abc\nhalt\n.endfn\n").is_err());
     }
 }

@@ -157,7 +157,7 @@ fn main() {
 
 fn print_vm_dump(vm: &vm::VM) {
     println!("\n================ VM FINAL STATE ================");
-    println!("Instruction Pointer (IP): {}", vm.ip);
+    println!("Instruction Pointer (IP): {}", vm.ip());
     println!("Status:                   {}", if vm.halted { "HALTED" } else { "RUNNING" });
     println!("\n[Operand Stack] (len={}):", vm.stack.len());
     if vm.stack.is_empty() {

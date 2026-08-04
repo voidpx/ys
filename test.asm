@@ -1,4 +1,4 @@
-main:
+.fn main
  closure f1
  call 0
  store 0
@@ -8,16 +8,18 @@ main:
  call 2
 
  halt
+.endfn
 
-f1:
+.fn f1
   const 10
   store 0
   const 11
   store 1
   closure _fn_f l 0 l 1
   ret
+.endfn
 
-_fn_f:
+.fn _fn_f
   load 0
   load 1
   add
@@ -28,3 +30,4 @@ _fn_f:
   load 2
   add
   ret
+.endfn
