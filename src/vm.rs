@@ -13,19 +13,6 @@ pub enum Exception {
     Custom(String),
 }
 
-impl Exception {
-    pub fn to_string(&self) -> String {
-        match self {
-            Exception::RuntimeError(s) => format!("RuntimeError: {}", s),
-            Exception::TypeError(s) => format!("TypeError: {}", s),
-            Exception::ReferenceError(s) => format!("ReferenceError: {}", s),
-            Exception::DivisionByZero => "Error: Division by zero".to_string(),
-            Exception::StackUnderflow => "Error: Stack underflow".to_string(),
-            Exception::NullPointer => "Error: Null pointer dereference".to_string(),
-            Exception::Custom(s) => format!("Error: {}", s),
-        }
-    }
-}
 
 /// Stack frame information for debugging
 #[derive(Debug, Clone)]
@@ -45,14 +32,6 @@ impl StackFrame {
     pub fn format(&self) -> String {
         format!("  at {}() [ip: 0x{:x}]", self.function_name, self.instruction_pointer)
     }
-}
-
-/// Handler for a try block
-#[derive(Debug, Clone)]
-pub struct ExceptionHandler {
-    pub catch_address: usize,  // Address to jump to for catch block
-    pub finally_address: Option<usize>,  // Optional finally block
-    pub stack_level: usize,    // Stack level when handler was set
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -140,10 +119,6 @@ pub enum UpValue {
 impl UpValue {
     pub fn new(frame_index: usize, slot_index: usize) -> Self {
         UpValue::Open { frame_index, slot_index }
-    }
-
-    pub fn new_closed(v: Value) -> Self {
-        UpValue::Closed(v)
     }
 
     pub fn close(&mut self, value: Value) {
@@ -447,7 +422,6 @@ pub struct VM {
     /// When set, EXIT_FINALLY will re-throw this message instead of resuming.
     pub pending_rethrow: Option<String>,
     pub stack_trace: Vec<StackFrame>,
-    pub function_map: HashMap<usize, String>,
     /// Name -> native implementation. Native functions receive pre-popped
     /// arguments and the heap (for formatting); they return `Some(value)` to
     /// push onto the operand stack or `None` for void calls.
@@ -515,15 +489,10 @@ impl VM {
             current_exception: None,
             pending_rethrow: None,
             stack_trace: Vec::new(),
-            function_map: HashMap::new(),
             native_functions: HashMap::new(),
         };
         vm.native_functions.insert("print".to_string(), native_print);
         vm
-    }
-
-    pub fn register_function(&mut self, offset: usize, name: String) {
-        self.function_map.insert(offset, name);
     }
 
     pub fn ip(&self) -> usize {

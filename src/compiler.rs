@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::rc::Rc;
 
 // use crate::compiler::Expr::FnExpr;
 
@@ -251,7 +250,7 @@ pub enum BinOp {
     Add, Sub, Mul, Div,
     Eq, NotEq, Lt, LtEq, Gt, GtEq,
     BitAnd, BitOr, BitXor, Shl, Shr,
-    And, Or, Not
+    And, Or
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -796,33 +795,40 @@ impl Parser {
 
 // ===== Code Generator =====
 
+#[derive(Debug, Clone, Copy)]
+enum VarRef {
+    Local(usize),
+    Upvalue(usize),
+}
+
 struct VarInfo {
     slot: usize,
     is_const: bool,
 }
 
 struct Scope {  
-    parent: Option<Rc<Scope>>,
     vars: Vec<HashMap<String, VarInfo>>,
     next_slot: usize,
-    loop_stack: Vec<(String, String)>, // (continue_label, break_label)
+    loop_stack: Vec<(String, String)>,
+    /// Variables captured from enclosing scopes, in order (upvalue slot index = position).
+    captures: Vec<String>,
 }
 
 impl Scope {
     fn new() -> Self {
-        Scope {parent: None, vars: vec![HashMap::new()], next_slot: 0, loop_stack: Vec::new() }
+        Scope {vars: vec![HashMap::new()], next_slot: 0, loop_stack: Vec::new(), captures: Vec::new() }
     }
 
-    fn with_params(parent:Option<Rc<Scope>>, params: &[String]) -> Self {
+    fn with_params(params: &[String]) -> Self {
         let mut map = HashMap::new();
         for (i, p) in params.iter().enumerate() {
             map.insert(p.clone(), VarInfo { slot: i, is_const: false});
         }
         Scope {
-            parent,
             vars: vec![map],
             next_slot: params.len(),
-            loop_stack: Vec::new()
+            loop_stack: Vec::new(),
+            captures: Vec::new(),
         }
     }
 
@@ -839,26 +845,149 @@ impl Scope {
         Ok(slot)
     }
 
-    fn lookup(&self, name: &str) -> Option<&VarInfo> {
+    /// Look up a variable, returning whether it's a local slot or an upvalue index.
+    fn lookup(&self, name: &str) -> Option<VarRef> {
         for scope in self.vars.iter().rev() {
             if let Some(info) = scope.get(name) {
-                return Some(info);
+                return Some(VarRef::Local(info.slot));
             }
+        }
+        // Check captures from enclosing functions
+        if let Some(idx) = self.captures.iter().position(|c| c == name) {
+            return Some(VarRef::Upvalue(idx));
         }
         None
     }
+
+    /// Look up a variable's const status (doesn't care about local vs upvalue).
+    fn is_const(&self, name: &str) -> bool {
+        for scope in self.vars.iter().rev() {
+            if let Some(info) = scope.get(name) {
+                return info.is_const;
+            }
+        }
+        false
+    }
 }
 
-struct CodeGen<'a> {
+// ---- Capture analysis for closures ----
+
+/// Result of analysing one function's free variables and nested captures.
+#[derive(Debug, Clone)]
+struct FnCaptures {
+    captures: Vec<String>,                  // ordered upvalue slots
+}
+
+/// Walk the AST and collect every `Ident` reference (excluding function names).
+fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::Const { value, .. } => collect_refs_expr(value, refs),
+        Stmt::Assign { name, value } => {
+            refs.push(name.clone());
+            collect_refs_expr(value, refs);
+        }
+        Stmt::FieldAssign { object, value, .. } => {
+            collect_refs_expr(object, refs);
+            collect_refs_expr(value, refs);
+        }
+        Stmt::If { condition, then_block, else_if_blocks, else_block } => {
+            collect_refs_expr(condition, refs);
+            for s in then_block { collect_refs_stmt(s, refs); }
+            for (cond, block) in else_if_blocks {
+                collect_refs_expr(cond, refs);
+                for s in block { collect_refs_stmt(s, refs); }
+            }
+            if let Some(block) = else_block {
+                for s in block { collect_refs_stmt(s, refs); }
+            }
+        }
+        Stmt::For { init, condition, update, body } => {
+            if let Some(s) = init { collect_refs_stmt(s, refs); }
+            if let Some(e) = condition { collect_refs_expr(e, refs); }
+            if let Some(s) = update { collect_refs_stmt(s, refs); }
+            for s in body { collect_refs_stmt(s, refs); }
+        }
+        Stmt::Return(Some(e)) => collect_refs_expr(e, refs),
+        Stmt::ExprStmt(e) | Stmt::Throw(e) => collect_refs_expr(e, refs),
+        _ => {}
+    }
+}
+
+fn collect_refs_expr(expr: &Expr, refs: &mut Vec<String>) {
+    match expr {
+        Expr::Ident(name) => refs.push(name.clone()),
+        Expr::Binary { left, right, .. } => {
+            collect_refs_expr(left, refs);
+            collect_refs_expr(right, refs);
+        }
+        Expr::Unary { operand, .. } => collect_refs_expr(operand, refs),
+        Expr::Call { args, .. } => {
+            for a in args { collect_refs_expr(a, refs); }
+        }
+        Expr::ObjectLit(fields) => {
+            for (_, v) in fields { collect_refs_expr(v, refs); }
+        }
+        Expr::FieldAccess { object, .. } => collect_refs_expr(object, refs),
+        _ => {}
+    }
+}
+
+/// Compute the ordered capture list for a function body.
+/// `params` are the formal parameters (already excluded).
+fn analyze_fn(params: &[String], body: &[Stmt]) -> FnCaptures {
+    let param_set: std::collections::HashSet<String> = params.iter().cloned().collect();
+    let mut local_set: std::collections::HashSet<String> = param_set.clone();
+
+    let mut nested: Vec<(String, FnCaptures)> = Vec::new();
+    let mut own_refs: Vec<String> = Vec::new();
+
+    for stmt in body {
+        if let Stmt::FnDecl { name: fn_name, params: fn_params, body: fn_body } = stmt {
+            local_set.insert(fn_name.clone());
+            let child = analyze_fn(fn_params, fn_body);
+            nested.push((fn_name.clone(), child));
+        } else {
+            // Collect local declarations for filtering
+            match stmt {
+                Stmt::Let { name, value } | Stmt::Const { name, value } => {
+                    local_set.insert(name.clone());
+                    collect_refs_expr(value, &mut own_refs);
+                }
+                _ => collect_refs_stmt(stmt, &mut own_refs),
+            }
+        }
+    }
+
+    // Direct captures: own_refs that are NOT locals or params
+    let mut captures: Vec<String> = Vec::new();
+    for r in &own_refs {
+        if !local_set.contains(r) && !captures.contains(r) {
+            captures.push(r.clone());
+        }
+    }
+
+    // Cascade: child captures that aren't our locals become our captures too
+    for (_, child) in &nested {
+        for cap in &child.captures {
+            if !local_set.contains(cap) && !captures.contains(cap) {
+                captures.push(cap.clone());
+            }
+        }
+    }
+
+    FnCaptures { captures }
+}
+
+struct CodeGen {
     output: Vec<String>,
     label_counter: usize,
-    // functions: HashMap<String, usize>, // name -> param count
-    globals: HashMap<&'a String, &'a Stmt>
+    in_main: bool,
+    fn_captures: std::collections::HashMap<String, FnCaptures>,
 }
 
-impl<'a> CodeGen<'a> {
+impl CodeGen {
     fn new() -> Self {
-        CodeGen { output: Vec::new(), label_counter: 0, globals: HashMap::new() }
+        CodeGen { output: Vec::new(), label_counter: 0, in_main: false, fn_captures: std::collections::HashMap::new() }
     }
 
     fn emit(&mut self, line: &str) {
@@ -871,370 +1000,383 @@ impl<'a> CodeGen<'a> {
         label
     }
 
-    fn gen_closure(&mut self, parent_scope:Option<&Scope>, name: &str, params: &[String], body: &[Stmt]) -> Result<(), String> {
+    /// Walk an AST slice and collect all nested `FnDecl` nodes.
+    fn collect_fns<'a>(stmts: &'a [Stmt]) -> Vec<(&'a str, &'a [String], &'a [Stmt])> {
+        let mut out = Vec::new();
+        for stmt in stmts {
+            if let Stmt::FnDecl { name, params, body } = stmt {
+                out.push((name.as_str(), params.as_slice(), body.as_slice()));
+                out.extend(Self::collect_fns(body));
+            }
+        }
+        out
+    }
+
+    /// Emit one `.fn …` definition (the body).
+    fn emit_fn_def(
+        &mut self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+        a: &FnCaptures,
+    ) -> Result<(), String> {
+        let fn_name = format!("__fn_{}", name);
+        self.emit(&format!(".fn {} {}", fn_name, a.captures.len()));
+
+        let mut fs = Scope::with_params(params);
+        fs.captures = a.captures.clone();
+
+        self.gen_stmts_slice(body, Some(&mut fs))?;
+
+        if self.output.last().map_or(true, |s| !s.starts_with("ret") && !s.starts_with("halt")) {
+            self.emit("const null");
+            self.emit("ret");
+        }
+        self.emit(".endfn");
         Ok(())
     }
 
-    fn generate(&mut self, program: Vec<&'a Stmt>) -> Result<String, String> {
-        // Separate function declarations from top-level statements
-        // let mut fn_decls = Vec::new();
-        // let mut var_decls = Vec::new();
-        // let mut other = Vec::new();
-        // for stmt in program {
-        //     match stmt {
-        //         Stmt::FnDecl { name, .. } => {self.globals.insert(name,  &stmt);}
-        //         Stmt::Let { name, .. } => {self.globals.insert(name, &stmt);}
-        //         Stmt::Const { name, ..} => {self.globals.insert(name, &stmt);}
-        //          s => other.push(s),
-        //         }
-        //     }
-            
-        // self.emit("jmp __main");
-        // let globals: Vec<&Stmt> = self.globals.values().copied().collect();
-        // for stmt in globals {
-        //     match stmt {
-        //         Stmt::Let {..}   | Stmt::Const { .. } => {
-        //             self.gen_stmt(stmt, None)?;
-        //         }
-    
-        //         Stmt::FnDecl { name, params, body } => {
-        //             self.emit(&format!("__fn_{}:", name));
-        //             let mut fs = Scope::with_params(params);
-        //             self.gen_stmts(body, &mut fs)?;
-        //             self.emit("const null");
-        //             self.emit("ret");
-        //         },
-        //         s => panic!("Unexpected global statement: {:?}", s),
-        //     }
-        // }
-        
-        // // Generate main
-        // self.emit("__main:");
-        // self.gen_stmts(&other, None)?;
-        // self.emit("halt 0");
+    fn generate(&mut self, program: &[Stmt]) -> Result<String, String> {
+        // 1. Collect ALL function declarations (top-level + nested)
+        let all_fns = Self::collect_fns(program);
 
-        // Ok(self.output.join("\n"))
-        Err("not implemented".to_string())
+        // 2. Compute capture analysis for every function
+        let mut analyses: std::collections::HashMap<String, FnCaptures> = all_fns.iter()
+            .map(|(name, params, body)| {
+                (name.to_string(), analyze_fn(params, body))
+            })
+            .collect();
+        self.fn_captures = analyses.clone();
+
+        // 3. Emit `.fn main`
+        self.emit(".fn main");
+        self.in_main = true;
+
+        let mut main_scope = Scope::new();
+
+        // Emit main body — skip top-level FnDecl (emitted in step 4)
+        for stmt in program {
+            if !matches!(stmt, Stmt::FnDecl { .. }) {
+                self.gen_stmt(stmt, Some(&mut main_scope))?;
+            }
+        }
+
+        if self.output.last().map_or(true, |s| !s.starts_with("ret") && !s.starts_with("halt")) {
+            self.emit("halt 0");
+        }
+        self.emit(".endfn");
+        self.in_main = false;
+
+        // 4. Emit all function bodies (top-level + nested)
+        for (name, params, body) in &all_fns {
+            if let Some(a) = analyses.remove(*name) {
+                self.emit_fn_def(name, params, body, &a)?;
+            }
+        }
+
+        Ok(self.output.join("\n"))
     }
 
-    fn gen_stmts(&mut self, stmts: &[Stmt], mut scope: Option<&mut Scope>) -> Result<(), String> {
+    fn gen_stmts(&mut self, stmts: &[&Stmt], mut scope: Option<&mut Scope>) -> Result<(), String> {
         for stmt in stmts {
             self.gen_stmt(stmt, scope.as_deref_mut())?;
         }
         Ok(())
     }
 
+    fn gen_stmts_slice(&mut self, stmts: &[Stmt], scope: Option<&mut Scope>) -> Result<(), String> {
+        let refs: Vec<&Stmt> = stmts.iter().collect();
+        self.gen_stmts(&refs, scope)
+    }
+
     fn gen_stmt(&mut self, stmt: &Stmt, mut scope: Option<&mut Scope>) -> Result<(), String> {
-        // match stmt {
-        //     Stmt::Let { name, value } => {
-        //         self.gen_expr(value, scope.as_deref_mut())?;
-        //         let slot = scope.declare(name, false)?;
-        //         if scope.is_top_level {
-        //             self.emit(&format!("gstore \"{}\"", escape_string(name)));
-        //         } else {
-        //             self.emit(&format!("store {}", slot));
-        //         }
-        //     }
-        //     Stmt::Const { name, value } => {
-        //         self.gen_expr(value, scope)?;
-        //         let slot = scope.declare(name, true)?;
-        //         if scope.is_top_level {
-        //             self.emit(&format!("gstore \"{}\"", escape_string(name)));
-        //         } else {
-        //             self.emit(&format!("store {}", slot));
-        //         }
-        //     }
-        //     Stmt::Assign { name, value } => {
-        //         let info = scope.lookup(name)
-        //             .ok_or_else(|| format!("Undefined variable '{}'", name))?;
-        //         if info.is_const {
-        //             return Err(format!("Cannot reassign const variable '{}'", name));
-        //         }
-        //         let is_global = info.is_global;
-        //         let slot = info.slot;
-        //         self.gen_expr(value, scope)?;
-        //         if is_global {
-        //             self.emit(&format!("gstore \"{}\"", escape_string(name)));
-        //         } else {
-        //             self.emit(&format!("store {}", slot));
-        //         }
-        //     }
-        //     Stmt::FieldAssign { object, field, value } => {
-        //         self.gen_expr(object, scope)?;
-        //         self.emit(&format!("const \"{}\"", escape_string(field)));
-        //         self.gen_expr(value, scope)?;
-        //         self.emit("setattr");
-        //     }
-        //     Stmt::If { condition, then_block, else_if_blocks, else_block } => {
-        //         let end_label = self.new_label("if_end_");
-        //         let mut next_label = self.new_label("if_elif_");
+        let scope = scope.as_deref_mut().ok_or("expected scope")?;
+        match stmt {
+            Stmt::Let { name, value } => {
+                self.gen_expr(value, Some(scope))?;
+                let slot = scope.declare(name, false)?;
+                self.emit(&format!("store {}", slot));
+            }
+            Stmt::Const { name, value } => {
+                self.gen_expr(value, Some(scope))?;
+                let slot = scope.declare(name, true)?;
+                self.emit(&format!("store {}", slot));
+            }
+            Stmt::Assign { name, value } => {
+                let vr = scope.lookup(name)
+                    .ok_or_else(|| format!("Undefined variable '{}'", name))?;
+                if scope.is_const(name) {
+                    return Err(format!("Cannot reassign const variable '{}'", name));
+                }
+                self.gen_expr(value, Some(scope))?;
+                match vr {
+                    VarRef::Local(slot) => self.emit(&format!("store {}", slot)),
+                    VarRef::Upvalue(idx) => self.emit(&format!("store_upvalue {}", idx)),
+                }
+            }
+            Stmt::FieldAssign { object, field, value } => {
+                self.gen_expr(object, Some(scope))?;
+                self.emit(&format!("const \"{}\"", escape_string(field)));
+                self.gen_expr(value, Some(scope))?;
+                self.emit("setattr");
+            }
+            Stmt::If { condition, then_block, else_if_blocks, else_block } => {
+                let end_label = self.new_label("if_end_");
+                let mut next_label = self.new_label("if_elif_");
 
-        //         // if
-        //         self.gen_expr(condition, scope)?;
-        //         self.emit(&format!("jz {}", next_label));
-        //         scope.push();
-        //         self.gen_stmts(then_block, scope)?;
-        //         scope.pop();
-        //         self.emit(&format!("jmp {}", end_label));
+                self.gen_expr(condition, Some(scope))?;
+                self.emit(&format!("jz {}", next_label));
+                scope.push();
+                self.gen_stmts_slice(then_block, Some(scope))?;
+                scope.pop();
+                self.emit(&format!("jmp {}", end_label));
 
-        //         // else if
-        //         for (cond, block) in else_if_blocks {
-        //             self.emit(&format!("{}:", next_label));
-        //             next_label = self.new_label("if_elif_");
-        //             self.gen_expr(cond, scope)?;
-        //             self.emit(&format!("jz {}", next_label));
-        //             scope.push();
-        //             self.gen_stmts(block, scope)?;
-        //             scope.pop();
-        //             self.emit(&format!("jmp {}", end_label));
-        //         }
+                for (cond, block) in else_if_blocks {
+                    self.emit(&format!("{}:", next_label));
+                    next_label = self.new_label("if_elif_");
+                    self.gen_expr(cond, Some(scope))?;
+                    self.emit(&format!("jz {}", next_label));
+                    scope.push();
+                    self.gen_stmts_slice(block, Some(scope))?;
+                    scope.pop();
+                    self.emit(&format!("jmp {}", end_label));
+                }
+                self.emit(&format!("{}:", next_label));
+                if let Some(block) = else_block {
+                    scope.push();
+                    self.gen_stmts_slice(block, Some(scope))?;
+                    scope.pop();
+                }
+                self.emit(&format!("{}:", end_label));
+            }
+            Stmt::For { init, condition, update, body } => {
+                let start_label = self.new_label("loop_start_");
+                let cont_label = self.new_label("loop_cont_");
+                let end_label = self.new_label("loop_end_");
 
-        //         self.emit(&format!("{}:", next_label));
-        //         // else
-        //         if let Some(block) = else_block {
-        //             scope.push();
-        //             self.gen_stmts(block, scope)?;
-        //             scope.pop();
-        //         }
-        //         self.emit(&format!("{}:", end_label));
-        //     }
-        //     Stmt::For { init, condition, update, body } => {
-        //         let start_label = self.new_label("loop_start_");
-        //         let cont_label = self.new_label("loop_cont_");
-        //         let end_label = self.new_label("loop_end_");
+                scope.push();
+                scope.loop_stack.push((cont_label.clone(), end_label.clone()));
 
-        //         scope.push();
-        //         scope.loop_stack.push((cont_label.clone(), end_label.clone()));
+                if let Some(init) = init {
+                    self.gen_stmt(init, Some(scope))?;
+                }
+                self.emit(&format!("{}:", start_label));
+                if let Some(cond) = condition {
+                    self.gen_expr(cond, Some(scope))?;
+                    self.emit(&format!("jz {}", end_label));
+                }
+                self.gen_stmts_slice(body, Some(scope))?;
+                self.emit(&format!("{}:", cont_label));
+                if let Some(upd) = update {
+                    self.gen_stmt(upd, Some(scope))?;
+                }
+                self.emit(&format!("jmp {}", start_label));
+                self.emit(&format!("{}:", end_label));
 
-        //         if let Some(init) = init {
-        //             self.gen_stmt(init, scope)?;
-        //         }
-        //         self.emit(&format!("{}:", start_label));
-        //         if let Some(cond) = condition {
-        //             self.gen_expr(cond, scope)?;
-        //             self.emit(&format!("jz {}", end_label));
-        //         }
-        //         self.gen_stmts(body, scope)?;
-        //         self.emit(&format!("{}:", cont_label));
-        //         if let Some(upd) = update {
-        //             self.gen_stmt(upd, scope)?;
-        //         }
-        //         self.emit(&format!("jmp {}", start_label));
-        //         self.emit(&format!("{}:", end_label));
+                scope.loop_stack.pop();
+                scope.pop();
+            }
+            Stmt::Return(expr) => {
+                if self.in_main {
+                    match expr {
+                        Some(Expr::IntLit(n)) if *n >= 0 && *n <= 255 => {
+                            self.emit(&format!("halt {}", n));
+                        }
+                        Some(e) => {
+                            self.gen_expr(e, Some(scope))?;
+                            self.emit("pop");
+                            self.emit("halt 0");
+                        }
+                        None => {
+                            self.emit("halt 0");
+                        }
+                    }
+                } else {
+                    match expr {
+                        Some(e) => {
+                            self.gen_expr(e, Some(scope))?;
+                        }
+                        None => {
+                            self.emit("const null");
+                        }
+                    }
+                    self.emit("ret");
+                }
+            }
+            Stmt::Break => {
+                let label = scope.loop_stack.last()
+                    .ok_or_else(|| "'break' outside of loop".to_string())?
+                    .1.clone();
+                self.emit(&format!("jmp {}", label));
+            }
+            Stmt::Continue => {
+                let label = scope.loop_stack.last()
+                    .ok_or_else(|| "'continue' outside of loop".to_string())?
+                    .0.clone();
+                self.emit(&format!("jmp {}", label));
+            }
+            Stmt::ExprStmt(expr) => {
+                self.gen_expr(expr, Some(scope))?;
+                self.emit("pop");
+            }
+            Stmt::FnDecl { name, params: _, body: _ } => {
+                let child_a = self.fn_captures.get(name.as_str()).cloned()
+                    .unwrap_or_else(|| FnCaptures { captures: vec![] });
+                let mut parts = vec![format!("closure __fn_{}", name)];
+                for cap_name in &child_a.captures {
+                    match scope.lookup(cap_name) {
+                        Some(VarRef::Local(slot)) => parts.push(format!("l {}", slot)),
+                        Some(VarRef::Upvalue(uv_idx)) => parts.push(format!("u {}", uv_idx)),
+                        None => return Err(format!(
+                            "Captured variable '{}' not found in scope of '{}'",
+                            cap_name, name
+                        )),
+                    }
+                }
+                self.emit(&parts.join(" "));
+                // Store the closure into a local variable so it can be called
+                let slot = scope.declare(name, true)?;
+                self.emit(&format!("store {}", slot));
+            }
+            Stmt::Try { try_block, catch_block, finally_block } => {
+                self.emit(".try");
+                scope.push();
+                self.gen_stmts_slice(try_block, Some(scope))?;
+                scope.pop();
+                self.emit(".endtry");
 
-        //         scope.loop_stack.pop();
-        //         scope.pop();
-        //     }
-        //     Stmt::Return(expr) => {
-        //         if scope.is_top_level {
-        //             match expr {
-        //                 Some(Expr::IntLit(n)) if *n >= 0 && *n <= 255 => {
-        //                     self.emit(&format!("halt {}", n));
-        //                 }
-        //                 Some(e) => {
-        //                     self.gen_expr(e, scope)?;
-        //                     self.emit("pop");
-        //                     self.emit("halt 0");
-        //                 }
-        //                 None => {
-        //                     self.emit("halt 0");
-        //                 }
-        //             }
-        //         } else {
-        //             match expr {
-        //                 Some(e) => {
-        //                     self.gen_expr(e, scope)?;
-        //                     self.emit("ret");
-        //                 }
-        //                 None => {
-        //                     self.emit("const null");
-        //                     self.emit("ret");
-        //                 }
-        //             }
-        //         }
-        //     }
-        //     Stmt::Break => {
-        //         let label = scope.loop_stack.last()
-        //             .ok_or_else(|| "'break' outside of loop".to_string())?
-        //             .1.clone();
-        //         self.emit(&format!("jmp {}", label));
-        //     }
-        //     Stmt::Continue => {
-        //         let label = scope.loop_stack.last()
-        //             .ok_or_else(|| "'continue' outside of loop".to_string())?
-        //             .0.clone();
-        //         self.emit(&format!("jmp {}", label));
-        //     }
-        //     Stmt::ExprStmt(expr) => {
-        //         self.gen_expr(expr, scope)?;
-        //         self.emit("pop");
-        //     }
-        //     Stmt::FnDecl { .. } => {
-        //         return Err("Function declarations are only allowed at the top level".to_string());
-        //     }
-        //     Stmt::Try {
-        //         try_block,
-        //         catch_block,
-        //         finally_block,
-        //     } => {
-        //         let catch_label = self.new_label("try_catch_");
-        //         let end_label = self.new_label("try_end_");
-                
-        //         // Setup exception handler to jump to catch block
-        //         self.emit(&format!("try {}", catch_label));
-                
-        //         // Generate try block
-        //         scope.push();
-        //         self.gen_stmts(try_block, scope)?;
-        //         scope.pop();
-                
-        //         // Pop the handler after successful try
-        //         self.emit("catch_pop");
-        //         self.emit("pop"); // discard the exception message
-        //         self.emit(&format!("jmp {}", end_label));
-                
-        //         // Catch block
-        //         if let Some((var_name, catch_stmts)) = catch_block {
-        //             self.emit(&format!("{}:", catch_label));
-        //             self.emit("catch_pop"); // get exception as string
-        //             scope.push();
-        //             let slot = scope.declare(&var_name, false)?;
-        //             self.emit(&format!("store {}", slot));
-        //             self.gen_stmts(catch_stmts, scope)?;
-        //             scope.pop();
-        //             self.emit(&format!("jmp {}", end_label));
-        //         } else {
-        //             self.emit(&format!("{}:", catch_label));
-        //             self.emit("catch_pop");
-        //             self.emit("pop");
-        //             self.emit(&format!("jmp {}", end_label));
-        //         }
-                
-        //         // Finally block (always executes)
-        //         self.emit(&format!("{}:", end_label));
-        //         if let Some(finally_stmts) = finally_block {
-        //             scope.push();
-        //             self.gen_stmts(finally_stmts, scope)?;
-        //             scope.pop();
-        //         }
-        //     }
-        //     Stmt::Throw(expr) => {
-        //         self.gen_expr(expr, scope)?;
-        //         self.emit("throw");
-        //     }
-        // }
+                if let Some((var_name, catch_stmts)) = catch_block {
+                    self.emit(".catch");
+                    scope.push();
+                    let slot = scope.declare(var_name, false)?;
+                    self.emit(&format!("store {}", slot));
+                    self.gen_stmts_slice(catch_stmts, Some(scope))?;
+                    scope.pop();
+                    self.emit(".endcatch");
+                }
+
+                if let Some(finally_stmts) = finally_block {
+                    self.emit(".finally");
+                    scope.push();
+                    self.gen_stmts_slice(finally_stmts, Some(scope))?;
+                    scope.pop();
+                    self.emit(".endfinally");
+                }
+            }
+            Stmt::Throw(expr) => {
+                self.gen_expr(expr, Some(scope))?;
+                self.emit("throw");
+            }
+        }
         Ok(())
     }
 
     fn gen_expr(&mut self, expr: &Expr, mut scope: Option<&mut Scope>) -> Result<(), String> {
-        // match expr {
-        //     Expr::IntLit(n) => self.emit(&format!("const {}", n)),
-        //     Expr::FloatLit(f) => {
-        //         let s = f.to_string();
-        //         if s.contains('.') { self.emit(&format!("const {}", s)); }
-        //         else { self.emit(&format!("const {}.0", s)); }
-        //     }
-        //     Expr::StringLit(s) => self.emit(&format!("const \"{}\"", escape_string(s))),
-        //     Expr::CharLit(c) => self.emit(&format!("const '{}'", escape_char(*c))),
-        //     Expr::NullLit => self.emit("const null"),
-        //     Expr::Ident(name) => {
-        //         let info = scope.lookup(name)
-        //             .ok_or_else(|| format!("Undefined variable '{}'", name))?;
-        //         if info.is_global {
-        //             self.emit(&format!("gload \"{}\"", escape_string(name)));
-        //         } else {
-        //             self.emit(&format!("load {}", info.slot));
-        //         }
-        //     }
-        //     Expr::Binary { op, left, right } => {
-        //         match op {
-        //             BinOp::Add => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("add"); }
-        //             BinOp::Sub => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("sub"); }
-        //             BinOp::Mul => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("mul"); }
-        //             BinOp::Div => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("div"); }
-        //             BinOp::Eq => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("eq"); }
-        //             BinOp::NotEq => {
-        //                 self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
-        //                 self.emit("eq"); self.emit("const 0"); self.emit("eq");
-        //             }
-        //             BinOp::Lt => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("lt"); }
-        //             BinOp::Gt => {
-        //                 // a > b  ≡  b < a
-        //                 self.gen_expr(right, scope)?; self.gen_expr(left, scope)?; self.emit("lt");
-        //             }
-        //             BinOp::GtEq => {
-        //                 // a >= b  ≡  NOT (a < b)
-        //                 self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
-        //                 self.emit("lt"); self.emit("const 0"); self.emit("eq");
-        //             }
-        //             BinOp::LtEq => {
-        //                 // a <= b  ≡  NOT (b < a)
-        //                 self.gen_expr(right, scope)?; self.gen_expr(left, scope)?;
-        //                 self.emit("lt"); self.emit("const 0"); self.emit("eq");
-        //             }
-        //             BinOp::BitAnd => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("and"); }
-        //             BinOp::BitOr => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("or"); }
-        //             BinOp::BitXor => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("xor"); }
-        //             BinOp::Shl => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("shl"); }
-        //             BinOp::Shr => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("shr"); }
-        //             BinOp::And => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("and"); }
-        //             BinOp::Or => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("or"); }
-        //             BinOp::Not => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.emit("xor"); }
-        //         }
-        //     }
-        //     Expr::Unary { op, operand } => {
-        //         match op {
-        //             UnOp::Neg => {
-        //                 self.emit("const 0");
-        //                 self.gen_expr(operand, scope)?;
-        //                 self.emit("sub");
-        //             }
-        //             UnOp::BitNot => {
-        //                 self.gen_expr(operand, scope)?;
-        //                 self.emit("not");
-        //             }
-        //             UnOp::Not => {
-        //                 self.gen_expr(operand, scope)?;
-        //                 self.emit("const 0");
-        //                 self.emit("eq");
-        //             }
-        //         }
-        //     }
-        //     Expr::Call { name, args } => {
-        //         let expected = self.functions.get(name)
-        //             .ok_or_else(|| format!("Undefined function '{}'", name))?;
-        //         if args.len() != *expected {
-        //             return Err(format!("Function '{}' expects {} args, got {}", name, expected, args.len()));
-        //         }
-        //         for arg in args {
-        //             self.gen_expr(arg, scope)?;
-        //         }
-        //         self.emit(&format!("call __fn_{} {}", name, args.len()));
-        //     }
-        //     Expr::ObjectLit(fields) => {
-        //         self.emit("newobj");
-        //         for (key, value) in fields {
-        //             self.emit("dup");
-        //             self.emit(&format!("const \"{}\"", escape_string(key)));
-        //             self.gen_expr(value, scope)?;
-        //             self.emit("setattr");
-        //         }
-        //     }
-        //     Expr::FieldAccess { object, field } => {
-        //         self.gen_expr(object, scope)?;
-        //         self.emit(&format!("const \"{}\"", escape_string(field)));
-        //         self.emit("getattr");
-        //     }
-        //     FnExpr { name, params, body } => {
-        //         let fn_label = self.new_label("lambda_");
-        //         self.emit(&format!("jmp {}", fn_label));
-        //         let mut fs = Scope::with_params(params, Some(scope));
-        //         self.emit(&format!("{}:", fn_label));
-        //         self.gen_stmts(body, &mut fs)?;
-        //         self.emit("const null");
-        //         self.emit("ret");
-        //     }
-        // }
+        let scope = scope.as_deref_mut().ok_or("expected scope")?;
+        match expr {
+            Expr::IntLit(n) => self.emit(&format!("const {}", n)),
+            Expr::FloatLit(f) => {
+                let s = f.to_string();
+                if s.contains('.') { self.emit(&format!("const {}", s)); }
+                else { self.emit(&format!("const {}.0", s)); }
+            }
+            Expr::StringLit(s) => self.emit(&format!("const \"{}\"", escape_string(s))),
+            Expr::CharLit(c) => self.emit(&format!("const '{}'", escape_char(*c))),
+            Expr::NullLit => self.emit("const null"),
+            Expr::Ident(name) => {
+                let vr = scope.lookup(name)
+                    .ok_or_else(|| format!("Undefined variable '{}'", name))?;
+                match vr {
+                    VarRef::Local(slot) => self.emit(&format!("load {}", slot)),
+                    VarRef::Upvalue(idx) => self.emit(&format!("load_upvalue {}", idx)),
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                match op {
+                    BinOp::Add => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("add"); }
+                    BinOp::Sub => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("sub"); }
+                    BinOp::Mul => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("mul"); }
+                    BinOp::Div => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("div"); }
+                    BinOp::Eq => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("eq"); }
+                    BinOp::NotEq => {
+                        self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?;
+                        self.emit("eq"); self.emit("const 0"); self.emit("eq");
+                    }
+                    BinOp::Lt => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("lt"); }
+                    BinOp::Gt => {
+                        self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?; self.emit("lt");
+                    }
+                    BinOp::GtEq => {
+                        self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?;
+                        self.emit("lt"); self.emit("const 0"); self.emit("eq");
+                    }
+                    BinOp::LtEq => {
+                        self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?;
+                        self.emit("lt"); self.emit("const 0"); self.emit("eq");
+                    }
+                    BinOp::BitAnd => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("and"); }
+                    BinOp::BitOr => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("or"); }
+                    BinOp::BitXor => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("xor"); }
+                    BinOp::Shl => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("shl"); }
+                    BinOp::Shr => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("shr"); }
+                    BinOp::And => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("and"); }
+                    BinOp::Or => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("or"); }
+                }
+            }
+            Expr::Unary { op, operand } => {
+                match op {
+                    UnOp::Neg => {
+                        self.emit("const 0");
+                        self.gen_expr(operand, Some(scope))?;
+                        self.emit("sub");
+                    }
+                    UnOp::BitNot => {
+                        self.gen_expr(operand, Some(scope))?;
+                        self.emit("not");
+                    }
+                    UnOp::Not => {
+                        self.gen_expr(operand, Some(scope))?;
+                        self.emit("const 0");
+                        self.emit("eq");
+                    }
+                }
+            }
+            Expr::Call { name, args } => {
+                for arg in args {
+                    self.gen_expr(arg, Some(scope))?;
+                }
+                // Check if `name` is a local/upvalue (nested closure) or a
+                // top-level function name.
+                match scope.lookup(name) {
+                    Some(VarRef::Local(slot)) => {
+                        self.emit(&format!("load {}", slot));
+                        self.emit(&format!("call {}", args.len()));
+                    }
+                    Some(VarRef::Upvalue(idx)) => {
+                        self.emit(&format!("load_upvalue {}", idx));
+                        self.emit(&format!("call {}", args.len()));
+                    }
+                    None => {
+                        let fn_name = format!("__fn_{}", name);
+                        self.emit(&format!("call {} {}", fn_name, args.len()));
+                    }
+                }
+            }
+            Expr::ObjectLit(fields) => {
+                self.emit("newobj");
+                for (key, value) in fields {
+                    self.emit("dup");
+                    self.emit(&format!("const \"{}\"", escape_string(key)));
+                    self.gen_expr(value, Some(scope))?;
+                    self.emit("setattr");
+                }
+            }
+            Expr::FieldAccess { object, field } => {
+                self.gen_expr(object, Some(scope))?;
+                self.emit(&format!("const \"{}\"", escape_string(field)));
+                self.emit("getattr");
+            }
+        }
         Ok(())
     }
 }
@@ -1281,28 +1423,7 @@ pub fn compile(source: &str) -> Result<String, String> {
     let mut parser = Parser::new(tokens);
     let program = parser.parse_program()?;
     let mut codegen = CodeGen::new();
-    // codegen.generate(program)
-
-    Err("Not implemented".to_owned())
-}
-
-/// Extract function metadata from assembly code
-/// Returns a vector of (function_name, line_number) tuples
-pub fn extract_function_metadata(assembly: &str) -> Vec<(String, usize)> {
-    let mut functions: Vec<(String, usize)> = Vec::new();
-    
-    for (line_idx, line) in assembly.lines().enumerate() {
-        let trimmed = line.trim();
-        // Look for labels like __fn_name: and extract the function name
-        if trimmed.starts_with("__fn_") && trimmed.ends_with(':') {
-            let label = &trimmed[..trimmed.len() - 1];  // Remove trailing ':'
-            if let Some(fn_name) = label.strip_prefix("__fn_") {
-                functions.push((fn_name.to_string(), line_idx));
-            }
-        }
-    }
-    
-    functions
+    codegen.generate(&program)
 }
 
 // ===== Tests =====
@@ -1498,6 +1619,90 @@ mod tests {
             if c == "hello world" { return 1; }
             return 0;
         "#;
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_simple_closure() {
+        let code = "
+            fn make_counter() {
+                let count = 0;
+                fn inc() {
+                    count = count + 1;
+                }
+                fn get() {
+                    return count;
+                }
+                inc();
+                inc();
+                return get();
+            }
+            let result = make_counter();
+            if result == 2 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_nested_closure() {
+        let code = "
+            fn outer() {
+                let x = 10;
+                fn middle() {
+                    fn inner() {
+                        return x;
+                    }
+                    return inner();
+                }
+                return middle();
+            }
+            let result = outer();
+            if result == 10 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_closure_captures_through_non_capturing_intermediate() {
+        // middle doesn't reference `x` directly, but inner does — so middle
+        // must pass `x` through as an upvalue to inner.  outer() returns the
+        // inner closure; calling f() yields x = 42.
+        let code = "
+            fn outer() {
+                let x = 42;
+                fn middle() {
+                    fn inner() {
+                        return x;
+                    }
+                    return inner;
+                }
+                return middle();
+            }
+            let f = outer();
+            let result = f();
+            if result == 42 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_closure_with_multiple_upvalues() {
+        let code = "
+            fn make_adder() {
+                let a = 5;
+                let b = 7;
+                fn add() {
+                    return a + b;
+                }
+                return add();
+            }
+            let result = make_adder();
+            if result == 12 { return 1; }
+            return 0;
+        ";
         assert_eq!(run_script(code).unwrap(), 1);
     }
 }

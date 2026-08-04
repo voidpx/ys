@@ -21,8 +21,6 @@ enum Statement {
     },
 }
 
-pub const FN:&str = ".fn";
-pub const END_FN:&str = ".endfn";
 
 pub const TRY:&str = ".try";
 pub const END_TRY:&str = ".endtry";
@@ -34,18 +32,6 @@ pub const END_FINALLY:&str = ".endfinally";
 pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     let module = assemble_to_module(source)?;
     Ok(module.to_bytes())
-}
-
-pub fn assemble_with_metadata(
-    source: &str,
-) -> Result<(Vec<u8>, HashMap<usize, String>), String> {
-    let module = assemble_to_module(source)?;
-    let mut metadata = HashMap::new();
-    for (idx, func) in module.functions.iter().enumerate() {
-        metadata.insert(idx, func.name.clone());
-    }
-    let bytes = module.to_bytes();
-    Ok((bytes, metadata))
 }
 
 pub fn assemble_to_module(source: &str) -> Result<Module, String> {
@@ -332,7 +318,7 @@ fn assemble_function(
 
     // 4. Exception table
     let mut exception_table = ExceptionTable::new();
-    for (id, layout) in layouts.iter().enumerate() {
+    for (_id, layout) in layouts.iter().enumerate() {
         exception_table.add(ExceptionEntry {
             start_ip: layout.start_ip,
             end_ip: layout.end_ip,

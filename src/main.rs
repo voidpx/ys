@@ -1,4 +1,3 @@
-mod instr;
 mod vm;
 mod assembler;
 mod compiler;
@@ -10,16 +9,63 @@ use std::process;
 
 fn print_usage() {
     println!("Usage:");
-    println!("  ys assemble <src-file> <dest-file> [--debug]   Assemble source code into bytecode");
+    println!("  ys <source-file> [--debug]                    Compile and run a YS source file");
+    println!("  ys compile <src-file>                          Compile YS source to assembly");
+    println!("  ys assemble <src-file> <dest-file> [--debug]   Assemble into bytecode");
     println!("  ys run <bin-file> [--debug]                    Run compiled bytecode");
-    println!("  ys run-asm <src-file> [--debug]                Assemble and run source code immediately");
+    println!("  ys run-asm <src-file> [--debug]                Assemble and run assembly");
+    println!("  ys run-ys <src-file> [--debug]                 Compile, assemble, and run YS source");
     println!("\nFlags:");
     println!("  --debug   Enable verbose instruction tracing and GC prints");
 }
 
+/// Shared VM execution: set up debug / GC threshold, run, print dump.
+fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
+    let mut virtual_machine = vm::VM::new(bytecode);
+    virtual_machine.debug = debug;
+    virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 };
+
+    println!("Executing VM...");
+    match virtual_machine.run() {
+        Ok(exit_code) => {
+            println!("Execution completed successfully.");
+            print_vm_dump(&virtual_machine);
+            process::exit(exit_code as i32);
+        }
+        Err(e) => {
+            eprintln!("VM Runtime Error: {}", e);
+            print_vm_dump(&virtual_machine);
+            process::exit(1);
+        }
+    }
+}
+
+/// Compile + assemble + run a YS source file.
+fn run_ys_file(path: &str, debug: bool) {
+    println!("Compiling: {}", path);
+    let assembly = match compiler::compile_file(path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Compiler Error: {}", e);
+            process::exit(1);
+        }
+    };
+
+    println!("Assembling...");
+    let bytecode = match assembler::assemble(&assembly) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Assembler Error:\n{}", e);
+            process::exit(1);
+        }
+    };
+
+    execute_bytecode(bytecode, debug);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
+    if args.len() < 2 {
         print_usage();
         process::exit(1);
     }
@@ -34,6 +80,10 @@ fn main() {
 
     match cmd.as_str() {
         "compile" => {
+            if args.len() < 3 {
+                print_usage();
+                process::exit(1);
+            }
             match compiler::compile_file(&args[2]) {
                 Ok(assembly) => {
                     println!("{}", assembly);
@@ -77,6 +127,10 @@ fn main() {
             }
         }
         "run" => {
+            if args.len() < 3 {
+                print_usage();
+                process::exit(1);
+            }
             let bin = &args[2];
             println!("Loading bytecode from: {}", bin);
             let bytecode = match fs::read(bin) {
@@ -87,25 +141,13 @@ fn main() {
                 }
             };
 
-            let mut virtual_machine = vm::VM::new(bytecode);
-            virtual_machine.debug = debug;
-            virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 }; // lower GC threshold in debug mode to see collections
-
-            println!("Executing VM...");
-            match virtual_machine.run() {
-                Ok(exit_code) => {
-                    println!("Execution completed successfully.");
-                    print_vm_dump(&virtual_machine);
-                    process::exit(exit_code as i32);
-                }
-                Err(e) => {
-                    eprintln!("VM Runtime Error: {}", e);
-                    print_vm_dump(&virtual_machine);
-                    process::exit(1);
-                }
-            }
+            execute_bytecode(bytecode, debug);
         }
         "run-asm" => {
+            if args.len() < 3 {
+                print_usage();
+                process::exit(1);
+            }
             let src = &args[2];
             println!("Reading assembly from: {}", src);
             let source = match fs::read_to_string(src) {
@@ -113,11 +155,11 @@ fn main() {
                 Err(e) => {
                     eprintln!("Error reading source file '{}': {}", src, e);
                     process::exit(1);
-                }
+               } 
             };
 
             println!("Assembling...");
-            let (bytecode, functions) = match assembler::assemble_with_metadata(&source) {
+            let bytecode = match assembler::assemble(&source) {
                 Ok(b) => b,
                 Err(e) => {
                     eprintln!("Assembler Error:\n{}", e);
@@ -125,32 +167,18 @@ fn main() {
                 }
             };
 
-            let mut virtual_machine = vm::VM::new(bytecode);
-            virtual_machine.debug = debug;
-            virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 }; // lower GC threshold in debug mode
-            
-            // Register functions for stack traces
-            for (offset, name) in functions {
-                virtual_machine.register_function(offset, name);
+            execute_bytecode(bytecode, debug);
+        }
+        "run-ys" => {
+            if args.len() < 3 {
+                print_usage();
+                process::exit(1);
             }
-
-            println!("Executing VM...");
-            match virtual_machine.run() {
-                Ok(exit_code) => {
-                    println!("Execution completed successfully.");
-                    print_vm_dump(&virtual_machine);
-                    process::exit(exit_code as i32);
-                }
-                Err(e) => {
-                    eprintln!("VM Runtime Error: {}", e);
-                    print_vm_dump(&virtual_machine);
-                    process::exit(1);
-                }
-            }
+            run_ys_file(&args[2], debug);
         }
         _ => {
-            print_usage();
-            process::exit(1);
+            // Default: treat as a YS source file to compile and run
+            run_ys_file(cmd, debug);
         }
     }
 }

@@ -35,10 +35,6 @@ impl ConstantPool {
     pub fn len(&self) -> usize {
         self.constants.len()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.constants.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
