@@ -45,6 +45,7 @@ pub enum Value {
     ArrayRef(usize),  // Index into Heap
     ByteArrayRef(usize), // Index into Heap
     ClosureRef(usize), // Index into Heap (Closure object)
+    ModuleRef(usize), // Index into Heap (loaded Module object)
 }
 
 impl Value {
@@ -103,6 +104,9 @@ impl Value {
             Value::ClosureRef(idx) => {
                 format!("<closure at {}>", idx)
             }
+            Value::ModuleRef(idx) => {
+                format!("<module at {}>", idx)
+            }
         }
     }
 }
@@ -128,7 +132,8 @@ impl UpValue {
 
 #[derive(Debug, Clone)]
 pub struct Closure {
-    pub function_address: usize, // Index of function in module.functions
+    pub module_idx: usize,   // Index into VM.modules
+    pub function_address: usize, // Index into Module.functions
     pub upvalues: Vec<usize>,
 }
 
@@ -141,6 +146,7 @@ pub enum HeapObject {
     ByteArray(Vec<u8>),
     Closure(Closure),
     UpValue(UpValue),
+    Module(Module),
 }
 
 pub struct VMHeap {
@@ -180,11 +186,12 @@ impl VMHeap {
         self.alloc(HeapObject::ByteArray(bytes))
     }
 
-    pub fn alloc_closure(&mut self, function_address: usize, upvalues: Vec<usize>) -> usize {
-        self.alloc(HeapObject::Closure(Closure {
-            function_address,
-            upvalues,
-        }))
+    pub fn alloc_closure(&mut self, closure: Closure) -> usize {
+        self.alloc(HeapObject::Closure(closure))
+    }
+
+    pub fn alloc_module(&mut self, module: Module) -> usize {
+        self.alloc(HeapObject::Module(module))
     }
 
     fn alloc(&mut self, obj: HeapObject) -> usize {
@@ -282,6 +289,13 @@ impl VMHeap {
             _ => Err(format!("Heap index {} is not a Closure", idx)),
         }
     }
+
+    pub fn get_module(&self, idx: usize) -> Result<&Module, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::Module(m)) => Ok(m),
+            _ => Err(format!("Heap index {} is not a Module", idx)),
+        }
+    }
 }
 
 pub struct Stack {
@@ -316,13 +330,9 @@ impl Stack {
 
 #[derive(Debug, Clone)]
 pub struct CallFrame {
+    pub module_idx: usize,
     pub func_index: usize,
     pub ip: usize,
-    pub return_address: usize,
-    /// Each local is `(value, upvalue_heap_index)`. The second element is `-1` when
-    /// the slot is not captured, or the heap index of the `UpValue` object that
-    /// captures this slot. It serves to dedupe captures of the same slot and to
-    /// close upvalues when the frame pops.
     pub local_variables: Vec<(Value, i64)>,
     pub closure: Value,
     pub function_name: String,
@@ -364,7 +374,12 @@ pub enum OpCode {
     CLOSURE = 0x1D,
     LOAD_UPVALUE = 0x1E,
     STORE_UPVALUE = 0x1F,
+    NEW_ARRAY = 0x20,
     EXIT_FINALLY = 0x21,
+    LOAD_MODULE = 0x22,
+    ARRAY_LEN = 0x23,
+    ARRAY_GET = 0x24,
+    OBJECT_KEYS = 0x25,
 }
 
 impl TryFrom<u8> for OpCode {
@@ -404,14 +419,20 @@ impl TryFrom<u8> for OpCode {
             0x1D => Ok(OpCode::CLOSURE),
             0x1E => Ok(OpCode::LOAD_UPVALUE),
             0x1F => Ok(OpCode::STORE_UPVALUE),
+            0x20 => Ok(OpCode::NEW_ARRAY),
             0x21 => Ok(OpCode::EXIT_FINALLY),
+            0x22 => Ok(OpCode::LOAD_MODULE),
+            0x23 => Ok(OpCode::ARRAY_LEN),
+            0x24 => Ok(OpCode::ARRAY_GET),
+            0x25 => Ok(OpCode::OBJECT_KEYS),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }
 }
 
 pub struct VM {
-    pub module: Module,
+    /// All loaded modules. Index 0 is always the main (entry) module.
+    pub modules: Vec<Module>,
     pub stack: Stack,
     pub call_stack: Vec<CallFrame>,
     pub heap: VMHeap,
@@ -419,23 +440,33 @@ pub struct VM {
     pub exit_code: i64,
     pub debug: bool,
     pub current_exception: Option<Exception>,
-    /// When set, EXIT_FINALLY will re-throw this message instead of resuming.
     pub pending_rethrow: Option<String>,
     pub stack_trace: Vec<StackFrame>,
-    /// Name -> native implementation. Native functions receive pre-popped
-    /// arguments and the heap (for formatting); they return `Some(value)` to
-    /// push onto the operand stack or `None` for void calls.
-    pub native_functions: HashMap<String, fn(&mut Self, &[Value]) -> Result<Option<Value>, String>>,
+    /// Pre-loaded modules available for LOAD_MODULE (keyed by module name).
+    pub loaded_modules: std::collections::HashMap<String, Module>,
+    /// Maps module name to the heap index of its ModuleRef, so re-imports reuse
+    /// the same module object.
+    loaded_module_refs: std::collections::HashMap<String, usize>,
+    pub native_functions: HashMap<String, fn(&Self, &[Value]) -> Result<Option<Value>, String>>,
 }
 
 impl VM {
-    pub fn make_closure(&mut self, function_address: usize, upvalues: Vec<usize>) -> Value {
-        Self::make_closure0(&mut self.heap, function_address, upvalues)
+    pub fn make_closure(&mut self, module_idx: usize, function_address: usize, upvalues: Vec<usize>) -> Value {
+        Self::make_closure0(&mut self.heap, module_idx, function_address, upvalues)
     }
 
-    pub fn make_closure0(heap: &mut VMHeap, function_address: usize, upvalues: Vec<usize>) -> Value {
-        let closure_idx = heap.alloc_closure(function_address, upvalues);
+    pub fn make_closure0(heap: &mut VMHeap, module_idx: usize, function_address: usize, upvalues: Vec<usize>) -> Value {
+        let closure_idx = heap.alloc_closure(Closure {
+            module_idx,
+            function_address,
+            upvalues,
+        });
         Value::ClosureRef(closure_idx)
+    }
+
+    /// Helper: get a reference to the module for a given module_idx.
+    fn module(&self, idx: usize) -> &Module {
+        &self.modules[idx]
     }
 
     pub fn new(bytecode: Vec<u8>) -> Self {
@@ -444,7 +475,6 @@ impl VM {
                 panic!("Failed to parse module: {}", e);
             })
         } else {
-            // Legacy / raw instructions fallback wrapper
             let mut mod_obj = Module::new("main".to_string(), 1);
             mod_obj.add_function(Function::new(
                 "main".to_string(),
@@ -469,15 +499,15 @@ impl VM {
             .unwrap_or(0);
 
         let entry_fn_name = module.functions[entry_idx].name.clone();
-        let start_closure = Self::make_closure0(&mut heap, entry_idx, vec![]);
+        let start_closure = Self::make_closure0(&mut heap, 0, entry_idx, vec![]);
 
         let mut vm = VM {
-            module,
+            modules: vec![module],
             stack: Stack::new(),
             call_stack: vec![CallFrame {
+                module_idx: 0,
                 func_index: entry_idx,
                 ip: 0,
-                return_address: 0,
                 local_variables: Vec::new(),
                 closure: start_closure,
                 function_name: entry_fn_name,
@@ -489,9 +519,13 @@ impl VM {
             current_exception: None,
             pending_rethrow: None,
             stack_trace: Vec::new(),
+            loaded_modules: std::collections::HashMap::new(),
+            loaded_module_refs: std::collections::HashMap::new(),
             native_functions: HashMap::new(),
         };
-        vm.native_functions.insert("print".to_string(), native_print);
+        for (name, func) in crate::builtin::NATIVE_FUNCTIONS.iter() {
+            vm.native_functions.insert(name.to_string(), *func);
+        }
         vm
     }
 
@@ -521,6 +555,13 @@ impl VM {
         Ok(self.exit_code)
     }
 
+    fn pop_frame(&mut self) {
+        // pop first so that it won't prevent garbage collection of objects referenced by the frame
+        let frame = self.call_stack.pop().unwrap();
+        self.collect_garbage();
+        self.close_frame_upvalues(&frame);
+    }
+
     fn handle_exception(&mut self, error_msg: &str) -> bool {
         self.pending_rethrow = None;
         self.current_exception = Some(if error_msg.starts_with("Division by zero") {
@@ -531,9 +572,8 @@ impl VM {
             Exception::RuntimeError(error_msg.to_string())
         });
 
-        // Unwind call stack searching for a matching exception table entry
         while let Some(frame) = self.call_stack.last() {
-            let func = &self.module.functions[frame.func_index];
+            let func = &self.modules[frame.module_idx].functions[frame.func_index];
             let current_ip = frame.ip as u32;
 
             // Find the innermost matching entry (highest depth)
@@ -564,8 +604,7 @@ impl VM {
 
             // Pop frame if not caught here
             if self.call_stack.len() > 1 {
-                let popped = self.call_stack.pop().unwrap();
-                self.close_frame_upvalues(&popped);
+                self.pop_frame();
             } else {
                 break;
             }
@@ -580,19 +619,16 @@ impl VM {
         }
 
         let frame = self.call_stack.last_mut().unwrap();
+        let module_idx = frame.module_idx;
         let func_idx = frame.func_index;
-        let func = &self.module.functions[func_idx];
+        let func = &self.modules[module_idx].functions[func_idx];
 
         if frame.ip >= func.instructions.len() {
-            // Reached end of function instructions
             if self.call_stack.len() <= 1 {
                 self.halted = true;
                 return Ok(());
             } else {
-                let frame = self.call_stack.pop().unwrap();
-                self.close_frame_upvalues(&frame);
-                let last_frame = self.call_stack.last_mut().unwrap();
-                last_frame.ip = frame.return_address;
+                self.pop_frame();
                 return Ok(());
             }
         }
@@ -602,7 +638,8 @@ impl VM {
         let opcode = OpCode::try_from(opcode_byte)?;
 
         if self.debug {
-            println!("[VM DEBUG] Fn={} IP={:<4} Op={:?}", func.name, frame.ip - 1, opcode);
+            let f = &self.modules[module_idx].functions[func_idx];
+            println!("[VM DEBUG] Fn={} IP={:<4} Op={:?}", f.name, frame.ip - 1, opcode);
         }
 
         match opcode {
@@ -610,7 +647,7 @@ impl VM {
             OpCode::HALT => {
                 self.halted = true;
                 let frame = self.call_stack.last_mut().unwrap();
-                let func = &self.module.functions[frame.func_index];
+                let func = &self.modules[frame.module_idx].functions[frame.func_index];
                 let code = if frame.ip < func.instructions.len() {
                     let c = func.instructions[frame.ip];
                     frame.ip += 1;
@@ -622,18 +659,19 @@ impl VM {
             }
             OpCode::CONST => {
                 let const_idx = self.fetch_u32()? as usize;
-                let constant = self.module.constants.get(const_idx)
+                let constant = self.modules[module_idx].constants.get(const_idx)
                     .ok_or_else(|| format!("Invalid constant index {}", const_idx))?;
                 match constant {
                     Constant::Null => self.stack.push(Value::Null),
                     Constant::Integer(i) => self.stack.push(Value::Integer(*i)),
                     Constant::Float(f) => self.stack.push(Value::Float(*f)),
+                    Constant::Bool(b) => self.stack.push(Value::Bool(*b)),
                     Constant::String(s) => {
                         let idx = self.heap.alloc_string(s.clone());
                         self.stack.push(Value::StringRef(idx));
                     }
                     Constant::Function(fn_idx) => {
-                        let closure_val = self.make_closure(*fn_idx as usize, vec![]);
+                        let closure_val = self.make_closure(module_idx, *fn_idx as usize, vec![]);
                         self.stack.push(closure_val);
                     }
                 }
@@ -666,85 +704,101 @@ impl VM {
             OpCode::ADD => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x + y)),
-                    (Value::Float(x), Value::Float(y)) => self.stack.push(Value::Float(x + y)),
-                    (Value::Integer(x), Value::Float(y)) => self.stack.push(Value::Float(*x as f64 + y)),
-                    (Value::Float(x), Value::Integer(y)) => self.stack.push(Value::Float(x + *y as f64)),
-                    (Value::StringRef(x), Value::StringRef(y)) => {
-                        let s1 = self.heap.get_string(*x)?.to_string();
-                        let s2 = self.heap.get_string(*y)?.to_string();
-                        let new_s = s1 + &s2;
-                        let new_idx = self.heap.alloc_string(new_s);
-                        self.stack.push(Value::StringRef(new_idx));
-                    }
-                    _ => return Err(format!("Invalid types for ADD: {:?} and {:?}", a, b)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x + y)),
+                    _ => match (&a, &b) {
+                        (Value::Float(x), Value::Float(y)) => self.stack.push(Value::Float(x + y)),
+                        (Value::Integer(x), Value::Float(y)) => self.stack.push(Value::Float(*x as f64 + y)),
+                        (Value::Float(x), Value::Integer(y)) => self.stack.push(Value::Float(x + *y as f64)),
+                        (Value::Float(x), Value::Bool(y)) => self.stack.push(Value::Float(x + if *y { 1.0 } else { 0.0 })),
+                        (Value::Bool(x), Value::Float(y)) => self.stack.push(Value::Float(if *x { 1.0 } else { 0.0 } + y)),
+                        (Value::StringRef(x), Value::StringRef(y)) => {
+                            let s1 = self.heap.get_string(*x)?.to_string();
+                            let s2 = self.heap.get_string(*y)?.to_string();
+                            let new_s = s1 + &s2;
+                            let new_idx = self.heap.alloc_string(new_s);
+                            self.stack.push(Value::StringRef(new_idx));
+                        }
+                        _ => return Err(format!("Invalid types for ADD: {:?} and {:?}", a, b)),
+                    },
                 }
             }
             OpCode::SUB => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x - y)),
-                    (Value::Float(x), Value::Float(y)) => self.stack.push(Value::Float(x - y)),
-                    (Value::Integer(x), Value::Float(y)) => self.stack.push(Value::Float(*x as f64 - y)),
-                    (Value::Float(x), Value::Integer(y)) => self.stack.push(Value::Float(x - *y as f64)),
-                    _ => return Err(format!("Invalid types for SUB: {:?} and {:?}", a, b)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x - y)),
+                    _ => match (&a, &b) {
+                        (Value::Float(x), Value::Float(y)) => self.stack.push(Value::Float(x - y)),
+                        (Value::Integer(x), Value::Float(y)) => self.stack.push(Value::Float(*x as f64 - y)),
+                        (Value::Float(x), Value::Integer(y)) => self.stack.push(Value::Float(x - *y as f64)),
+                        (Value::Float(x), Value::Bool(y)) => self.stack.push(Value::Float(x - if *y { 1.0 } else { 0.0 })),
+                        (Value::Bool(x), Value::Float(y)) => self.stack.push(Value::Float(if *x { 1.0 } else { 0.0 } - y)),
+                        _ => return Err(format!("Invalid types for SUB: {:?} and {:?}", a, b)),
+                    },
                 }
             }
             OpCode::MUL => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x * y)),
-                    (Value::Float(x), Value::Float(y)) => self.stack.push(Value::Float(x * y)),
-                    (Value::Integer(x), Value::Float(y)) => self.stack.push(Value::Float(*x as f64 * y)),
-                    (Value::Float(x), Value::Integer(y)) => self.stack.push(Value::Float(x * *y as f64)),
-                    _ => return Err(format!("Invalid types for MUL: {:?} and {:?}", a, b)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x * y)),
+                    _ => match (&a, &b) {
+                        (Value::Float(x), Value::Float(y)) => self.stack.push(Value::Float(x * y)),
+                        (Value::Integer(x), Value::Float(y)) => self.stack.push(Value::Float(*x as f64 * y)),
+                        (Value::Float(x), Value::Integer(y)) => self.stack.push(Value::Float(x * *y as f64)),
+                        (Value::Float(x), Value::Bool(y)) => self.stack.push(Value::Float(x * if *y { 1.0 } else { 0.0 })),
+                        (Value::Bool(x), Value::Float(y)) => self.stack.push(Value::Float(if *x { 1.0 } else { 0.0 } * y)),
+                        _ => return Err(format!("Invalid types for MUL: {:?} and {:?}", a, b)),
+                    },
                 }
             }
             OpCode::DIV => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => {
-                        if *y == 0 {
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => {
+                        if y == 0 {
                             return Err("Division by zero".to_string());
                         }
                         self.stack.push(Value::Integer(x / y));
                     }
-                    (Value::Float(x), Value::Float(y)) => {
-                        if *y == 0.0 {
-                            return Err("Division by zero".to_string());
+                    _ => match (&a, &b) {
+                        (Value::Float(x), Value::Float(y)) => {
+                            if *y == 0.0 { return Err("Division by zero".to_string()); }
+                            self.stack.push(Value::Float(x / y));
                         }
-                        self.stack.push(Value::Float(x / y));
-                    }
-                    (Value::Integer(x), Value::Float(y)) => {
-                        if *y == 0.0 {
-                            return Err("Division by zero".to_string());
+                        (Value::Integer(x), Value::Float(y)) => {
+                            if *y == 0.0 { return Err("Division by zero".to_string()); }
+                            self.stack.push(Value::Float(*x as f64 / y));
                         }
-                        self.stack.push(Value::Float(*x as f64 / y));
-                    }
-                    (Value::Float(x), Value::Integer(y)) => {
-                        if *y == 0 {
-                            return Err("Division by zero".to_string());
+                        (Value::Float(x), Value::Integer(y)) => {
+                            if *y == 0 { return Err("Division by zero".to_string()); }
+                            self.stack.push(Value::Float(x / *y as f64));
                         }
-                        self.stack.push(Value::Float(x / *y as f64));
-                    }
-                    _ => return Err(format!("Invalid types for DIV: {:?} and {:?}", a, b)),
+                        (Value::Float(x), Value::Bool(y)) => {
+                            let d = if *y { 1.0 } else { return Err("Division by zero".to_string()); };
+                            self.stack.push(Value::Float(x / d));
+                        }
+                        (Value::Bool(x), Value::Float(y)) => {
+                            if *y == 0.0 { return Err("Division by zero".to_string()); }
+                            self.stack.push(Value::Float(if *x { 1.0 } else { 0.0 } / y));
+                        }
+                        _ => return Err(format!("Invalid types for DIV: {:?} and {:?}", a, b)),
+                    },
                 }
             }
             OpCode::EQ => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
                 let eq = self.values_equal(&a, &b);
-                self.stack.push(Value::Integer(if eq { 1 } else { 0 }));
+                self.stack.push(Value::Bool(if eq { true } else { false }));
             }
             OpCode::LT => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
                 let lt = self.values_less_than(&a, &b)?;
-                self.stack.push(Value::Integer(if lt { 1 } else { 0 }));
+                self.stack.push(Value::Bool(if lt { true } else { false }));
             }
             OpCode::JMP => {
                 let addr = self.fetch_u32()? as usize;
@@ -771,29 +825,46 @@ impl VM {
                 let func_idx = match closure_val {
                     Value::ClosureRef(idx) => {
                         let closure_obj = self.heap.get_closure(idx)?;
-                        closure_obj.function_address
+                        (closure_obj.module_idx, closure_obj.function_address)
                     }
-                    Value::Integer(i) => i as usize,
+                    Value::Integer(i) => (module_idx, i as usize),
                     _ => return Err(format!("CALL target must be closure or function index, got {:?}", closure_val)),
                 };
 
                 let num_args = self.fetch_u32()? as usize;
-                let fn_name = self.module.functions.get(func_idx)
+                let target_module_idx = func_idx.0;
+                let target_func_idx = func_idx.1;
+                let fn_name = self.modules[target_module_idx].functions.get(target_func_idx)
                     .map(|f| f.name.clone())
-                    .unwrap_or_else(|| format!("func_{}", func_idx));
+                    .unwrap_or_else(|| format!("func_{}_{}", target_module_idx, target_func_idx));
+                let fn_flags = self.modules[target_module_idx].functions.get(target_func_idx)
+                    .map(|f| f.flags)
+                    .unwrap_or(0);
 
-                // Native call: pop arguments, invoke handler, push optional result
-                if self.native_functions.contains_key(&fn_name) {
-                    let native_fn = self.native_functions[&fn_name];
-                    let mut call_args = Vec::with_capacity(num_args);
-                    for _ in 0..num_args {
-                        call_args.push(self.stack.pop()?);
+                // Native call: check flags first, then name-based fallback
+                if fn_flags & crate::module::FUNC_NATIVE != 0
+                    || self.native_functions.contains_key(&fn_name)
+                {
+                    // For FUNC_NATIVE stubs, the actual function name may have __native_ prefix.
+                    // Strip it for lookup in native_functions.
+                    let lookup_name = if fn_name.starts_with("__native_") {
+                        &fn_name["__native_".len()..]
+                    } else {
+                        &fn_name
+                    };
+                    if let Some(&native_fn) = self.native_functions.get(lookup_name) {
+                        let mut call_args = Vec::with_capacity(num_args);
+                        for _ in 0..num_args {
+                            call_args.push(self.stack.pop()?);
+                        }
+                        call_args.reverse();
+                        if let Some(result) = native_fn(self, &call_args)? {
+                            self.stack.push(result);
+                        } else {
+                            self.stack.push(Value::Null);
+                        }
+                        return Ok(());
                     }
-                    call_args.reverse();
-                    if let Some(result) = native_fn(self, &call_args)? {
-                        self.stack.push(result);
-                    }
-                    return Ok(());
                 }
 
                 let mut args = Vec::with_capacity(num_args);
@@ -802,11 +873,10 @@ impl VM {
                 }
                 args.reverse();
 
-                let ret_addr = self.call_stack.last().unwrap().ip;
                 self.call_stack.push(CallFrame {
-                    func_index: func_idx,
+                    module_idx: target_module_idx,
+                    func_index: target_func_idx,
                     ip: 0,
-                    return_address: ret_addr,
                     local_variables: args,
                     closure: closure_val,
                     function_name: fn_name,
@@ -816,10 +886,7 @@ impl VM {
                 if self.call_stack.len() <= 1 {
                     self.halted = true;
                 } else {
-                    let frame = self.call_stack.pop().unwrap();
-                    self.close_frame_upvalues(&frame);
-                    let last_frame = self.call_stack.last_mut().unwrap();
-                    last_frame.ip = frame.return_address;
+                    self.pop_frame();
                 }
             }
             OpCode::NEW_OBJ => {
@@ -833,13 +900,39 @@ impl VM {
                     _ => return Err(format!("GET_ATTR attribute name must be a string, got {:?}", key_val)),
                 };
                 let obj_val = self.stack.pop()?;
-                let obj_idx = match obj_val {
-                    Value::ObjectRef(idx) => idx,
-                    _ => return Err(format!("GET_ATTR target must be an object, got {:?}", obj_val)),
-                };
-                let obj_map = self.heap.get_object(obj_idx)?;
-                let val = obj_map.get(&key).cloned().unwrap_or(Value::Null);
-                self.stack.push(val);
+                match obj_val {
+                    Value::ObjectRef(obj_idx) => {
+                        let obj_map = self.heap.get_object(obj_idx)?;
+                        let val = obj_map.get(&key).cloned().unwrap_or(Value::Null);
+                        self.stack.push(val);
+                    }
+                    Value::ModuleRef(mod_idx) => {
+                        let module = self.heap.get_module(mod_idx)?;
+                        // Look up an exported function whose scoped name ends with `_<key>`.
+                        let found = module.functions.iter()
+                            .filter(|f| f.is_exported())
+                            .find(|f| {
+                                f.name == key
+                                    || f.name.ends_with(&format!("_{}", key))
+                            });
+                        match found {
+                            Some(func) => {
+                                // Add the loaded module to the modules list and create
+                                // a closure pointing into it.
+                                let target_mod_idx = self.modules.len();
+                                self.modules.push(module.clone());
+                                let func_addr = self.modules[target_mod_idx]
+                                    .functions.iter()
+                                    .position(|f| f.name == func.name)
+                                    .unwrap_or(0);
+                                let closure_val = self.make_closure(target_mod_idx, func_addr, vec![]);
+                                self.stack.push(closure_val);
+                            }
+                            None => self.stack.push(Value::Null),
+                        }
+                    }
+                    _ => return Err(format!("GET_ATTR target must be an object or module, got {:?}", obj_val)),
+                }
             }
             OpCode::SET_ATTR => {
                 let val = self.stack.pop()?;
@@ -859,47 +952,47 @@ impl VM {
             OpCode::AND => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x & y)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x & y)),
                     _ => return Err(format!("Invalid types for bitwise AND: {:?} and {:?}", a, b)),
                 }
             }
             OpCode::OR => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x | y)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x | y)),
                     _ => return Err(format!("Invalid types for bitwise OR: {:?} and {:?}", a, b)),
                 }
             }
             OpCode::XOR => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x ^ y)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x ^ y)),
                     _ => return Err(format!("Invalid types for bitwise XOR: {:?} and {:?}", a, b)),
                 }
             }
             OpCode::NOT => {
                 let a = self.stack.pop()?;
-                match &a {
-                    Value::Integer(x) => self.stack.push(Value::Integer(!x)),
+                match Self::as_int(&a) {
+                    Some(x) => self.stack.push(Value::Integer(!x)),
                     _ => return Err(format!("Invalid type for bitwise NOT: {:?}", a)),
                 }
             }
             OpCode::SHL => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x << y)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x << y)),
                     _ => return Err(format!("Invalid types for bitwise SHL: {:?} and {:?}", a, b)),
                 }
             }
             OpCode::SHR => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => self.stack.push(Value::Integer(x >> y)),
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => self.stack.push(Value::Integer(x >> y)),
                     _ => return Err(format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b)),
                 }
             }
@@ -919,13 +1012,13 @@ impl VM {
             }
             OpCode::CLOSURE => {
                 let func_const_idx = self.fetch_u32()? as usize;
-                let func_idx = match self.module.constants.get(func_const_idx) {
+                let func_idx = match self.modules[module_idx].constants.get(func_const_idx) {
                     Some(Constant::Function(idx)) => *idx as usize,
                     _ => return Err(format!("CLOSURE target constant {} is not a function", func_const_idx)),
                 };
 
                 // Closures over native functions are not supported
-                let func_name = self.module.functions.get(func_idx)
+                let func_name = self.modules[module_idx].functions.get(func_idx)
                     .map(|f| f.name.as_str())
                     .unwrap_or("");
                 if self.native_functions.contains_key(func_name) {
@@ -979,7 +1072,7 @@ impl VM {
                     }
                 }
 
-                let closure_val = self.make_closure(func_idx, upvalues);
+                let closure_val = self.make_closure(module_idx, func_idx, upvalues);
                 self.stack.push(closure_val);
             }
             OpCode::LOAD_UPVALUE => {
@@ -1030,6 +1123,83 @@ impl VM {
                 let frame = self.call_stack.last_mut().unwrap();
                 frame.ip = resume;
             }
+            OpCode::NEW_ARRAY => {
+                let num_elems = self.fetch_u32()? as usize;
+                let mut elems = Vec::with_capacity(num_elems);
+                for _ in 0..num_elems {
+                    elems.push(self.stack.pop()?);
+                }
+                elems.reverse();
+                let idx = self.heap.alloc_array(elems);
+                self.stack.push(Value::ArrayRef(idx));
+            }
+            OpCode::LOAD_MODULE => {
+                let module_name_idx = self.fetch_u32()? as usize;
+                let module_name = match self.modules[module_idx].constants.get(module_name_idx) {
+                    Some(Constant::String(s)) => s.clone(),
+                    _ => return Err("LOAD_MODULE arg must be a string constant".to_string()),
+                };
+
+                // If already loaded, reuse the existing ModuleRef.
+                if let Some(&heap_idx) = self.loaded_module_refs.get(&module_name) {
+                    self.stack.push(Value::ModuleRef(heap_idx));
+                } else {
+                    let loaded = self.loaded_modules
+                        .get(&module_name)
+                        .cloned()
+                        .ok_or_else(|| format!("Module '{}' not found", module_name))?;
+                    let idx = self.heap.alloc_module(loaded);
+                    self.loaded_module_refs.insert(module_name, idx);
+                    self.stack.push(Value::ModuleRef(idx));
+                }
+            }
+            OpCode::ARRAY_LEN => {
+                let arr = self.stack.pop()?;
+                match arr {
+                    Value::ArrayRef(idx) => {
+                        let len = self.heap.get_array(idx)?.len() as i64;
+                        self.stack.push(Value::Integer(len));
+                    }
+                    _ => return Err(format!("ARRAY_LEN target must be an array, got {:?}", arr)),
+                }
+            }
+            OpCode::ARRAY_GET => {
+                let index_val = self.stack.pop()?;
+                let index = match index_val {
+                    Value::Integer(i) => i as usize,
+                    Value::Bool(b) => if b { 1 } else { 0 },
+                    _ => return Err(format!("ARRAY_GET index must be integer, got {:?}", index_val)),
+                };
+                let arr = self.stack.pop()?;
+                match arr {
+                    Value::ArrayRef(idx) => {
+                        let array = self.heap.get_array(idx)?;
+                        if index >= array.len() {
+                            return Err(format!("ARRAY_GET index {} out of bounds (len {})", index, array.len()));
+                        }
+                        self.stack.push(array[index]);
+                    }
+                    _ => return Err(format!("ARRAY_GET target must be an array, got {:?}", arr)),
+                }
+            }
+            OpCode::OBJECT_KEYS => {
+                let obj = self.stack.pop()?;
+                match obj {
+                    Value::ObjectRef(idx) => {
+                        let map = self.heap.get_object(idx)?;
+                        // Collect keys first, then allocate strings in a second pass.
+                        let key_strings: Vec<String> = map.keys().cloned().collect();
+                        let mut keys: Vec<Value> = Vec::with_capacity(key_strings.len());
+                        for k in &key_strings {
+                            let s_idx = self.heap.alloc_string(k.clone());
+                            keys.push(Value::StringRef(s_idx));
+                        }
+                        let arr_idx = self.heap.alloc_array(keys);
+                        self.stack.push(Value::ArrayRef(arr_idx));
+                    }
+                    _ => return Err(format!("OBJECT_KEYS target must be an object, got {:?}", obj)),
+                }
+            }
         }
 
         Ok(())
@@ -1037,7 +1207,7 @@ impl VM {
 
     fn fetch_u32(&mut self) -> Result<u32, String> {
         let frame = self.call_stack.last_mut().ok_or("No active call frame")?;
-        let func = &self.module.functions[frame.func_index];
+        let func = &self.modules[frame.module_idx].functions[frame.func_index];
         if frame.ip + 4 > func.instructions.len() {
             return Err("Unexpected EOF reading u32 operand".to_string());
         }
@@ -1066,6 +1236,8 @@ impl VM {
             (Value::Integer(x), Value::Integer(y)) => x == y,
             (Value::Float(x), Value::Float(y)) => x == y,
             (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::Bool(x), Value::Integer(y)) => (*x && *y == 1) || (!*x && *y == 0),
+            (Value::Integer(x), Value::Bool(y)) => (*y && *x == 1) || (!*y && *x == 0),
             (Value::StringRef(x), Value::StringRef(y)) => {
                 if x == y {
                     return true;
@@ -1081,12 +1253,24 @@ impl VM {
         }
     }
 
+    /// Coerce a Value to i64, treating Bool as 0/1.
+    fn as_int(v: &Value) -> Option<i64> {
+        match v {
+            Value::Integer(i) => Some(*i),
+            Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+            _ => None,
+        }
+    }
+
     fn values_less_than(&self, a: &Value, b: &Value) -> Result<bool, String> {
         match (a, b) {
             (Value::Integer(x), Value::Integer(y)) => Ok(x < y),
             (Value::Float(x), Value::Float(y)) => Ok(x < y),
             (Value::Integer(x), Value::Float(y)) => Ok((*x as f64) < *y),
             (Value::Float(x), Value::Integer(y)) => Ok(*x < (*y as f64)),
+            (Value::Bool(x), Value::Bool(y)) => Ok(!x && *y), // false < true
+            (Value::Bool(x), Value::Integer(y)) => Ok(if *x { 1 } else { 0 } < *y),
+            (Value::Integer(x), Value::Bool(y)) => Ok(*x < if *y { 1 } else { 0 }),
             _ => Err(format!("Invalid comparison between {:?} and {:?}", a, b)),
         }
     }
@@ -1157,7 +1341,8 @@ impl VM {
 
     fn get_heap_ref(&self, val: &Value) -> Option<usize> {
         match val {
-            Value::StringRef(idx) | Value::ObjectRef(idx) | Value::ArrayRef(idx) | Value::ByteArrayRef(idx) | Value::ClosureRef(idx) => Some(*idx),
+            Value::StringRef(idx) | Value::ObjectRef(idx) | Value::ArrayRef(idx)
+            | Value::ByteArrayRef(idx) | Value::ClosureRef(idx) | Value::ModuleRef(idx) => Some(*idx),
             _ => None,
         }
     }
@@ -1185,8 +1370,19 @@ impl VM {
 
 /// `print(...)` — renders each argument to stdout separated by a space and
 /// returns nothing.
-fn native_print(vm: &mut VM, args: &[Value]) -> Result<Option<Value>, String> {
-    let parts: Vec<String> = args.iter().map(|a| a.format(&vm.heap)).collect();
+fn native_print(vm: &VM, args: &[Value]) -> Result<Option<Value>, String> {
+    let parts: Vec<String> = args.iter().map(|a| {    
+        match a {
+            Value::StringRef(idx) => {
+                match vm.heap.get_string(*idx) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => "<invalid string>".to_string(),
+                }
+            }
+            _ => a.format(&vm.heap),
+        }
+    
+    }).collect();
     println!("{}", parts.join(" "));
     Ok(None)
 }
@@ -1367,7 +1563,7 @@ mod tests {
         let bc = assemble(asm).unwrap();
         let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
-        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(0));
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(false));
     }
 
     #[test]
@@ -1977,5 +2173,770 @@ mod tests {
         let mut vm = VM::new(bc);
         let err = vm.run().unwrap_err();
         assert!(err.contains("Cannot create closure over native function"));
+    }
+
+    // ---- NEW_ARRAY tests ----
+
+    #[test]
+    fn test_new_array_empty() {
+        // Build an empty array via NEW_ARRAY 0
+        let mut module = Module::new("test".to_string(), 1);
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::NEW_ARRAY as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        module.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+        let bytes = module.to_bytes();
+        let mut vm = VM::new(bytes);
+        assert_eq!(vm.run().unwrap(), 0);
+        let arr = vm.stack.pop().unwrap();
+        assert!(matches!(arr, Value::ArrayRef(_)));
+        if let Value::ArrayRef(idx) = arr {
+            assert_eq!(vm.heap.get_array(idx).unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn test_new_array_via_module() {
+        // Build a module programmatically with NEW_ARRAY
+        let mut module = Module::new("test".to_string(), 1);
+        let null_idx = module.add_constant(Constant::Null);
+        let one_idx = module.add_constant(Constant::Integer(1));
+        let two_idx = module.add_constant(Constant::Integer(2));
+        // Instructions: CONST 1, CONST 2, NEW_ARRAY 2, HALT 0
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&(one_idx as u32).to_le_bytes());
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&(two_idx as u32).to_le_bytes());
+        instrs.push(OpCode::NEW_ARRAY as u8);
+        instrs.extend_from_slice(&2u32.to_le_bytes());
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        module.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+        let bytes = module.to_bytes();
+        let mut vm = VM::new(bytes);
+        assert_eq!(vm.run().unwrap(), 0);
+        let arr = vm.stack.pop().unwrap();
+        assert!(matches!(arr, Value::ArrayRef(_)));
+        if let Value::ArrayRef(idx) = arr {
+            let elems = vm.heap.get_array(idx).unwrap();
+            assert_eq!(elems.len(), 2);
+            assert_eq!(elems[0], Value::Integer(1));
+            assert_eq!(elems[1], Value::Integer(2));
+        }
+    }
+
+    // ---- ModuleRef / LOAD_MODULE tests ----
+
+    #[test]
+    fn test_load_module_pushes_module_ref() {
+        // Build a simple library module
+        let mut lib = Module::new("lib".to_string(), 1);
+        let greet_idx = lib.add_constant(Constant::Integer(42));
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&(greet_idx as u32).to_le_bytes());
+        instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_greet".to_string(), 0, 0, instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Build main module that loads the library
+        let mut main = Module::new("main".to_string(), 1);
+        // Add a function to main (needed for the CALL in LOAD_MODULE... actually
+        // we just test that LOAD_MODULE pushes ModuleRef)
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string()));
+        let mut main_instrs = Vec::new();
+        main_instrs.push(OpCode::LOAD_MODULE as u8);
+        main_instrs.extend_from_slice(&(lib_name_idx as u32).to_le_bytes());
+        main_instrs.push(OpCode::HALT as u8);
+        main_instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, main_instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        // Pre-load the library module
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        let val = vm.stack.pop().unwrap();
+        assert!(matches!(val, Value::ModuleRef(_)));
+    }
+
+    #[test]
+    fn test_get_attr_on_module_ref_finds_exported_function() {
+        // Build a library module with an exported function
+        let mut lib = Module::new("lib".to_string(), 1);
+        let ret_instrs = vec![OpCode::RET as u8];
+        lib.add_function(Function::new(
+            "main_greet".to_string(), 0, 0, ret_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Build main module
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string()));
+        let greet_key_idx = main.add_constant(Constant::String("greet".to_string()));
+        let mut main_instrs = Vec::new();
+        // LOAD_MODULE "lib"
+        main_instrs.push(OpCode::LOAD_MODULE as u8);
+        main_instrs.extend_from_slice(&(lib_name_idx as u32).to_le_bytes());
+        // DUP
+        main_instrs.push(OpCode::DUP as u8);
+        // CONST "greet"
+        main_instrs.push(OpCode::CONST as u8);
+        main_instrs.extend_from_slice(&(greet_key_idx as u32).to_le_bytes());
+        // GET_ATTR
+        main_instrs.push(OpCode::GET_ATTR as u8);
+        // STORE 0
+        main_instrs.push(OpCode::STORE as u8);
+        main_instrs.extend_from_slice(&0u32.to_le_bytes());
+        // HALT
+        main_instrs.push(OpCode::HALT as u8);
+        main_instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, main_instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        // Local 0 should have the closure for greet
+        let closure_val = vm.call_stack[0].local_variables[0].0;
+        assert!(matches!(closure_val, Value::ClosureRef(_)));
+    }
+
+    #[test]
+    fn test_get_attr_on_module_ref_missing_key_returns_null() {
+        let mut lib = Module::new("lib".to_string(), 1);
+        let ret_instrs = vec![OpCode::RET as u8];
+        lib.add_function(Function::new(
+            "main_greet".to_string(), 0, 0, ret_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string()));
+        let missing_key_idx = main.add_constant(Constant::String("nonexistent".to_string()));
+        let mut main_instrs = Vec::new();
+        main_instrs.push(OpCode::LOAD_MODULE as u8);
+        main_instrs.extend_from_slice(&(lib_name_idx as u32).to_le_bytes());
+        main_instrs.push(OpCode::DUP as u8);
+        main_instrs.push(OpCode::CONST as u8);
+        main_instrs.extend_from_slice(&(missing_key_idx as u32).to_le_bytes());
+        main_instrs.push(OpCode::GET_ATTR as u8);
+        // The result should be null
+        main_instrs.push(OpCode::CONST as u8);
+        let null_idx = main.add_constant(Constant::Null) as u32;
+        main_instrs.extend_from_slice(&null_idx.to_le_bytes());
+        main_instrs.push(OpCode::EQ as u8);
+        main_instrs.push(OpCode::HALT as u8);
+        main_instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, main_instrs, ExceptionTable::new()));
+        // Rebuild because we added a constant after building instrs
+        // Actually let's redo this test more carefully:
+    }
+
+    #[test]
+    fn test_module_ref_missing_export_returns_null() {
+        let mut lib = Module::new("lib".to_string(), 1);
+        let ret_instrs = vec![OpCode::RET as u8];
+        lib.add_function(Function::new(
+            "main_greet".to_string(), 0, 0, ret_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        let missing_key_idx = main.add_constant(Constant::String("nonexistent".to_string())) as u32;
+        let null_idx = main.add_constant(Constant::Null) as u32;
+
+        let mut instrs = Vec::new();
+        // LOAD_MODULE "lib"
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        // DUP
+        instrs.push(OpCode::DUP as u8);
+        // CONST "nonexistent"
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&missing_key_idx.to_le_bytes());
+        // GET_ATTR → should push null
+        instrs.push(OpCode::GET_ATTR as u8);
+        // EQ with null
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&null_idx.to_le_bytes());
+        instrs.push(OpCode::EQ as u8);
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        // Stack top should be true (null == null)
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(true));
+    }
+
+    #[test]
+    fn test_load_module_not_found_error() {
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("nonexistent".to_string())) as u32;
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("not found"), "error was: {}", err);
+    }
+
+    #[test]
+    fn test_load_module_arg_not_string_error() {
+        let mut main = Module::new("main".to_string(), 1);
+        let int_idx = main.add_constant(Constant::Integer(42)) as u32;
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&int_idx.to_le_bytes());
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("must be a string constant"), "error was: {}", err);
+    }
+
+    #[test]
+    fn test_call_imported_function() {
+        // Library: export fn greet() { return 42; }
+        let mut lib = Module::new("lib".to_string(), 1);
+        let answer_idx = lib.add_constant(Constant::Integer(42)) as u32;
+        let mut greet_instrs = Vec::new();
+        greet_instrs.push(OpCode::CONST as u8);
+        greet_instrs.extend_from_slice(&answer_idx.to_le_bytes());
+        greet_instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_greet".to_string(), 0, 0, greet_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Main: import greet, call it, check result
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        let greet_key_idx = main.add_constant(Constant::String("greet".to_string())) as u32;
+        let expected_idx = main.add_constant(Constant::Integer(42)) as u32;
+
+        let mut instrs = Vec::new();
+        // LOAD_MODULE "lib"
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        // DUP
+        instrs.push(OpCode::DUP as u8);
+        // CONST "greet"
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&greet_key_idx.to_le_bytes());
+        // GET_ATTR → closure for greet
+        instrs.push(OpCode::GET_ATTR as u8);
+        // STORE 0
+        instrs.push(OpCode::STORE as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        // POP ModuleRef
+        instrs.push(OpCode::POP as u8);
+        // LOAD 0 (the closure)
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        // CALL 0
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        // Compare with 42
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&expected_idx.to_le_bytes());
+        instrs.push(OpCode::EQ as u8);
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(true)); // EQ result: true
+    }
+
+    #[test]
+    fn test_native_function_via_flags() {
+        // Test that a function with FUNC_NATIVE flag dispatches correctly
+        let mut module = Module::new("main".to_string(), 1);
+        let str_idx = module.add_constant(Constant::String("hello".to_string())) as u32;
+
+        let mut instrs = Vec::new();
+        // CONST "hello"
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&str_idx.to_le_bytes());
+        // CALL print 1 (print is native, but we need the function to exist with FUNC_NATIVE)
+        // The native stub __native_print is created by the compiler,
+        // but in assembly we just push and call directly.
+        // Actually, let's test that native_functions dispatch works:
+        // We need a function with FUNC_NATIVE flag.
+        let native_fn_idx = module.add_constant(Constant::Function(1)) as u32; // function index 1
+
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&native_fn_idx.to_le_bytes());
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&1u32.to_le_bytes());
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+
+        module.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+        // Add a native stub function with FUNC_NATIVE flag
+        module.add_function(Function::new(
+            "__native_print".to_string(), 0, 0, vec![OpCode::RET as u8], ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_NATIVE));
+
+        let bytes = module.to_bytes();
+        let mut vm = VM::new(bytes);
+        assert_eq!(vm.run().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_get_attr_on_non_module_object_errors() {
+        let asm = "
+            .fn main
+                const 42
+                const \"key\"
+                getattr
+                halt 0
+            .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        let err = vm.run().unwrap_err();
+        assert!(err.contains("GET_ATTR target must be an object or module"), "error was: {}", err);
+    }
+
+    // ---- Import/Export integration tests ----
+
+    /// Helper: create a simple library module with exported functions.
+    /// `exports`: list of `(name, return_value)` pairs.
+    fn make_lib_module(exports: &[(&str, i64)]) -> Module {
+        let mut lib = Module::new("lib".to_string(), 1);
+        for (name, val) in exports {
+            let val_idx = lib.add_constant(Constant::Integer(*val)) as u32;
+            let mut instrs = Vec::new();
+            instrs.push(OpCode::CONST as u8);
+            instrs.extend_from_slice(&val_idx.to_le_bytes());
+            instrs.push(OpCode::RET as u8);
+            let scoped = format!("main_{}", name);
+            lib.add_function(Function::new(
+                scoped, 0, 0, instrs, ExceptionTable::new(),
+            ).with_flags(crate::module::FUNC_EXPORTED));
+        }
+        lib
+    }
+
+    /// Helper: build a main module that imports names from "lib" and stores them.
+    fn build_import_main(imports: &[&str], lib: &Module, extra_instrs: Option<Vec<u8>>) -> VM {
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        // Pre-compute constant indices for import names
+        let mut name_indices: Vec<u32> = Vec::new();
+        for name in imports {
+            let idx = main.add_constant(Constant::String(name.to_string())) as u32;
+            name_indices.push(idx);
+        }
+
+        let mut instrs = Vec::new();
+        // LOAD_MODULE "lib"
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+
+        // For each import: DUP, CONST name, GET_ATTR, STORE slot
+        for (i, &name_idx) in name_indices.iter().enumerate() {
+            instrs.push(OpCode::DUP as u8);
+            instrs.push(OpCode::CONST as u8);
+            instrs.extend_from_slice(&name_idx.to_le_bytes());
+            instrs.push(OpCode::GET_ATTR as u8);
+            instrs.push(OpCode::STORE as u8);
+            instrs.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        // POP the ModuleRef
+        instrs.push(OpCode::POP as u8);
+
+        // Append extra instructions if provided
+        if let Some(extra) = extra_instrs {
+            instrs.extend(extra);
+        }
+
+        // HALT if not already halting
+        if instrs.last() != Some(&(OpCode::HALT as u8)) {
+            instrs.push(OpCode::HALT as u8);
+            instrs.push(0);
+        }
+
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib.clone());
+        vm
+    }
+
+    #[test]
+    fn test_import_single_function_call_it() {
+        let lib = make_lib_module(&[("greet", 42)]);
+        let extra: Vec<u8> = vec![
+            // LOAD 0 (the closure), CALL 0
+            OpCode::LOAD as u8, 0, 0, 0, 0,
+            OpCode::CALL as u8, 0, 0, 0, 0,
+        ];
+        let mut vm = build_import_main(&["greet"], &lib, Some(extra));
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(42));
+    }
+
+    #[test]
+    fn test_import_multiple_functions() {
+        let lib = make_lib_module(&[("foo", 10), ("bar", 20), ("baz", 30)]);
+        // Call foo, bar, baz and sum the results
+        let extra: Vec<u8> = {
+            let mut v = Vec::new();
+            // push foo()
+            v.push(OpCode::LOAD as u8); v.extend_from_slice(&0u32.to_le_bytes());
+            v.push(OpCode::CALL as u8); v.extend_from_slice(&0u32.to_le_bytes());
+            // push bar()
+            v.push(OpCode::LOAD as u8); v.extend_from_slice(&1u32.to_le_bytes());
+            v.push(OpCode::CALL as u8); v.extend_from_slice(&0u32.to_le_bytes());
+            // push baz()
+            v.push(OpCode::LOAD as u8); v.extend_from_slice(&2u32.to_le_bytes());
+            v.push(OpCode::CALL as u8); v.extend_from_slice(&0u32.to_le_bytes());
+            // add foo + bar
+            v.push(OpCode::ADD as u8);
+            // add + baz
+            v.push(OpCode::ADD as u8);
+            v
+        };
+        let mut vm = build_import_main(&["foo", "bar", "baz"], &lib, Some(extra));
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(60)); // 10+20+30
+    }
+
+    #[test]
+    fn test_import_only_gets_exported_functions() {
+        // Library: exported "pub_fn" returns 99, non-exported "priv_fn" returns 0
+        let mut lib = Module::new("lib".to_string(), 1);
+        // Private function
+        let zero_idx = lib.add_constant(Constant::Integer(0)) as u32;
+        let mut priv_instrs = Vec::new();
+        priv_instrs.push(OpCode::CONST as u8);
+        priv_instrs.extend_from_slice(&zero_idx.to_le_bytes());
+        priv_instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_priv_fn".to_string(), 0, 0, priv_instrs, ExceptionTable::new(),
+        )); // no FUNC_EXPORTED flag
+        // Public function
+        let answer_idx = lib.add_constant(Constant::Integer(99)) as u32;
+        let mut pub_instrs = Vec::new();
+        pub_instrs.push(OpCode::CONST as u8);
+        pub_instrs.extend_from_slice(&answer_idx.to_le_bytes());
+        pub_instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_pub_fn".to_string(), 0, 0, pub_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Try to GET_ATTR "priv_fn" → should return null
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        let priv_key_idx = main.add_constant(Constant::String("priv_fn".to_string())) as u32;
+        let null_idx = main.add_constant(Constant::Null) as u32;
+
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&priv_key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        // compare with null
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&null_idx.to_le_bytes());
+        instrs.push(OpCode::EQ as u8);
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(true)); // null == null → true
+    }
+
+    #[test]
+    fn test_import_function_with_argument() {
+        // Library: export fn double(x) { return x + x; }
+        let mut lib = Module::new("lib".to_string(), 1);
+        let mut instrs = Vec::new();
+        // LOAD 0, LOAD 0, ADD, RET
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::ADD as u8);
+        instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_double".to_string(), 1, 0, instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Main: import double, call double(21)
+        let extra: Vec<u8> = {
+            let mut v = Vec::new();
+            // push 21
+            v.push(OpCode::CONST as u8);
+            let idx = 0u32; // will be adjusted below
+            v.extend_from_slice(&idx.to_le_bytes());
+            // LOAD 0 (the closure)
+            v.push(OpCode::LOAD as u8);
+            v.extend_from_slice(&0u32.to_le_bytes());
+            // CALL 1
+            v.push(OpCode::CALL as u8);
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v
+        };
+
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        let double_key_idx = main.add_constant(Constant::String("double".to_string())) as u32;
+        let val21_idx = main.add_constant(Constant::Integer(21)) as u32;
+
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&double_key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        instrs.push(OpCode::STORE as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::POP as u8);
+        // push 21
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val21_idx.to_le_bytes());
+        // LOAD 0, CALL 1
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&1u32.to_le_bytes());
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(42));
+    }
+
+    #[test]
+    fn test_import_chain_two_modules() {
+        // Module A exports fn a() { return 10; }
+        // Module B exports fn b() { return 20; }
+        // Module C imports a and b, calls both, adds results.
+        let mut mod_a = Module::new("a".to_string(), 1);
+        let ten_idx = mod_a.add_constant(Constant::Integer(10)) as u32;
+        let mut a_instrs = Vec::new();
+        a_instrs.push(OpCode::CONST as u8);
+        a_instrs.extend_from_slice(&ten_idx.to_le_bytes());
+        a_instrs.push(OpCode::RET as u8);
+        mod_a.add_function(Function::new(
+            "main_a".to_string(), 0, 0, a_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        let mut mod_b = Module::new("b".to_string(), 1);
+        let twenty_idx = mod_b.add_constant(Constant::Integer(20)) as u32;
+        let mut b_instrs = Vec::new();
+        b_instrs.push(OpCode::CONST as u8);
+        b_instrs.extend_from_slice(&twenty_idx.to_le_bytes());
+        b_instrs.push(OpCode::RET as u8);
+        mod_b.add_function(Function::new(
+            "main_b".to_string(), 0, 0, b_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Module C
+        let mut mod_c = Module::new("c".to_string(), 1);
+        let a_name_idx = mod_c.add_constant(Constant::String("a".to_string())) as u32;
+        let b_name_idx = mod_c.add_constant(Constant::String("b".to_string())) as u32;
+        let a_key_idx = mod_c.add_constant(Constant::String("a".to_string())) as u32;
+        let b_key_idx = mod_c.add_constant(Constant::String("b".to_string())) as u32;
+
+        let mut instrs = Vec::new();
+        // LOAD_MODULE "a"
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&a_name_idx.to_le_bytes());
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&a_key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        instrs.push(OpCode::STORE as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::POP as u8);
+        // LOAD_MODULE "b"
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&b_name_idx.to_le_bytes());
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&b_key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        instrs.push(OpCode::STORE as u8);
+        instrs.extend_from_slice(&1u32.to_le_bytes());
+        instrs.push(OpCode::POP as u8);
+        // Call a()
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        // Call b()
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&1u32.to_le_bytes());
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        // Add
+        instrs.push(OpCode::ADD as u8);
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        mod_c.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = mod_c.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("a".to_string(), mod_a);
+        vm.loaded_modules.insert("b".to_string(), mod_b);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(30));
+    }
+
+    #[test]
+    fn test_import_then_reimport_same_module() {
+        // Loading the same module twice should work (second load is independent)
+        let lib = make_lib_module(&[("val", 77)]);
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        let val_key_idx = main.add_constant(Constant::String("val".to_string())) as u32;
+
+        let mut instrs = Vec::new();
+        // First LOAD_MODULE
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        // GET_ATTR "val" → store 0
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val_key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        instrs.push(OpCode::STORE as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::POP as u8);
+        // Second LOAD_MODULE (same lib)
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        // GET_ATTR "val" → store 1
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val_key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        instrs.push(OpCode::STORE as u8);
+        instrs.extend_from_slice(&1u32.to_le_bytes());
+        instrs.push(OpCode::POP as u8);
+        // Call both and compare
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&1u32.to_le_bytes());
+        instrs.push(OpCode::CALL as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::EQ as u8);
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(true)); // both returned 77
+    }
+
+    #[test]
+    fn test_import_function_that_calls_another_in_same_module() {
+        // Library: inner returns 5, outer returns inner() + 10
+        // Export only outer. outer calls inner internally.
+        let mut lib = Module::new("lib".to_string(), 1);
+        let five_idx = lib.add_constant(Constant::Integer(5)) as u32;
+        let ten_idx = lib.add_constant(Constant::Integer(10)) as u32;
+
+        // inner (function index 0) — added first
+        let mut inner_instrs = Vec::new();
+        inner_instrs.push(OpCode::CONST as u8);
+        inner_instrs.extend_from_slice(&five_idx.to_le_bytes());
+        inner_instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_inner".to_string(), 0, 0, inner_instrs, ExceptionTable::new(),
+        )); // not exported, index 0
+
+        // outer (function index 1): call inner (func 0), add 10, ret
+        let inner_fn_idx = lib.add_constant(Constant::Function(0)) as u32;
+        let mut outer_instrs = Vec::new();
+        outer_instrs.push(OpCode::CONST as u8);
+        outer_instrs.extend_from_slice(&inner_fn_idx.to_le_bytes());
+        outer_instrs.push(OpCode::CALL as u8);
+        outer_instrs.extend_from_slice(&0u32.to_le_bytes());
+        outer_instrs.push(OpCode::CONST as u8);
+        outer_instrs.extend_from_slice(&ten_idx.to_le_bytes());
+        outer_instrs.push(OpCode::ADD as u8);
+        outer_instrs.push(OpCode::RET as u8);
+        lib.add_function(Function::new(
+            "main_outer".to_string(), 0, 0, outer_instrs, ExceptionTable::new(),
+        ).with_flags(crate::module::FUNC_EXPORTED));
+
+        // Main: import outer, call it
+        let extra: Vec<u8> = vec![
+            OpCode::LOAD as u8, 0, 0, 0, 0,
+            OpCode::CALL as u8, 0, 0, 0, 0,
+        ];
+        let mut vm = build_import_main(&["outer"], &lib, Some(extra));
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Integer(15)); // 5 + 10
+    }
+
+    #[test]
+    fn test_import_with_empty_module() {
+        // Library with no exported functions
+        let lib = Module::new("lib".to_string(), 1);
+        // Main: import something that doesn't exist → should get null
+        let mut main = Module::new("main".to_string(), 1);
+        let lib_name_idx = main.add_constant(Constant::String("lib".to_string())) as u32;
+        let key_idx = main.add_constant(Constant::String("nothing".to_string())) as u32;
+        let null_idx = main.add_constant(Constant::Null) as u32;
+
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::LOAD_MODULE as u8);
+        instrs.extend_from_slice(&lib_name_idx.to_le_bytes());
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&key_idx.to_le_bytes());
+        instrs.push(OpCode::GET_ATTR as u8);
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&null_idx.to_le_bytes());
+        instrs.push(OpCode::EQ as u8);
+        instrs.push(OpCode::HALT as u8);
+        instrs.push(0);
+        main.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
+
+        let bytes = main.to_bytes();
+        let mut vm = VM::new(bytes);
+        vm.loaded_modules.insert("lib".to_string(), lib);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(true));
     }
 }

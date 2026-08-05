@@ -1,8 +1,65 @@
-// comments
-// demo script language
-const x=4;
-fn test() {
-	return x;
 
+fn test() {
+	for i in 0..5 {
+		print(i);
+	}
 }
-let a = test();
+test();
+
+//
+//for i in 0..5 {
+//	print(i);
+//}
+//
+//
+//fn myfunc() {
+//	print("this is myfunc");
+//}
+//
+//let o = {a:"test", b:1, c: myfunc};
+//o.c();
+//
+//print(o);
+//
+//for k,v in o {
+//	print(k, v);
+//}
+//
+////let i = 0,   j = 1;
+////if (i == j) print("eq\n");
+////if (!(i == j)) print("not eq\n");
+////if i == 0 print("ok");
+//
+//// comments
+//// demo script language
+////let i = 0;
+//////i+=1;
+////for i in 0..5 {
+////	print(i);
+////}
+////
+////let o = {a:1, b:"test"};
+////let a = [1,2,3];
+////let b = true;
+////print(a);
+//const x=4;
+//fn test() {
+//	let y = 11;
+//	fn test2() {
+//		try {
+//			if (x == 4) throw "error";
+//		} catch (e) {
+//			throw e;
+//		}
+//		return x + y;
+//	}
+////	return test2;
+//}
+////let f = test();
+////
+////let ff = f;
+////
+////print(f==null);
+//
+////let r = f();
+////print(a);

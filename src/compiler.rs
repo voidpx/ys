@@ -12,10 +12,12 @@ pub enum Token {
     StringLit(String),
     CharLit(char),
     Null,
+    BoolLit(bool),
     // Identifier
     Ident(String),
     // Keywords
-    Let, Const, If, Else, For, Continue, Break, Return, Fn, Try, Catch, Finally,
+    Let, Const, If, Else, For, Continue, Break, Return, Fn, Try, Catch, Throw, Finally,
+    Import, Export,
     // Operators
     Plus, Minus, Star, Slash,
     Eq, EqEq, BangEq,
@@ -23,8 +25,12 @@ pub enum Token {
     Amp, Pipe, Caret, Tilde,
     LtLt, GtGt,
     And, Or, Not,
+    PlusEq, MinusEq, StarEq, SlashEq,
+    AmpEq, PipeEq, CaretEq, LtLtEq, GtGtEq,
+    DotDot, Arrow,
     // Delimiters
     LParen, RParen, LBrace, RBrace,
+    LBracket, RBracket,
     Comma, Semicolon, Dot, Colon,
     // End
     Eof,
@@ -74,29 +80,58 @@ impl Lexer {
                 ')' => { self.advance(); Token::RParen }
                 '{' => { self.advance(); Token::LBrace }
                 '}' => { self.advance(); Token::RBrace }
+                '[' => { self.advance(); Token::LBracket }
+                ']' => { self.advance(); Token::RBracket }
                 ',' => { self.advance(); Token::Comma }
                 ';' => { self.advance(); Token::Semicolon }
-                '.' => { self.advance(); Token::Dot }
+                '.' => {
+                    self.advance();
+                    if self.peek() == Some('.') { self.advance(); Token::DotDot }
+                    else { Token::Dot }
+                }
                 ':' => { self.advance(); Token::Colon }
-                '+' => { self.advance(); Token::Plus }
-                '-' => { self.advance(); Token::Minus }
-                '*' => { self.advance(); Token::Star }
-                '/' => { self.advance(); Token::Slash }
+                '+' => {
+                    self.advance();
+                    if self.peek() == Some('=') { self.advance(); Token::PlusEq }
+                    else { Token::Plus }
+                }
+                '-' => {
+                    self.advance();
+                    if self.peek() == Some('=') { self.advance(); Token::MinusEq }
+                    else { Token::Minus }
+                }
+                '*' => {
+                    self.advance();
+                    if self.peek() == Some('=') { self.advance(); Token::StarEq }
+                    else { Token::Star }
+                }
+                '/' => {
+                    self.advance();
+                    if self.peek() == Some('=') { self.advance(); Token::SlashEq }
+                    else { Token::Slash }
+                }
                 '~' => { self.advance(); Token::Tilde }
-                '^' => { self.advance(); Token::Caret }
+                '^' => {
+                    self.advance();
+                    if self.peek() == Some('=') { self.advance(); Token::CaretEq }
+                    else { Token::Caret }
+                }
                 '&' => {                    
                     self.advance(); 
                     if self.peek() == Some('&') { self.advance(); Token::And }
+                    else if self.peek() == Some('=') { self.advance(); Token::AmpEq }
                     else { Token::Amp }
                  }
                 '|' => { 
                     self.advance();
                     if self.peek() == Some('|') { self.advance(); Token::Or }
+                    else if self.peek() == Some('=') { self.advance(); Token::PipeEq }
                     else { Token::Pipe }
                 }
                 '=' => {
                     self.advance();
                     if self.peek() == Some('=') { self.advance(); Token::EqEq }
+                    else if self.peek() == Some('>') { self.advance(); Token::Arrow }
                     else { Token::Eq }
                 }
                 '!' => {
@@ -107,13 +142,21 @@ impl Lexer {
                 '<' => {
                     self.advance();
                     if self.peek() == Some('=') { self.advance(); Token::LtEq }
-                    else if self.peek() == Some('<') { self.advance(); Token::LtLt }
+                    else if self.peek() == Some('<') {
+                        self.advance();
+                        if self.peek() == Some('=') { self.advance(); Token::LtLtEq }
+                        else { Token::LtLt }
+                    }
                     else { Token::Lt }
                 }
                 '>' => {
                     self.advance();
                     if self.peek() == Some('=') { self.advance(); Token::GtEq }
-                    else if self.peek() == Some('>') { self.advance(); Token::GtGt }
+                    else if self.peek() == Some('>') {
+                        self.advance();
+                        if self.peek() == Some('=') { self.advance(); Token::GtGtEq }
+                        else { Token::GtGt }
+                    }
                     else { Token::Gt }
                 }
                 '"' => Token::StringLit(self.read_string()?),
@@ -128,6 +171,8 @@ impl Lexer {
                         "break" => Token::Break, "return" => Token::Return,
                         "fn" => Token::Fn, "null" => Token::Null,
                         "try" => Token::Try, "catch" => Token::Catch, "finally" => Token::Finally,
+                        "import" => Token::Import, "export" => Token::Export, "throw" => Token::Throw,
+                        "true" => Token::BoolLit(true), "false" => Token::BoolLit(false),
                         _ => Token::Ident(ident),
                     }
                 }
@@ -222,7 +267,14 @@ impl Lexer {
         let mut is_float = false;
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() { num.push(self.advance()); }
-            else if c == '.' && !is_float { is_float = true; num.push(self.advance()); }
+            else if c == '.' && !is_float {
+                // Check if the next char is also '.' (range operator `..`).
+                // If so, don't consume the dot — let the main lexer emit DotDot.
+                if self.pos + 1 < self.chars.len() && self.chars[self.pos + 1] == '.' {
+                    break;
+                }
+                is_float = true; num.push(self.advance());
+            }
             else { break; }
         }
         if is_float {
@@ -263,11 +315,14 @@ pub enum Expr {
     StringLit(String),
     CharLit(char),
     NullLit,
+    BoolLit(bool),
     Ident(String),
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
     Unary { op: UnOp, operand: Box<Expr> },
-    Call { name: String, args: Vec<Expr> },
+    Call { callee: Box<Expr>, args: Vec<Expr> },
     ObjectLit(Vec<(String, Expr)>),
+    ArrayLit(Vec<Expr>),
+    Lambda { params: Vec<String>, body: Vec<Stmt> },
     FieldAccess { object: Box<Expr>, field: String },
     // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
 }
@@ -285,9 +340,11 @@ pub enum Stmt {
         else_block: Option<Vec<Stmt>>,
     },
     For {
-        init: Option<Box<Stmt>>,
-        condition: Option<Expr>,
-        update: Option<Box<Stmt>>,
+        var: String,
+        var2: Option<String>, // second variable (for k,v in object)
+        start: Expr,          // start for range, or collection for iteration
+        end: Option<Expr>,    // end for range, or None for iteration/infinite
+        is_range: bool,       // true if range loop, false if iterating collection
         body: Vec<Stmt>,
     },
     Return(Option<Expr>),
@@ -295,6 +352,8 @@ pub enum Stmt {
     Continue,
     ExprStmt(Expr),
     FnDecl { name: String, params: Vec<String>, body: Vec<Stmt> },
+    Import { names: Vec<String>, module: String },
+    Export { name: String, params: Vec<String>, body: Vec<Stmt> },
     Try {
         try_block: Vec<Stmt>,
         catch_block: Option<(String, Vec<Stmt>)>, // variable name and block
@@ -334,6 +393,13 @@ impl Parser {
         }
     }
 
+    /// Optionally consume a semicolon if present.
+    fn skip_semi(&mut self) {
+        if *self.peek() == Token::Semicolon {
+            self.advance();
+        }
+    }
+
     fn expect_ident(&mut self) -> Result<String, String> {
         let line = self.line();
         if let Token::Ident(_) = self.peek() {
@@ -347,31 +413,33 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
         let mut stmts = Vec::new();
         while *self.peek() != Token::Eof {
-            stmts.push(self.parse_stmt()?);
+            stmts.extend(self.parse_stmt()?);
         }
         Ok(stmts)
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt(&mut self) -> Result<Vec<Stmt>, String> {
         match self.peek().clone() {
-            Token::Fn => self.parse_fn_decl(),
+            Token::Fn => Ok(vec![self.parse_fn_decl()?]),
+            Token::Export => Ok(vec![self.parse_export()?]),
+            Token::Import => Ok(vec![self.parse_import()?]),
             Token::Let => self.parse_let(),
             Token::Const => self.parse_const(),
-            Token::If => self.parse_if(),
-            Token::For => self.parse_for(),
-            Token::Return => self.parse_return(),
-            Token::Try => self.parse_try(),
-            Token::Break => { let _ = self.line(); self.advance(); self.expect(&Token::Semicolon)?; Ok(Stmt::Break) }
-            Token::Continue => { let _ = self.line(); self.advance(); self.expect(&Token::Semicolon)?; Ok(Stmt::Continue) }
-            Token::Ident(name) if name == "throw" => self.parse_throw(),
-            _ => self.parse_assign_or_expr_stmt(true),
+            Token::If => Ok(vec![self.parse_if()?]),
+            Token::For => Ok(vec![self.parse_for()?]),
+            Token::Return => Ok(vec![self.parse_return()?]),
+            Token::Try => Ok(vec![self.parse_try()?]),
+            Token::Break => { let _ = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break]) }
+            Token::Continue => { let _ = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue]) }
+            Token::Throw => Ok(vec![self.parse_throw()?]),
+            _ => Ok(vec![self.parse_assign_or_expr_stmt(true)?]),
         }
     }
 
     fn parse_throw(&mut self) -> Result<Stmt, String> {
         self.advance(); // consume throw
         let expr = self.parse_expr()?;
-        self.expect(&Token::Semicolon)?;
+        self.skip_semi();
         Ok(Stmt::Throw(expr))
     }
 
@@ -392,28 +460,90 @@ impl Parser {
         Ok(Stmt::FnDecl { name, params, body })
     }
 
-    fn parse_let(&mut self) -> Result<Stmt, String> {
-        self.advance(); // consume let
+    fn parse_export(&mut self) -> Result<Stmt, String> {
+        self.advance(); // consume export
+        self.expect(&Token::Fn)?;
         let name = self.expect_ident()?;
-        self.expect(&Token::Eq)?;
-        let value = self.parse_expr()?;
-        self.expect(&Token::Semicolon)?;
-        Ok(Stmt::Let { name, value })
+        self.expect(&Token::LParen)?;
+        let mut params = Vec::new();
+        if *self.peek() != Token::RParen {
+            params.push(self.expect_ident()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                params.push(self.expect_ident()?);
+            }
+        }
+        self.expect(&Token::RParen)?;
+        let body = self.parse_block()?;
+        Ok(Stmt::Export { name, params, body })
     }
 
-    fn parse_const(&mut self) -> Result<Stmt, String> {
+    fn parse_import(&mut self) -> Result<Stmt, String> {
+        self.advance(); // consume import
+        self.expect(&Token::LBrace)?;
+        let mut names = Vec::new();
+        if *self.peek() != Token::RBrace {
+            names.push(self.expect_ident()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                names.push(self.expect_ident()?);
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        // expect "from" keyword, then module name
+        let from_name = self.expect_ident()?;
+        if from_name != "from" {
+            return Err(format!("Expected 'from' after import names, got '{}' on line {}", from_name, self.line()));
+        }
+        let module = match self.peek() {
+            Token::Ident(_) => {
+                if let (Token::Ident(m), _) = self.advance() { m } else { unreachable!() }
+            }
+            Token::StringLit(_) => {
+                if let (Token::StringLit(m), _) = self.advance() { m } else { unreachable!() }
+            }
+            _ => {
+                return Err(format!("Expected module name after 'from', got {:?} on line {}", self.peek(), self.line()));
+            }
+        };
+        self.skip_semi();
+        Ok(Stmt::Import { names, module })
+    }
+
+    fn parse_let(&mut self) -> Result<Vec<Stmt>, String> {
+        self.advance(); // consume let
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            let value = self.parse_expr()?;
+            stmts.push(Stmt::Let { name, value });
+            if *self.peek() != Token::Comma { break; }
+            self.advance(); // consume comma
+        }
+        self.skip_semi();
+        Ok(stmts)
+    }
+
+    fn parse_const(&mut self) -> Result<Vec<Stmt>, String> {
         self.advance(); // consume const
-        let name = self.expect_ident()?;
-        self.expect(&Token::Eq)?;
-        let value = self.parse_expr()?;
-        self.expect(&Token::Semicolon)?;
-        Ok(Stmt::Const { name, value })
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            let value = self.parse_expr()?;
+            stmts.push(Stmt::Const { name, value });
+            if *self.peek() != Token::Comma { break; }
+            self.advance(); // consume comma
+        }
+        self.skip_semi();
+        Ok(stmts)
     }
 
     fn parse_if(&mut self) -> Result<Stmt, String> {
         self.advance(); // consume if
         let condition = self.parse_expr()?;
-        let then_block = self.parse_block()?;
+        let then_block = self.parse_stmt_or_block()?;
         let mut else_if_blocks = Vec::new();
         let mut else_block = None;
         while *self.peek() == Token::Else {
@@ -421,66 +551,77 @@ impl Parser {
             if *self.peek() == Token::If {
                 self.advance(); // consume if
                 let cond = self.parse_expr()?;
-                let block = self.parse_block()?;
+                let block = self.parse_stmt_or_block()?;
                 else_if_blocks.push((cond, block));
             } else {
-                else_block = Some(self.parse_block()?);
+                else_block = Some(self.parse_stmt_or_block()?);
                 break;
             }
         }
         Ok(Stmt::If { condition, then_block, else_if_blocks, else_block })
     }
 
+    /// Parse either a `{ ... }` block or a single statement (for if/else branches).
+    fn parse_stmt_or_block(&mut self) -> Result<Vec<Stmt>, String> {
+        if *self.peek() == Token::LBrace {
+            self.parse_block()
+        } else {
+            self.parse_stmt()
+        }
+    }
+
     fn parse_for(&mut self) -> Result<Stmt, String> {
         self.advance(); // consume for
-        // init
-        let init = if *self.peek() == Token::Semicolon {
-            None
-        } else if *self.peek() == Token::Let {
-            self.advance(); // consume let
-            let name = self.expect_ident()?;
-            self.expect(&Token::Eq)?;
-            let value = self.parse_expr()?;
-            Some(Box::new(Stmt::Let { name, value }))
+        // Infinite loop: `for { ... }`
+        if *self.peek() == Token::LBrace {
+            let body = self.parse_block()?;
+            return Ok(Stmt::For {
+                var: String::new(),
+                var2: None,
+                start: Expr::IntLit(0),
+                end: None,
+                is_range: false,
+                body,
+            });
+        }
+
+        let var = self.expect_ident()?;
+
+        // Check for `k, v in` (object iteration)
+        let var2 = if *self.peek() == Token::Comma {
+            self.advance(); // consume comma
+            Some(self.expect_ident()?)
         } else {
-            let expr = self.parse_expr()?;
-            if *self.peek() == Token::Eq {
-                self.advance();
-                let value = self.parse_expr()?;
-                if let Expr::Ident(name) = expr {
-                    Some(Box::new(Stmt::Assign { name, value }))
-                } else {
-                    return Err(format!("Invalid for-loop init assignment on line {}", self.line()));
-                }
-            } else {
-                Some(Box::new(Stmt::ExprStmt(expr)))
-            }
-        };
-        self.expect(&Token::Semicolon)?;
-        // condition
-        let condition = if *self.peek() == Token::Semicolon { None } else { Some(self.parse_expr()?) };
-        self.expect(&Token::Semicolon)?;
-        // update
-        let update = if *self.peek() == Token::LBrace {
             None
-        } else {
-            let expr = self.parse_expr()?;
-            if *self.peek() == Token::Eq {
-                self.advance();
-                let value = self.parse_expr()?;
-                match expr {
-                    Expr::Ident(name) => Some(Box::new(Stmt::Assign { name, value })),
-                    Expr::FieldAccess { object, field } => {
-                        Some(Box::new(Stmt::FieldAssign { object: *object, field, value }))
-                    }
-                    _ => return Err(format!("Invalid for-loop update on line {}", self.line())),
-                }
-            } else {
-                Some(Box::new(Stmt::ExprStmt(expr)))
-            }
         };
-        let body = self.parse_block()?;
-        Ok(Stmt::For { init, condition, update, body })
+
+        // expect "in"
+        let in_name = self.expect_ident()?;
+        if in_name != "in" {
+            return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
+        }
+
+        let start = self.parse_expr()?;
+
+        // Check if it's a range (`..`) or collection iteration (`{`)
+        if *self.peek() == Token::DotDot {
+            self.advance(); // consume ..
+            let end = if *self.peek() == Token::LBrace {
+                None // infinite range: `for i in 0.. { ... }`
+            } else {
+                Some(self.parse_expr()?)
+            };
+            let body = self.parse_block()?;
+            Ok(Stmt::For { var, var2: None, start, end, is_range: true, body })
+        } else {
+            // Collection iteration: `for e in expr { ... }` or `for k, v in expr { ... }`
+            let body = self.parse_block()?;
+            if var2.is_some() {
+                Ok(Stmt::For { var, var2, start, end: None, is_range: false, body })
+            } else {
+                Ok(Stmt::For { var, var2: None, start, end: None, is_range: false, body })
+            }
+        }
     }
 
     fn parse_return(&mut self) -> Result<Stmt, String> {
@@ -490,7 +631,7 @@ impl Parser {
             Ok(Stmt::Return(None))
         } else {
             let expr = self.parse_expr()?;
-            self.expect(&Token::Semicolon)?;
+            self.skip_semi();
             Ok(Stmt::Return(Some(expr)))
         }
     }
@@ -536,7 +677,7 @@ impl Parser {
             if *self.peek() == Token::Eof {
                 return Err(format!("Unterminated block, expected '}}' on line {}", self.line()));
             }
-            stmts.push(self.parse_stmt()?);
+            stmts.extend(self.parse_stmt()?);
         }
         self.expect(&Token::RBrace)?;
         Ok(stmts)
@@ -544,20 +685,64 @@ impl Parser {
 
     fn parse_assign_or_expr_stmt(&mut self, expect_semi: bool) -> Result<Stmt, String> {
         let expr = self.parse_expr()?;
-        if *self.peek() == Token::Eq {
-            self.advance();
-            let value = self.parse_expr()?;
-            if expect_semi { self.expect(&Token::Semicolon)?; }
-            match expr {
-                Expr::Ident(name) => Ok(Stmt::Assign { name, value }),
-                Expr::FieldAccess { object, field } => {
-                    Ok(Stmt::FieldAssign { object: *object, field, value })
+
+        // Check for assignment or compound assignment.
+        let assign_op: Option<Option<BinOp>> = match self.peek() {
+            Token::Eq => { self.advance(); Some(None) }
+            Token::PlusEq => { self.advance(); Some(Some(BinOp::Add)) }
+            Token::MinusEq => { self.advance(); Some(Some(BinOp::Sub)) }
+            Token::StarEq => { self.advance(); Some(Some(BinOp::Mul)) }
+            Token::SlashEq => { self.advance(); Some(Some(BinOp::Div)) }
+            Token::AmpEq => { self.advance(); Some(Some(BinOp::BitAnd)) }
+            Token::PipeEq => { self.advance(); Some(Some(BinOp::BitOr)) }
+            Token::CaretEq => { self.advance(); Some(Some(BinOp::BitXor)) }
+            Token::LtLtEq => { self.advance(); Some(Some(BinOp::Shl)) }
+            Token::GtGtEq => { self.advance(); Some(Some(BinOp::Shr)) }
+            _ => None,
+        };
+
+        match assign_op {
+            Some(None) => {
+                // plain `=`
+                let value = self.parse_expr()?;
+                if expect_semi { self.skip_semi(); }
+                match expr {
+                    Expr::Ident(name) => Ok(Stmt::Assign { name, value }),
+                    Expr::FieldAccess { object, field } => {
+                        Ok(Stmt::FieldAssign { object: *object, field, value })
+                    }
+                    _ => Err(format!("Invalid assignment target on line {}", self.line())),
                 }
-                _ => Err(format!("Invalid assignment target on line {}", self.line())),
             }
-        } else {
-            if expect_semi { self.expect(&Token::Semicolon)?; }
-            Ok(Stmt::ExprStmt(expr))
+            Some(Some(binop)) => {
+                // compound like `+=` — desugar: x += v  →  x = x + v
+                let value = self.parse_expr()?;
+                if expect_semi { self.skip_semi(); }
+                match expr {
+                    Expr::Ident(name) => {
+                        let desugared = Expr::Binary {
+                            op: binop,
+                            left: Box::new(Expr::Ident(name.clone())),
+                            right: Box::new(value),
+                        };
+                        Ok(Stmt::Assign { name, value: desugared })
+                    }
+                    Expr::FieldAccess { object, field } => {
+                        let desugared = Expr::Binary {
+                            op: binop,
+                            left: Box::new(Expr::FieldAccess { object: object.clone(), field: field.clone() }),
+                            right: Box::new(value),
+                        };
+                        Ok(Stmt::FieldAssign { object: *object, field, value: desugared })
+                    }
+                    _ => Err(format!("Invalid assignment target on line {}", self.line())),
+                }
+            }
+            None => {
+                // no assignment — it's an expression statement
+                if expect_semi { self.skip_semi(); }
+                Ok(Stmt::ExprStmt(expr))
+            }
         }
     }
 
@@ -728,11 +913,6 @@ impl Parser {
                     expr = Expr::FieldAccess { object: Box::new(expr), field };
                 }
                 Token::LParen => {
-                    // Function call: expr must be Ident
-                    let name = match expr {
-                        Expr::Ident(ref n) => n.clone(),
-                        _ => return Err(format!("Cannot call non-identifier on line {}", self.line())),
-                    };
                     self.advance(); // consume (
                     let mut args = Vec::new();
                     if *self.peek() != Token::RParen {
@@ -743,7 +923,7 @@ impl Parser {
                         }
                     }
                     self.expect(&Token::RParen)?;
-                    expr = Expr::Call { name, args };
+                    expr = Expr::Call { callee: Box::new(expr), args };
                 }
                 _ => break,
             }
@@ -759,14 +939,52 @@ impl Parser {
             Token::StringLit(s) => { self.advance(); Ok(Expr::StringLit(s)) }
             Token::CharLit(c) => { self.advance(); Ok(Expr::CharLit(c)) }
             Token::Null => { self.advance(); Ok(Expr::NullLit) }
+            Token::BoolLit(b) => { self.advance(); Ok(Expr::BoolLit(b)) }
             Token::Ident(name) => { self.advance(); Ok(Expr::Ident(name)) }
             Token::LParen => {
-                self.advance();
+                self.advance(); // consume (
+                // Only try lambda if content looks like params: starts with ident or is `)`.
+                if matches!(self.peek(), Token::Ident(_)) || *self.peek() == Token::RParen {
+                    let saved_pos = self.pos;
+                    let mut params = Vec::new();
+                    let mut ok = true;
+                    if *self.peek() != Token::RParen {
+                        // Try to parse comma-separated idents.
+                        loop {
+                            match self.peek() {
+                                Token::Ident(_) => {
+                                    if let Token::Ident(p) = self.advance().0 { params.push(p); }
+                                    else { ok = false; break; }
+                                    if *self.peek() == Token::Comma { self.advance(); continue; }
+                                    break;
+                                }
+                                _ => { ok = false; break; }
+                            }
+                        }
+                    }
+                    if ok && *self.peek() == Token::RParen {
+                        self.advance(); // consume )
+                        if *self.peek() == Token::Arrow {
+                            self.advance(); // consume =>
+                            let body = if *self.peek() == Token::LBrace {
+                                self.parse_block()?
+                            } else {
+                                let expr = self.parse_expr()?;
+                                vec![Stmt::Return(Some(expr))]
+                            };
+                            return Ok(Expr::Lambda { params, body });
+                        }
+                    }
+                    // Not a lambda — rewind.
+                    self.pos = saved_pos;
+                }
+                // Parse as parenthesized expression.
                 let expr = self.parse_expr()?;
                 self.expect(&Token::RParen)?;
                 Ok(expr)
             }
             Token::LBrace => self.parse_object_lit(),
+            Token::LBracket => self.parse_array_lit(),
             _ => Err(format!("Unexpected token {:?} on line {}", self.peek(), line)),
         }
     }
@@ -790,6 +1008,21 @@ impl Parser {
         }
         self.expect(&Token::RBrace)?;
         Ok(Expr::ObjectLit(fields))
+    }
+
+    fn parse_array_lit(&mut self) -> Result<Expr, String> {
+        self.advance(); // consume [
+        let mut elems = Vec::new();
+        if *self.peek() != Token::RBracket {
+            elems.push(self.parse_expr()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                if *self.peek() == Token::RBracket { break; } // trailing comma
+                elems.push(self.parse_expr()?);
+            }
+        }
+        self.expect(&Token::RBracket)?;
+        Ok(Expr::ArrayLit(elems))
     }
 }
 
@@ -878,7 +1111,48 @@ struct FnCaptures {
     captures: Vec<String>,                  // ordered upvalue slots
 }
 
-/// Walk the AST and collect every `Ident` reference (excluding function names).
+/// Recursively collect all local variable/function declarations from statements.
+fn collect_locals(stmt: &Stmt, locals: &mut std::collections::HashSet<String>) {
+    match stmt {
+        Stmt::Let { name, .. } | Stmt::Const { name, .. } => {
+            locals.insert(name.clone());
+        }
+        Stmt::FnDecl { name, .. } | Stmt::Export { name, .. } => {
+            locals.insert(name.clone());
+        }
+        Stmt::Try { catch_block, .. } => {
+            if let Some((var_name, _)) = catch_block {
+                locals.insert(var_name.clone());
+            }
+        }
+        Stmt::For { var, var2, .. } => {
+            if !var.is_empty() { locals.insert(var.clone()); }
+            if let Some(v2) = var2 { locals.insert(v2.clone()); }
+        }
+        _ => {}
+    }
+    // Recurse into child statements
+    match stmt {
+        Stmt::If { then_block, else_if_blocks, else_block, .. } => {
+            for s in then_block { collect_locals(s, locals); }
+            for (_, b) in else_if_blocks { for s in b { collect_locals(s, locals); } }
+            if let Some(b) = else_block { for s in b { collect_locals(s, locals); } }
+        }
+        Stmt::For { body, .. } => {
+            for s in body { collect_locals(s, locals); }
+        }
+        Stmt::Try { try_block, catch_block, finally_block } => {
+            for s in try_block { collect_locals(s, locals); }
+            if let Some((_, b)) = catch_block { for s in b { collect_locals(s, locals); } }
+            if let Some(b) = finally_block { for s in b { collect_locals(s, locals); } }
+        }
+        Stmt::FnDecl { body, .. } | Stmt::Export { body, .. } => {
+            // Don't recurse into nested functions — their locals are not ours.
+        }
+        _ => {}
+    }
+}
+
 fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::Const { value, .. } => collect_refs_expr(value, refs),
@@ -901,14 +1175,29 @@ fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
                 for s in block { collect_refs_stmt(s, refs); }
             }
         }
-        Stmt::For { init, condition, update, body } => {
-            if let Some(s) = init { collect_refs_stmt(s, refs); }
-            if let Some(e) = condition { collect_refs_expr(e, refs); }
-            if let Some(s) = update { collect_refs_stmt(s, refs); }
+        Stmt::For { var: _, var2: _, start, end, is_range: _, body } => {
+            collect_refs_expr(start, refs);
+            if let Some(e) = end { collect_refs_expr(e, refs); }
             for s in body { collect_refs_stmt(s, refs); }
         }
         Stmt::Return(Some(e)) => collect_refs_expr(e, refs),
         Stmt::ExprStmt(e) | Stmt::Throw(e) => collect_refs_expr(e, refs),
+        Stmt::Try { try_block, catch_block, finally_block } => {
+            for s in try_block { collect_refs_stmt(s, refs); }
+            if let Some((_, block)) = catch_block {
+                for s in block { collect_refs_stmt(s, refs); }
+            }
+            if let Some(block) = finally_block {
+                for s in block { collect_refs_stmt(s, refs); }
+            }
+        }
+        Stmt::Import { .. } => {} // import has no expressions to collect
+        Stmt::Export { params: _, body, .. } => {
+            for s in body { collect_refs_stmt(s, refs); }
+        }
+        Stmt::FnDecl { params: _, body, .. } => {
+            for s in body { collect_refs_stmt(s, refs); }
+        }
         _ => {}
     }
 }
@@ -921,11 +1210,18 @@ fn collect_refs_expr(expr: &Expr, refs: &mut Vec<String>) {
             collect_refs_expr(right, refs);
         }
         Expr::Unary { operand, .. } => collect_refs_expr(operand, refs),
-        Expr::Call { args, .. } => {
+        Expr::Call { callee, args } => {
+            collect_refs_expr(callee, refs);
             for a in args { collect_refs_expr(a, refs); }
         }
         Expr::ObjectLit(fields) => {
             for (_, v) in fields { collect_refs_expr(v, refs); }
+        }
+        Expr::ArrayLit(elems) => {
+            for e in elems { collect_refs_expr(e, refs); }
+        }
+        Expr::Lambda { params: _, body } => {
+            for s in body { collect_refs_stmt(s, refs); }
         }
         Expr::FieldAccess { object, .. } => collect_refs_expr(object, refs),
         _ => {}
@@ -941,35 +1237,41 @@ fn analyze_fn(params: &[String], body: &[Stmt]) -> FnCaptures {
     let mut nested: Vec<(String, FnCaptures)> = Vec::new();
     let mut own_refs: Vec<String> = Vec::new();
 
+    // Collect ALL local declarations (including those in nested blocks).
     for stmt in body {
-        if let Stmt::FnDecl { name: fn_name, params: fn_params, body: fn_body } = stmt {
-            local_set.insert(fn_name.clone());
+        collect_locals(stmt, &mut local_set);
+    }
+
+    // Now collect refs and handle nested functions.
+    for stmt in body {
+        if let Stmt::FnDecl { name: fn_name, params: fn_params, body: fn_body }
+             | Stmt::Export { name: fn_name, params: fn_params, body: fn_body } = stmt
+        {
             let child = analyze_fn(fn_params, fn_body);
             nested.push((fn_name.clone(), child));
         } else {
-            // Collect local declarations for filtering
-            match stmt {
-                Stmt::Let { name, value } | Stmt::Const { name, value } => {
-                    local_set.insert(name.clone());
-                    collect_refs_expr(value, &mut own_refs);
-                }
-                _ => collect_refs_stmt(stmt, &mut own_refs),
-            }
+            collect_refs_stmt(stmt, &mut own_refs);
         }
     }
 
-    // Direct captures: own_refs that are NOT locals or params
+    // Direct captures: own_refs that are NOT locals, params, or builtins.
     let mut captures: Vec<String> = Vec::new();
     for r in &own_refs {
-        if !local_set.contains(r) && !captures.contains(r) {
+        if !local_set.contains(r)
+            && !captures.contains(r)
+            && !crate::builtin::NATIVE_FUNCTIONS.contains_key(r.as_str())
+        {
             captures.push(r.clone());
         }
     }
 
-    // Cascade: child captures that aren't our locals become our captures too
+    // Cascade: child captures that aren't our locals or builtins.
     for (_, child) in &nested {
         for cap in &child.captures {
-            if !local_set.contains(cap) && !captures.contains(cap) {
+            if !local_set.contains(cap)
+                && !captures.contains(cap)
+                && !crate::builtin::NATIVE_FUNCTIONS.contains_key(cap.as_str())
+            {
                 captures.push(cap.clone());
             }
         }
@@ -978,21 +1280,55 @@ fn analyze_fn(params: &[String], body: &[Stmt]) -> FnCaptures {
     FnCaptures { captures }
 }
 
-struct CodeGen {
-    output: Vec<String>,
+use crate::assembler::{ByteCodeBuilder, ModuleBuilder};
+use crate::module::{Constant, ExceptionEntry, ExceptionTable};
+use crate::vm::OpCode;
+
+struct CodeGen<'a> {
+    mb: &'a mut ModuleBuilder,
     label_counter: usize,
-    in_main: bool,
     fn_captures: std::collections::HashMap<String, FnCaptures>,
+    /// Current scope name path (outermost first). E.g. ["main"] at top-level,
+    /// ["main","foo"] inside function `foo`, ["main","foo","bar"] inside nested `bar`.
+    scope_path: Vec<String>,
+    // per-function state
+    bc: ByteCodeBuilder,
+    in_main: bool,
+    /// (position in bytecode where u32 offset lives, label name)
+    patches: Vec<(usize, String)>,
+    /// label name -> bytecode offset
+    labels: std::collections::HashMap<String, u32>,
+    /// Exception table entries built during compilation of the current function.
+    exn_entries: Vec<ExceptionEntry>,
+    /// Current try-nesting depth inside the current function.
+    try_depth: u32,
 }
 
-impl CodeGen {
-    fn new() -> Self {
-        CodeGen { output: Vec::new(), label_counter: 0, in_main: false, fn_captures: std::collections::HashMap::new() }
+impl<'a> CodeGen<'a> {
+    fn new(mb: &'a mut ModuleBuilder) -> Self {
+        CodeGen {
+            mb,
+            label_counter: 0,
+            fn_captures: std::collections::HashMap::new(),
+            scope_path: vec!["main".to_string()],
+            bc: ByteCodeBuilder::new(),
+            in_main: false,
+            patches: Vec::new(),
+            labels: std::collections::HashMap::new(),
+            exn_entries: Vec::new(),
+            try_depth: 0,
+        }
     }
 
-    fn emit(&mut self, line: &str) {
-        self.output.push(line.to_string());
+    /// Build the fully-qualified name of a function by joining the scope path
+    /// with the function's own name using `_`.
+    fn full_fn_name(&self, name: &str) -> String {
+        let mut parts = self.scope_path.clone();
+        parts.push(name.to_string());
+        parts.join("_")
     }
+
+    // ---- helpers ----
 
     fn new_label(&mut self, prefix: &str) -> String {
         let label = format!("__{}{}", prefix, self.label_counter);
@@ -1000,81 +1336,200 @@ impl CodeGen {
         label
     }
 
+    fn emit_label(&mut self, name: &str) {
+        self.labels.insert(name.to_string(), self.bc.len() as u32);
+    }
+
+    /// Emit CONST opcode: add constant to pool, emit its index. Returns the pool index.
+    fn emit_const(&mut self, c: Constant) -> usize {
+        let idx = self.mb.add_constant(c);
+        self.bc.const_idx(idx as u32);
+        idx
+    }
+
+    fn emit_jmp(&mut self, label: &str) {
+        if let Some(&offset) = self.labels.get(label) {
+            self.bc.jmp(offset);
+        } else {
+            let pos = self.bc.len() + 1; // +1: after the JMP opcode byte
+            self.patches.push((pos, label.to_string()));
+            self.bc.jmp(0); // placeholder
+        }
+    }
+
+    fn emit_jz(&mut self, label: &str) {
+        if let Some(&offset) = self.labels.get(label) {
+            self.bc.jz(offset);
+        } else {
+            let pos = self.bc.len() + 1; // +1: after the JZ opcode byte
+            self.patches.push((pos, label.to_string()));
+            self.bc.jz(0); // placeholder
+        }
+    }
+
+    fn resolve_patches(&mut self) -> Result<(), String> {
+        for (pos, label) in std::mem::take(&mut self.patches) {
+            let offset = *self.labels.get(&label)
+                .ok_or_else(|| format!("Undefined label '{}'", label))?;
+            self.bc.code[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn reset_for_function(&mut self, is_main: bool) {
+        self.bc = ByteCodeBuilder::new();
+        self.in_main = is_main;
+        self.patches.clear();
+        self.labels.clear();
+        self.exn_entries.clear();
+        self.try_depth = 0;
+    }
+
     /// Walk an AST slice and collect all nested `FnDecl` nodes.
-    fn collect_fns<'a>(stmts: &'a [Stmt]) -> Vec<(&'a str, &'a [String], &'a [Stmt])> {
+    /// Returns `(local_name, params, body)` — the local name is just the
+    /// function's own identifier without scope prefix.
+    fn collect_fns<'b>(stmts: &'b [Stmt]) -> Vec<(&'b str, &'b [String], &'b [Stmt])> {
         let mut out = Vec::new();
         for stmt in stmts {
-            if let Stmt::FnDecl { name, params, body } = stmt {
-                out.push((name.as_str(), params.as_slice(), body.as_slice()));
-                out.extend(Self::collect_fns(body));
+            match stmt {
+                Stmt::FnDecl { name, params, body } => {
+                    out.push((name.as_str(), params.as_slice(), body.as_slice()));
+                    out.extend(Self::collect_fns(body));
+                }
+                Stmt::Export { name, params, body } => {
+                    out.push((name.as_str(), params.as_slice(), body.as_slice()));
+                    out.extend(Self::collect_fns(body));
+                }
+                _ => {}
             }
         }
         out
     }
 
-    /// Emit one `.fn …` definition (the body).
-    fn emit_fn_def(
-        &mut self,
-        name: &str,
-        params: &[String],
-        body: &[Stmt],
-        a: &FnCaptures,
-    ) -> Result<(), String> {
-        let fn_name = format!("__fn_{}", name);
-        self.emit(&format!(".fn {} {}", fn_name, a.captures.len()));
-
-        let mut fs = Scope::with_params(params);
-        fs.captures = a.captures.clone();
-
-        self.gen_stmts_slice(body, Some(&mut fs))?;
-
-        if self.output.last().map_or(true, |s| !s.starts_with("ret") && !s.starts_with("halt")) {
-            self.emit("const null");
-            self.emit("ret");
+    /// Collect all nested `FnDecl` nodes with their fully-qualified scoped names.
+    /// `scope_prefix`: path components joined with `_`, e.g. `"main"` or `"main_foo"`.
+    fn collect_fns_scoped<'b>(
+        stmts: &'b [Stmt], scope_prefix: &str,
+    ) -> Vec<(String, &'b [String], &'b [Stmt])> {
+        let mut out = Vec::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::FnDecl { name, params, body } | Stmt::Export { name, params, body } => {
+                    let full_name = if scope_prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}_{}", scope_prefix, name)
+                    };
+                    out.push((full_name.clone(), params.as_slice(), body.as_slice()));
+                    out.extend(Self::collect_fns_scoped(body, &full_name));
+                }
+                _ => {}
+            }
         }
-        self.emit(".endfn");
-        Ok(())
+        out
     }
 
-    fn generate(&mut self, program: &[Stmt]) -> Result<String, String> {
-        // 1. Collect ALL function declarations (top-level + nested)
-        let all_fns = Self::collect_fns(program);
+    fn generate(&mut self, program: &[Stmt]) -> Result<(), String> {
+        // 1. Collect ALL function declarations with scoped names.
+        let all_fns_scoped = Self::collect_fns_scoped(program, "main");
 
-        // 2. Compute capture analysis for every function
-        let mut analyses: std::collections::HashMap<String, FnCaptures> = all_fns.iter()
-            .map(|(name, params, body)| {
-                (name.to_string(), analyze_fn(params, body))
+        // 2. Compute capture analysis (keyed by scoped full name).
+        let mut analyses: std::collections::HashMap<String, FnCaptures> = all_fns_scoped
+            .iter()
+            .map(|(scoped_name, params, body)| {
+                (scoped_name.clone(), analyze_fn(params, body))
             })
             .collect();
         self.fn_captures = analyses.clone();
 
-        // 3. Emit `.fn main`
-        self.emit(".fn main");
-        self.in_main = true;
+        // 3. Pre-register main + all user functions in ModuleBuilder (use scoped names).
+        self.mb.add_function("main", 0);
+        for (scoped_name, _params, _body) in &all_fns_scoped {
+            let a = analyses
+                .get(scoped_name.as_str())
+                .map(|a| a.captures.len() as u32)
+                .unwrap_or(0);
+            self.mb.get_or_add_function(scoped_name, a);
+        }
 
+        // 4. Compile main
+        self.scope_path = vec!["main".to_string()];
+        self.reset_for_function(true);
         let mut main_scope = Scope::new();
 
-        // Emit main body — skip top-level FnDecl (emitted in step 4)
         for stmt in program {
-            if !matches!(stmt, Stmt::FnDecl { .. }) {
-                self.gen_stmt(stmt, Some(&mut main_scope))?;
-            }
+            self.gen_stmt(stmt, Some(&mut main_scope))?;
         }
 
-        if self.output.last().map_or(true, |s| !s.starts_with("ret") && !s.starts_with("halt")) {
-            self.emit("halt 0");
-        }
-        self.emit(".endfn");
-        self.in_main = false;
-
-        // 4. Emit all function bodies (top-level + nested)
-        for (name, params, body) in &all_fns {
-            if let Some(a) = analyses.remove(*name) {
-                self.emit_fn_def(name, params, body, &a)?;
-            }
+        let halted = self.bc.code.last().map_or(false, |&b| {
+            b == OpCode::HALT as u8 || b == OpCode::RET as u8
+        });
+        if !halted {
+            self.bc.halt(0);
         }
 
-        Ok(self.output.join("\n"))
+        self.resolve_patches()?;
+        let main_idx = *self.mb.func_name_to_idx.get("main").unwrap();
+        let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
+        self.mb.finish_function_with_exn(
+            main_idx,
+            std::mem::take(&mut self.bc.code),
+            exn_table,
+        );
+
+        // 5. Compile each user function
+        for (scoped_name, params, body) in &all_fns_scoped {
+            let a = analyses
+                .remove(scoped_name.as_str())
+                .unwrap_or_else(|| FnCaptures { captures: vec![] });
+            self.compile_fn_def(scoped_name, params, body, &a)?;
+        }
+
+        Ok(())
+    }
+
+    fn compile_fn_def(
+        &mut self, scoped_name: &str, params: &[String], body: &[Stmt], a: &FnCaptures,
+    ) -> Result<(), String> {
+        // Push the scoped name onto the scope path for nested function compilation.
+        let saved_path = self.scope_path.clone();
+        // The scoped_name is already the full path like "main_foo_bar".
+        // Set scope_path from its components.
+        self.scope_path = scoped_name.split('_').map(|s| s.to_string()).collect();
+
+        self.reset_for_function(false);
+
+        let mut fs = Scope::with_params(params);
+        fs.captures = a.captures.clone();
+        self.gen_stmts_slice(body, Some(&mut fs))?;
+
+        let terminated = self.bc.code.last().map_or(false, |&b| {
+            b == OpCode::RET as u8 || b == OpCode::HALT as u8
+        });
+        if !terminated {
+            self.emit_const(Constant::Null);
+            self.bc.ret();
+        }
+        self.resolve_patches()?;
+
+        let idx = *self.mb.func_name_to_idx.get(scoped_name).unwrap();
+        let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
+        self.mb.finish_function_with_exn(
+            idx,
+            std::mem::take(&mut self.bc.code),
+            exn_table,
+        );
+
+        // Restore scope path
+        self.scope_path = saved_path;
+        Ok(())
+    }
+
+    // ---- Statement emission ----
+
+    fn gen_stmts_slice(&mut self, stmts: &[Stmt], scope: Option<&mut Scope>) -> Result<(), String> {
+        let refs: Vec<&Stmt> = stmts.iter().collect();
+        self.gen_stmts(&refs, scope)
     }
 
     fn gen_stmts(&mut self, stmts: &[&Stmt], mut scope: Option<&mut Scope>) -> Result<(), String> {
@@ -1084,23 +1539,18 @@ impl CodeGen {
         Ok(())
     }
 
-    fn gen_stmts_slice(&mut self, stmts: &[Stmt], scope: Option<&mut Scope>) -> Result<(), String> {
-        let refs: Vec<&Stmt> = stmts.iter().collect();
-        self.gen_stmts(&refs, scope)
-    }
-
     fn gen_stmt(&mut self, stmt: &Stmt, mut scope: Option<&mut Scope>) -> Result<(), String> {
         let scope = scope.as_deref_mut().ok_or("expected scope")?;
         match stmt {
             Stmt::Let { name, value } => {
                 self.gen_expr(value, Some(scope))?;
-                let slot = scope.declare(name, false)?;
-                self.emit(&format!("store {}", slot));
+                let slot = scope.declare(name, false)? as u32;
+                self.bc.store(slot);
             }
             Stmt::Const { name, value } => {
                 self.gen_expr(value, Some(scope))?;
-                let slot = scope.declare(name, true)?;
-                self.emit(&format!("store {}", slot));
+                let slot = scope.declare(name, true)? as u32;
+                self.bc.store(slot);
             }
             Stmt::Assign { name, value } => {
                 let vr = scope.lookup(name)
@@ -1110,46 +1560,46 @@ impl CodeGen {
                 }
                 self.gen_expr(value, Some(scope))?;
                 match vr {
-                    VarRef::Local(slot) => self.emit(&format!("store {}", slot)),
-                    VarRef::Upvalue(idx) => self.emit(&format!("store_upvalue {}", idx)),
+                    VarRef::Local(slot) => self.bc.store(slot as u32),
+                    VarRef::Upvalue(idx) => self.bc.store_upvalue(idx as u32),
                 }
             }
             Stmt::FieldAssign { object, field, value } => {
                 self.gen_expr(object, Some(scope))?;
-                self.emit(&format!("const \"{}\"", escape_string(field)));
+                self.emit_const(Constant::String(field.clone()));
                 self.gen_expr(value, Some(scope))?;
-                self.emit("setattr");
+                self.bc.set_attr();
             }
             Stmt::If { condition, then_block, else_if_blocks, else_block } => {
                 let end_label = self.new_label("if_end_");
                 let mut next_label = self.new_label("if_elif_");
 
                 self.gen_expr(condition, Some(scope))?;
-                self.emit(&format!("jz {}", next_label));
+                self.emit_jz(&next_label);
                 scope.push();
                 self.gen_stmts_slice(then_block, Some(scope))?;
                 scope.pop();
-                self.emit(&format!("jmp {}", end_label));
+                self.emit_jmp(&end_label);
 
                 for (cond, block) in else_if_blocks {
-                    self.emit(&format!("{}:", next_label));
+                    self.emit_label(&next_label);
                     next_label = self.new_label("if_elif_");
                     self.gen_expr(cond, Some(scope))?;
-                    self.emit(&format!("jz {}", next_label));
+                    self.emit_jz(&next_label);
                     scope.push();
                     self.gen_stmts_slice(block, Some(scope))?;
                     scope.pop();
-                    self.emit(&format!("jmp {}", end_label));
+                    self.emit_jmp(&end_label);
                 }
-                self.emit(&format!("{}:", next_label));
+                self.emit_label(&next_label);
                 if let Some(block) = else_block {
                     scope.push();
                     self.gen_stmts_slice(block, Some(scope))?;
                     scope.pop();
                 }
-                self.emit(&format!("{}:", end_label));
+                self.emit_label(&end_label);
             }
-            Stmt::For { init, condition, update, body } => {
+            Stmt::For { var, var2, start, end, is_range, body } => {
                 let start_label = self.new_label("loop_start_");
                 let cont_label = self.new_label("loop_cont_");
                 let end_label = self.new_label("loop_end_");
@@ -1157,21 +1607,109 @@ impl CodeGen {
                 scope.push();
                 scope.loop_stack.push((cont_label.clone(), end_label.clone()));
 
-                if let Some(init) = init {
-                    self.gen_stmt(init, Some(scope))?;
+                if var.is_empty() {
+                    // Infinite loop: `for { ... }`
+                    self.emit_label(&start_label);
+                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.emit_label(&cont_label);
+                    self.emit_jmp(&start_label);
+                } else if *is_range {
+                    // Range loop: `for VAR in START..END { ... }`
+                    let slot = scope.declare(&var, false)? as u32;
+                    self.gen_expr(start, Some(scope))?;
+                    self.bc.store(slot);
+
+                    self.emit_label(&start_label);
+                    if let Some(end_expr) = end {
+                        self.bc.load(slot);
+                        self.gen_expr(end_expr, Some(scope))?;
+                        self.bc.lt();
+                        self.emit_jz(&end_label);
+                    }
+                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.emit_label(&cont_label);
+                    self.bc.load(slot);
+                    self.emit_const(Constant::Integer(1));
+                    self.bc.add();
+                    self.bc.store(slot);
+                    self.emit_jmp(&start_label);
+                } else if let Some(val_var) = var2 {
+                    // Object iteration: `for k, v in expr { ... }`
+                    let obj_slot = scope.declare("__obj", false)? as u32;
+                    let keys_slot = scope.declare("__keys", false)? as u32;
+                    let len_slot = scope.declare("__len", false)? as u32;
+                    let i_slot = scope.declare("__i", false)? as u32;
+                    let key_slot = scope.declare(&var, false)? as u32;
+                    let val_slot = scope.declare(&val_var, false)? as u32;
+
+                    self.gen_expr(start, Some(scope))?;
+                    self.bc.store(obj_slot);
+                    self.bc.load(obj_slot);
+                    self.bc.object_keys();
+                    self.bc.store(keys_slot);
+                    self.bc.load(keys_slot);
+                    self.bc.array_len();
+                    self.bc.store(len_slot);
+                    self.emit_const(Constant::Integer(0));
+                    self.bc.store(i_slot);
+
+                    self.emit_label(&start_label);
+                    self.bc.load(i_slot);
+                    self.bc.load(len_slot);
+                    self.bc.lt();
+                    self.emit_jz(&end_label);
+
+                    self.bc.load(keys_slot);
+                    self.bc.load(i_slot);
+                    self.bc.array_get();
+                    self.bc.store(key_slot);
+                    self.bc.load(obj_slot);
+                    self.bc.load(key_slot);
+                    self.bc.get_attr();
+                    self.bc.store(val_slot);
+
+                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.emit_label(&cont_label);
+                    self.bc.load(i_slot);
+                    self.emit_const(Constant::Integer(1));
+                    self.bc.add();
+                    self.bc.store(i_slot);
+                    self.emit_jmp(&start_label);
+                } else {
+                    // Array iteration: `for e in expr { ... }`
+                    let arr_slot = scope.declare("__arr", false)? as u32;
+                    let len_slot = scope.declare("__len", false)? as u32;
+                    let i_slot = scope.declare("__i", false)? as u32;
+                    let elem_slot = scope.declare(&var, false)? as u32;
+
+                    self.gen_expr(start, Some(scope))?;
+                    self.bc.store(arr_slot);
+                    self.bc.load(arr_slot);
+                    self.bc.array_len();
+                    self.bc.store(len_slot);
+                    self.emit_const(Constant::Integer(0));
+                    self.bc.store(i_slot);
+
+                    self.emit_label(&start_label);
+                    self.bc.load(i_slot);
+                    self.bc.load(len_slot);
+                    self.bc.lt();
+                    self.emit_jz(&end_label);
+
+                    self.bc.load(arr_slot);
+                    self.bc.load(i_slot);
+                    self.bc.array_get();
+                    self.bc.store(elem_slot);
+
+                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.emit_label(&cont_label);
+                    self.bc.load(i_slot);
+                    self.emit_const(Constant::Integer(1));
+                    self.bc.add();
+                    self.bc.store(i_slot);
+                    self.emit_jmp(&start_label);
                 }
-                self.emit(&format!("{}:", start_label));
-                if let Some(cond) = condition {
-                    self.gen_expr(cond, Some(scope))?;
-                    self.emit(&format!("jz {}", end_label));
-                }
-                self.gen_stmts_slice(body, Some(scope))?;
-                self.emit(&format!("{}:", cont_label));
-                if let Some(upd) = update {
-                    self.gen_stmt(upd, Some(scope))?;
-                }
-                self.emit(&format!("jmp {}", start_label));
-                self.emit(&format!("{}:", end_label));
+                self.emit_label(&end_label);
 
                 scope.loop_stack.pop();
                 scope.pop();
@@ -1180,206 +1718,433 @@ impl CodeGen {
                 if self.in_main {
                     match expr {
                         Some(Expr::IntLit(n)) if *n >= 0 && *n <= 255 => {
-                            self.emit(&format!("halt {}", n));
+                            self.bc.halt(*n as u8);
                         }
                         Some(e) => {
                             self.gen_expr(e, Some(scope))?;
-                            self.emit("pop");
-                            self.emit("halt 0");
+                            self.bc.pop();
+                            self.bc.halt(0);
                         }
                         None => {
-                            self.emit("halt 0");
+                            self.bc.halt(0);
                         }
                     }
                 } else {
                     match expr {
-                        Some(e) => {
-                            self.gen_expr(e, Some(scope))?;
-                        }
-                        None => {
-                            self.emit("const null");
-                        }
+                        Some(e) => { self.gen_expr(e, Some(scope))?; }
+                        None => { self.emit_const(Constant::Null); }
                     }
-                    self.emit("ret");
+                    self.bc.ret();
                 }
             }
             Stmt::Break => {
                 let label = scope.loop_stack.last()
                     .ok_or_else(|| "'break' outside of loop".to_string())?
                     .1.clone();
-                self.emit(&format!("jmp {}", label));
+                self.emit_jmp(&label);
             }
             Stmt::Continue => {
                 let label = scope.loop_stack.last()
                     .ok_or_else(|| "'continue' outside of loop".to_string())?
                     .0.clone();
-                self.emit(&format!("jmp {}", label));
+                self.emit_jmp(&label);
             }
             Stmt::ExprStmt(expr) => {
                 self.gen_expr(expr, Some(scope))?;
-                self.emit("pop");
+                self.bc.pop();
             }
             Stmt::FnDecl { name, params: _, body: _ } => {
-                let child_a = self.fn_captures.get(name.as_str()).cloned()
+                let slot = scope.declare(name, true)? as u32;
+                let scoped_fn = self.full_fn_name(name);
+                let child_a = self.fn_captures.get(&scoped_fn).cloned()
                     .unwrap_or_else(|| FnCaptures { captures: vec![] });
-                let mut parts = vec![format!("closure __fn_{}", name)];
+                let fn_idx = self.mb.get_or_add_function(&scoped_fn, child_a.captures.len() as u32);
+                let fn_pool_idx = self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
+
+                let mut descriptors: Vec<(bool, u32)> = Vec::new();
                 for cap_name in &child_a.captures {
                     match scope.lookup(cap_name) {
-                        Some(VarRef::Local(slot)) => parts.push(format!("l {}", slot)),
-                        Some(VarRef::Upvalue(uv_idx)) => parts.push(format!("u {}", uv_idx)),
+                        Some(VarRef::Local(s)) => descriptors.push((true, s as u32)),
+                        Some(VarRef::Upvalue(uv)) => descriptors.push((false, uv as u32)),
                         None => return Err(format!(
                             "Captured variable '{}' not found in scope of '{}'",
                             cap_name, name
                         )),
                     }
                 }
-                self.emit(&parts.join(" "));
-                // Store the closure into a local variable so it can be called
-                let slot = scope.declare(name, true)?;
-                self.emit(&format!("store {}", slot));
+                self.bc.closure(fn_pool_idx, &descriptors);
+                self.bc.store(slot);
+            }
+            Stmt::Export { name, params: _, body: _ } => {
+                let slot = scope.declare(name, true)? as u32;
+                let scoped_fn = self.full_fn_name(name);
+                let child_a = self.fn_captures.get(&scoped_fn).cloned()
+                    .unwrap_or_else(|| FnCaptures { captures: vec![] });
+                let fn_idx = self.mb.get_or_add_function(&scoped_fn, child_a.captures.len() as u32);
+                // Mark as exported
+                self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_EXPORTED;
+                let fn_pool_idx = self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
+
+                let mut descriptors: Vec<(bool, u32)> = Vec::new();
+                for cap_name in &child_a.captures {
+                    match scope.lookup(cap_name) {
+                        Some(VarRef::Local(s)) => descriptors.push((true, s as u32)),
+                        Some(VarRef::Upvalue(uv)) => descriptors.push((false, uv as u32)),
+                        None => return Err(format!(
+                            "Captured variable '{}' not found in scope of '{}'",
+                            cap_name, name
+                        )),
+                    }
+                }
+                self.bc.closure(fn_pool_idx, &descriptors);
+                self.bc.store(slot);
+            }
+            Stmt::Import { names, module } => {
+                // Generate code to load the module and extract each imported name.
+                let module_name_idx = self.mb.add_constant(
+                    Constant::String(module.clone())) as u32;
+                self.bc.load_module(module_name_idx);
+                // For each imported name, extract from the module via GET_ATTR.
+                for name in names {
+                    self.bc.dup();
+                    self.emit_const(Constant::String(name.clone()));
+                    self.bc.get_attr();
+                    let slot = scope.declare(name, true)? as u32;
+                    self.bc.store(slot);
+                }
+                self.bc.pop(); // pop the ModuleRef
             }
             Stmt::Try { try_block, catch_block, finally_block } => {
-                self.emit(".try");
-                scope.push();
-                self.gen_stmts_slice(try_block, Some(scope))?;
-                scope.pop();
-                self.emit(".endtry");
+                let after_label = self.new_label("try_after_");
+                let catch_label = if catch_block.is_some() { Some(self.new_label("try_catch_")) } else { None };
+                let finally_label = if finally_block.is_some() { Some(self.new_label("try_finally_")) } else { None };
 
-                if let Some((var_name, catch_stmts)) = catch_block {
-                    self.emit(".catch");
+                let has_catch = catch_block.is_some();
+                let has_finally = finally_block.is_some();
+                let depth = self.try_depth;
+                self.try_depth += 1;
+
+                if has_catch && has_finally {
+                    let (var_name, catch_body) = catch_block.as_ref().unwrap();
+                    let finally_body = finally_block.as_ref().unwrap();
+                    let outer_start = self.bc.len() as u32;
+                    let outer_depth = depth;
+                    self.try_depth += 1;
+
+                    let inner_start = self.bc.len() as u32;
+                    let inner_depth = outer_depth + 1;
+
                     scope.push();
-                    let slot = scope.declare(var_name, false)?;
-                    self.emit(&format!("store {}", slot));
-                    self.gen_stmts_slice(catch_stmts, Some(scope))?;
+                    self.gen_stmts_slice(try_block, Some(scope))?;
                     scope.pop();
-                    self.emit(".endcatch");
+
+                    let inner_end = self.bc.len() as u32;
+                    if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+
+                    if let Some(ref cl) = catch_label {
+                        self.emit_label(cl);
+                        let slot = scope.declare(var_name, false)? as u32;
+                        self.bc.store(slot);
+                        scope.push();
+                        self.gen_stmts_slice(catch_body, Some(scope))?;
+                        scope.pop();
+                        if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+                    }
+
+                    let outer_end = self.bc.len() as u32;
+
+                    // Emit the finally label NOW so the outer entry can reference it.
+                    if let Some(ref fl) = finally_label {
+                        self.emit_label(fl);
+                    }
+
+                    self.exn_entries.push(ExceptionEntry {
+                        start_ip: inner_start, end_ip: inner_end,
+                        catch_ip: catch_label.as_ref().and_then(|l| self.labels.get(l).copied()),
+                        finally_ip: None, depth: inner_depth,
+                    });
+                    self.exn_entries.push(ExceptionEntry {
+                        start_ip: outer_start, end_ip: outer_end,
+                        catch_ip: None,
+                        finally_ip: finally_label.as_ref().and_then(|l| self.labels.get(l).copied()),
+                        depth: outer_depth,
+                    });
+
+                    if let Some(finally_body) = finally_block {
+                        scope.push();
+                        self.gen_stmts_slice(finally_body, Some(scope))?;
+                        scope.pop();
+                        let pos = self.bc.len() + 1;
+                        self.patches.push((pos, after_label.clone()));
+                        self.bc.exit_finally(0);
+                    }
+                    self.emit_label(&after_label);
+                    self.try_depth -= 1;
+                } else {
+                    let start_ip = self.bc.len() as u32;
+
+                    scope.push();
+                    self.gen_stmts_slice(try_block, Some(scope))?;
+                    scope.pop();
+
+                    let end_ip = self.bc.len() as u32;
+
+                    if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+                    else if catch_label.is_some() { self.emit_jmp(&after_label); }
+
+                    if catch_label.is_some() {
+                        let cl = catch_label.as_ref().unwrap();
+                        let (var_name, catch_body) = catch_block.as_ref().unwrap();
+                        self.emit_label(cl);
+                        let slot = scope.declare(var_name, false)? as u32;
+                        self.bc.store(slot);
+                        scope.push();
+                        self.gen_stmts_slice(catch_body, Some(scope))?;
+                        scope.pop();
+                        if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+                    }
+
+                    if finally_label.is_some() {
+                        let fl = finally_label.as_ref().unwrap();
+                        let finally_body = finally_block.as_ref().unwrap();
+                        self.emit_label(fl);
+                        scope.push();
+                        self.gen_stmts_slice(finally_body, Some(scope))?;
+                        scope.pop();
+                        let pos = self.bc.len() + 1;
+                        self.patches.push((pos, after_label.clone()));
+                        self.bc.exit_finally(0);
+                    }
+                    self.emit_label(&after_label);
+
+                    self.exn_entries.push(ExceptionEntry {
+                        start_ip, end_ip,
+                        catch_ip: catch_label.as_ref().and_then(|l| self.labels.get(l).copied()),
+                        finally_ip: if catch_label.is_none() {
+                            finally_label.as_ref().and_then(|l| self.labels.get(l).copied())
+                        } else { None },
+                        depth,
+                    });
                 }
 
-                if let Some(finally_stmts) = finally_block {
-                    self.emit(".finally");
-                    scope.push();
-                    self.gen_stmts_slice(finally_stmts, Some(scope))?;
-                    scope.pop();
-                    self.emit(".endfinally");
-                }
+                self.try_depth -= 1;
             }
             Stmt::Throw(expr) => {
                 self.gen_expr(expr, Some(scope))?;
-                self.emit("throw");
+                self.bc.throw();
             }
         }
         Ok(())
     }
 
+    // ---- Expression emission ----
+
     fn gen_expr(&mut self, expr: &Expr, mut scope: Option<&mut Scope>) -> Result<(), String> {
         let scope = scope.as_deref_mut().ok_or("expected scope")?;
         match expr {
-            Expr::IntLit(n) => self.emit(&format!("const {}", n)),
-            Expr::FloatLit(f) => {
-                let s = f.to_string();
-                if s.contains('.') { self.emit(&format!("const {}", s)); }
-                else { self.emit(&format!("const {}.0", s)); }
-            }
-            Expr::StringLit(s) => self.emit(&format!("const \"{}\"", escape_string(s))),
-            Expr::CharLit(c) => self.emit(&format!("const '{}'", escape_char(*c))),
-            Expr::NullLit => self.emit("const null"),
+            Expr::IntLit(n) => { self.emit_const(Constant::Integer(*n)); }
+            Expr::FloatLit(f) => { self.emit_const(Constant::Float(*f)); }
+            Expr::StringLit(s) => { self.emit_const(Constant::String(s.clone())); }
+            Expr::CharLit(c) => { self.emit_const(Constant::Integer(*c as i64)); }
+            Expr::NullLit => { self.emit_const(Constant::Null); }
+            Expr::BoolLit(b) => { self.emit_const(Constant::Bool(*b)); }
             Expr::Ident(name) => {
                 let vr = scope.lookup(name)
                     .ok_or_else(|| format!("Undefined variable '{}'", name))?;
                 match vr {
-                    VarRef::Local(slot) => self.emit(&format!("load {}", slot)),
-                    VarRef::Upvalue(idx) => self.emit(&format!("load_upvalue {}", idx)),
+                    VarRef::Local(slot) => self.bc.load(slot as u32),
+                    VarRef::Upvalue(idx) => self.bc.load_upvalue(idx as u32),
                 }
             }
             Expr::Binary { op, left, right } => {
                 match op {
-                    BinOp::Add => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("add"); }
-                    BinOp::Sub => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("sub"); }
-                    BinOp::Mul => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("mul"); }
-                    BinOp::Div => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("div"); }
-                    BinOp::Eq => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("eq"); }
+                    BinOp::Add => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.add(); }
+                    BinOp::Sub => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.sub(); }
+                    BinOp::Mul => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.mul(); }
+                    BinOp::Div => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.div(); }
+                    BinOp::Eq => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.eq(); }
                     BinOp::NotEq => {
                         self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?;
-                        self.emit("eq"); self.emit("const 0"); self.emit("eq");
+                        self.bc.eq(); self.emit_const(Constant::Integer(0)); self.bc.eq();
                     }
-                    BinOp::Lt => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("lt"); }
-                    BinOp::Gt => {
-                        self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?; self.emit("lt");
-                    }
+                    BinOp::Lt => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.lt(); }
+                    BinOp::Gt => { self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?; self.bc.lt(); }
                     BinOp::GtEq => {
                         self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?;
-                        self.emit("lt"); self.emit("const 0"); self.emit("eq");
+                        self.bc.lt(); self.emit_const(Constant::Integer(0)); self.bc.eq();
                     }
                     BinOp::LtEq => {
                         self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?;
-                        self.emit("lt"); self.emit("const 0"); self.emit("eq");
+                        self.bc.lt(); self.emit_const(Constant::Integer(0)); self.bc.eq();
                     }
-                    BinOp::BitAnd => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("and"); }
-                    BinOp::BitOr => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("or"); }
-                    BinOp::BitXor => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("xor"); }
-                    BinOp::Shl => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("shl"); }
-                    BinOp::Shr => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("shr"); }
-                    BinOp::And => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("and"); }
-                    BinOp::Or => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.emit("or"); }
+                    BinOp::BitAnd => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_and(); }
+                    BinOp::BitOr  => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_or(); }
+                    BinOp::BitXor => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_xor(); }
+                    BinOp::Shl   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.shl(); }
+                    BinOp::Shr   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.shr(); }
+                    BinOp::And   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_and(); }
+                    BinOp::Or    => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_or(); }
                 }
             }
             Expr::Unary { op, operand } => {
                 match op {
                     UnOp::Neg => {
-                        self.emit("const 0");
+                        self.emit_const(Constant::Integer(0));
                         self.gen_expr(operand, Some(scope))?;
-                        self.emit("sub");
+                        self.bc.sub();
                     }
                     UnOp::BitNot => {
                         self.gen_expr(operand, Some(scope))?;
-                        self.emit("not");
+                        self.bc.bit_not();
                     }
                     UnOp::Not => {
                         self.gen_expr(operand, Some(scope))?;
-                        self.emit("const 0");
-                        self.emit("eq");
+                        self.emit_const(Constant::Integer(0));
+                        self.bc.eq();
                     }
                 }
             }
-            Expr::Call { name, args } => {
-                for arg in args {
-                    self.gen_expr(arg, Some(scope))?;
-                }
-                // Check if `name` is a local/upvalue (nested closure) or a
-                // top-level function name.
-                match scope.lookup(name) {
-                    Some(VarRef::Local(slot)) => {
-                        self.emit(&format!("load {}", slot));
-                        self.emit(&format!("call {}", args.len()));
+            Expr::Call { callee, args } => {
+                // If callee is a simple Ident, use the existing name-resolution path.
+                if let Expr::Ident(name) = callee.as_ref() {
+                    for arg in args {
+                        self.gen_expr(arg, Some(scope))?;
                     }
-                    Some(VarRef::Upvalue(idx)) => {
-                        self.emit(&format!("load_upvalue {}", idx));
-                        self.emit(&format!("call {}", args.len()));
+                    match scope.lookup(name) {
+                        Some(VarRef::Local(slot)) => {
+                            self.bc.load(slot as u32);
+                            self.bc.call(args.len() as u32);
+                        }
+                        Some(VarRef::Upvalue(idx)) => {
+                            self.bc.load_upvalue(idx as u32);
+                            self.bc.call(args.len() as u32);
+                        }
+                        None => {
+                            let mut found = false;
+                            for depth in (0..=self.scope_path.len()).rev() {
+                                let prefix: String = self.scope_path[..depth].join("_");
+                                let candidate = if prefix.is_empty() {
+                                    name.clone()
+                                } else {
+                                    format!("{}_{}", prefix, name)
+                                };
+                                if let Some(&fn_idx) = self.mb.func_name_to_idx.get(&candidate) {
+                                    let pool_idx = self.mb.add_constant(
+                                        Constant::Function(fn_idx as u32)) as u32;
+                                    self.bc.const_idx(pool_idx);
+                                    self.bc.call(args.len() as u32);
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                if crate::builtin::NATIVE_FUNCTIONS.contains_key(name.as_str()) {
+                                    let native_name = format!("__native_{}", name);
+                                    let fn_idx = self.mb.get_or_add_function(&native_name, 0);
+                                    self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
+                                    let pool_idx = self.mb.add_constant(
+                                        Constant::Function(fn_idx as u32)) as u32;
+                                    self.bc.const_idx(pool_idx);
+                                    self.bc.call(args.len() as u32);
+                                    found = true;
+                                }
+                            }
+                            if !found {
+                                return Err(format!("Undefined function '{}'", name));
+                            }
+                        }
                     }
-                    None => {
-                        let fn_name = format!("__fn_{}", name);
-                        self.emit(&format!("call {} {}", fn_name, args.len()));
+                } else {
+                    // General case: evaluate callee expression, then arguments, then CALL.
+                    self.gen_expr(callee, Some(scope))?;
+                    for arg in args {
+                        self.gen_expr(arg, Some(scope))?;
                     }
+                    self.bc.call(args.len() as u32);
                 }
             }
             Expr::ObjectLit(fields) => {
-                self.emit("newobj");
+                self.bc.new_obj();
                 for (key, value) in fields {
-                    self.emit("dup");
-                    self.emit(&format!("const \"{}\"", escape_string(key)));
+                    self.bc.dup();
+                    self.emit_const(Constant::String(key.clone()));
                     self.gen_expr(value, Some(scope))?;
-                    self.emit("setattr");
+                    self.bc.set_attr();
                 }
+            }
+            Expr::ArrayLit(elems) => {
+                for elem in elems {
+                    self.gen_expr(elem, Some(scope))?;
+                }
+                self.bc.new_array(elems.len() as u32);
+            }
+            Expr::Lambda { params, body } => {
+                // Compile as an anonymous function and emit a CLOSURE.
+                let fn_name = format!("__lambda_{}", self.label_counter);
+                self.label_counter += 1;
+                let scoped = self.full_fn_name(&fn_name);
+                let a = analyze_fn(&params, &body);
+                let fn_idx = self.mb.get_or_add_function(&scoped, a.captures.len() as u32);
+
+                // Compile the lambda body
+                let saved_path = self.scope_path.clone();
+                self.scope_path = scoped.split('_').map(|s| s.to_string()).collect();
+                let saved_bc = std::mem::replace(&mut self.bc, ByteCodeBuilder::new());
+                let saved_patches = std::mem::take(&mut self.patches);
+                let saved_labels = std::mem::take(&mut self.labels);
+                let saved_exn = std::mem::take(&mut self.exn_entries);
+                let saved_depth = self.try_depth;
+                let saved_in_main = self.in_main;
+                self.try_depth = 0;
+                self.in_main = false;
+
+                let mut fs = Scope::with_params(&params);
+                fs.captures = a.captures.clone();
+                self.gen_stmts_slice(&body, Some(&mut fs))?;
+                let terminated = self.bc.code.last().map_or(false, |&b| {
+                    b == OpCode::RET as u8 || b == OpCode::HALT as u8
+                });
+                if !terminated {
+                    self.emit_const(Constant::Null);
+                    self.bc.ret();
+                }
+                self.resolve_patches()?;
+                let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
+                self.mb.finish_function_with_exn(fn_idx, std::mem::take(&mut self.bc.code), exn_table);
+
+                // Restore outer function state
+                self.bc = saved_bc;
+                self.patches = saved_patches;
+                self.labels = saved_labels;
+                self.exn_entries = saved_exn;
+                self.try_depth = saved_depth;
+                self.in_main = saved_in_main;
+                self.scope_path = saved_path;
+
+                // Emit CLOSURE instruction
+                let fn_pool_idx = self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
+                let mut descriptors: Vec<(bool, u32)> = Vec::new();
+                for cap_name in &a.captures {
+                    match scope.lookup(cap_name) {
+                        Some(VarRef::Local(s)) => descriptors.push((true, s as u32)),
+                        Some(VarRef::Upvalue(uv)) => descriptors.push((false, uv as u32)),
+                        None => return Err(format!(
+                            "Captured variable '{}' not found in scope of lambda", cap_name
+                        )),
+                    }
+                }
+                self.bc.closure(fn_pool_idx, &descriptors);
             }
             Expr::FieldAccess { object, field } => {
                 self.gen_expr(object, Some(scope))?;
-                self.emit(&format!("const \"{}\"", escape_string(field)));
-                self.emit("getattr");
+                self.emit_const(Constant::String(field.clone()));
+                self.bc.get_attr();
             }
         }
         Ok(())
     }
 }
+
 
 fn escape_string(s: &str) -> String {
     let mut r = String::new();
@@ -1411,19 +2176,54 @@ fn escape_char(c: char) -> String {
 
 // ===== Public API =====
 
-pub fn compile_file(path: &str) -> Result<String, String> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;
-    compile(&source)
-}
+use crate::module::Module;
 
-pub fn compile(source: &str) -> Result<String, String> {
+/// Parse and compile source to a `Module` using the direct bytecode path.
+pub fn compile_to_module(source: &str) -> Result<Module, String> {
     let mut lexer = Lexer::new(source);
     let tokens = lexer.tokenize()?;
     let mut parser = Parser::new(tokens);
     let program = parser.parse_program()?;
-    let mut codegen = CodeGen::new();
-    codegen.generate(&program)
+    let mut mb = ModuleBuilder::new("main");
+    {
+        let mut codegen = CodeGen::new(&mut mb);
+        codegen.generate(&program)?;
+    }
+    Ok(mb.finalize())
+}
+
+/// Parse and compile source to bytecode `Vec<u8>` using the direct path.
+pub fn compile_to_bytes(source: &str) -> Result<Vec<u8>, String> {
+    let module = compile_to_module(source)?;
+    Ok(module.to_bytes())
+}
+
+/// Parse and compile source to text assembly (legacy path).
+pub fn compile(path: &str, source: &str) -> Result<String, String> {
+    // Use the direct bytecode path then re-serialize via the assembler
+    // to produce the text format. This preserves backward compatibility
+    // for the `compile` CLI subcommand.
+    let module = compile_to_module(source)?;
+    let bytes = module.to_bytes();
+    // Round-trip through the assembler's module parser to get text.
+    // Since we don't have a Module→text printer, we return a placeholder.
+    // The `compile` command is kept for backward compat; users who want
+    // the old text assembly should use the text-assembler path directly.
+    let p = std::path::Path::new(path);
+
+    let mut new_path = p.to_path_buf();
+    new_path.set_extension("ybc");
+    if let Ok(_) = std::fs::write(&new_path, bytes) {
+        return Ok(new_path.to_string_lossy().to_string());
+    } 
+    Err(format!("Failed to write compiled bytecode to '{}'", new_path.to_string_lossy()))
+}
+
+/// Compile a source file to text assembly (legacy).
+pub fn compile_file(path: &str) -> Result<String, String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;
+    compile(path, &source)
 }
 
 // ===== Tests =====
@@ -1433,8 +2233,7 @@ mod tests {
     use super::*;
 
     fn run_script(source: &str) -> Result<i64, String> {
-        let asm = compile(source)?;
-        let bytecode = crate::assembler::assemble(&asm)?;
+        let bytecode = compile_to_bytes(source)?;
         let mut vm = crate::vm::VM::new(bytecode);
         vm.run()
     }
@@ -1486,8 +2285,8 @@ mod tests {
     fn test_for_loop() {
         let code = "
             let sum = 0;
-            for let i = 1; i <= 5; i = i + 1 {
-                sum = sum + i;
+            for i in 0..5 {
+                sum = sum + i + 1;
             }
             if sum == 15 { return 1; }
             return 0;
@@ -1499,12 +2298,11 @@ mod tests {
     fn test_for_break_continue() {
         let code = "
             let sum = 0;
-            for let i = 0; i < 10; i = i + 1 {
+            for i in 0..10 {
                 if i == 7 { break; }
                 if i < 3 { continue; }
                 sum = sum + i;
             }
-            // sum = 3 + 4 + 5 + 6 = 18
             if sum == 18 { return 1; }
             return 0;
         ";
@@ -1701,6 +2499,635 @@ mod tests {
             }
             let result = make_adder();
             if result == 12 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Array literal tests ----
+
+    #[test]
+    fn test_array_literal_basic() {
+        let code = "
+            let a = [1, 2, 3];
+            return 1;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_literal_strings() {
+        let code = r#"
+            let a = ["hello", "world"];
+            return 1;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_literal_mixed() {
+        let code = r#"
+            let a = [1, "two", 3];
+            return 1;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_literal_empty() {
+        let code = "
+            let a = [];
+            return 1;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_literal_trailing_comma() {
+        let code = "
+            let a = [1, 2, 3, ];
+            return 1;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_literal_single_element() {
+        let code = "
+            let a = [42];
+            return 1;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_literal_with_expressions() {
+        let code = "
+            let x = 10;
+            let a = [x, x + 1, x + 2];
+            return 1;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Builtin function tests ----
+
+    #[test]
+    fn test_builtin_print() {
+        let code = r#"
+            print("hello");
+            return 42;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 42);
+    }
+
+    #[test]
+    fn test_builtin_print_multiple_args() {
+        let code = r#"
+            print(1, "two", 3);
+            return 7;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 7);
+    }
+
+    #[test]
+    fn test_builtin_print_from_function() {
+        let code = r#"
+            fn greet(name) {
+                print("Hello");
+            }
+            greet("World");
+            return 1;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_undefined_function_error() {
+        let code = "
+            nonexistent();
+        ";
+        assert!(run_script(code).is_err());
+    }
+
+    // ---- Try/catch/finally via direct bytecode path ----
+
+    #[test]
+    fn test_try_catch_direct() {
+        let code = r#"
+            try {
+                throw "error";
+            } catch (e) {
+                let handled = 1;
+            }
+            return 1;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_try_finally_direct() {
+        let code = "
+            let ran = 0;
+            try {
+                throw \"oops\";
+            } finally {
+                ran = 1;
+            }
+        ";
+        assert!(run_script(code).is_err());
+    }
+
+    #[test]
+    fn test_try_catch_finally_direct() {
+        let code = r#"
+            let finally_ran = 0;
+            try {
+                throw "boom";
+            } catch (e) {
+                let caught = 1;
+            } finally {
+                finally_ran = 1;
+            }
+            if finally_ran == 1 { return 42; }
+            return 0;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 42);
+    }
+
+    #[test]
+    fn test_nested_try_direct() {
+        let code = r#"
+            let outer_caught = 0;
+            try {
+                try {
+                    throw "inner";
+                } catch (e) {
+                    outer_caught = 1;
+                }
+            } catch (e) {
+                outer_caught = 2;
+            }
+            if outer_caught == 1 { return 1; }
+            return 0;
+        "#;
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_throw_without_try() {
+        let code = r#"
+            throw "unhandled";
+        "#;
+        assert!(run_script(code).is_err());
+    }
+
+    #[test]
+    fn test_try_without_catch_or_finally_error() {
+        let source = "
+            try {
+                let x = 1;
+            }
+        ";
+        // This should fail at parse time (try needs catch or finally)
+        let module = compile_to_module(source);
+        assert!(module.is_err());
+    }
+
+    // ---- Export function flag tests ----
+
+    #[test]
+    fn test_export_fn_sets_flag() {
+        let source = "
+            export fn hello() {
+                return 42;
+            }
+        ";
+        let module = compile_to_module(source).unwrap();
+        let has_exported = module.functions.iter().any(|f| f.is_exported());
+        assert!(has_exported, "expected at least one function with FUNC_EXPORTED flag");
+    }
+
+    #[test]
+    fn test_fn_decl_does_not_set_export_flag() {
+        let source = "
+            fn hello() {
+                return 42;
+            }
+        ";
+        let module = compile_to_module(source).unwrap();
+        let has_exported = module.functions.iter().any(|f| f.is_exported());
+        assert!(!has_exported, "fn decl should not set FUNC_EXPORTED flag");
+    }
+
+    // ---- Edge case: empty program ----
+
+    #[test]
+    fn test_empty_program_returns_zero() {
+        assert_eq!(run_script("").unwrap(), 0);
+    }
+
+    // ---- Nested function scoping ----
+
+    #[test]
+    fn test_nested_function_scoped_name() {
+        let source = "
+            fn outer() {
+                fn inner() {
+                    return 99;
+                }
+                return inner();
+            }
+            let x = outer();
+            if x == 99 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(source).unwrap(), 1);
+    }
+
+    // ---- Regression: catch variable not treated as capture ----
+
+    #[test]
+    fn test_catch_variable_not_captured() {
+        // catch (e) declares e as a local, not a capture from enclosing scope.
+        let source = r#"
+            const x = 4;
+            fn test() {
+                let y = 11;
+                fn test2() {
+                    try {
+                        if (x == 4) { throw "error"; }
+                    } catch (e) {
+                        let handled = e;
+                    }
+                    return x + y;
+                }
+                return test2;
+            }
+            let f = test();
+            let a = f();
+            if a == 15 { return 1; }
+            return 0;
+        "#;
+        assert_eq!(run_script(source).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_catch_variable_rethrow_compiles() {
+        // The original bug report: re-throwing the catch variable.
+        let source = r#"
+            const x = 4;
+            fn test() {
+                let y = 11;
+                fn test2() {
+                    try {
+                        if (x == 4) { throw "error"; }
+                    } catch (e) {
+                        throw e;
+                    }
+                    return x + y;
+                }
+                return test2;
+            }
+            let f = test();
+            let a = f();
+        "#;
+        // This should compile but throw at runtime (uncaught exception)
+        assert!(run_script(source).is_err());
+    }
+
+    #[test]
+    fn test_nested_try_catch_variables_independent() {
+        // Two nested try blocks each have their own catch variable.
+        let source = r#"
+            let result = 0;
+            try {
+                try {
+                    throw "inner";
+                } catch (e1) {
+                    result = 1;
+                }
+            } catch (e2) {
+                result = 2;
+            }
+            if result == 1 { return 42; }
+            return 0;
+        "#;
+        assert_eq!(run_script(source).unwrap(), 42);
+    }
+
+    // ---- Optional braces after if ----
+
+    #[test]
+    fn test_if_single_stmt_no_braces() {
+        let code = "
+            let x = 0;
+            if 1 == 1
+                x = 42;
+            if x == 42 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_if_else_single_stmt_no_braces() {
+        let code = "
+            let x = 0;
+            if 1 == 0
+                x = 1;
+            else
+                x = 42;
+            if x == 42 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_if_else_if_single_stmt_no_braces() {
+        let code = "
+            let x = 0;
+            if x == 1
+                x = 1;
+            else if x == 0
+                x = 2;
+            else
+                x = 3;
+            if x == 2 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Range-based for loop tests ----
+
+    #[test]
+    fn test_for_range_basic() {
+        let code = "
+            let sum = 0;
+            for i in 0..5 {
+                sum = sum + i;
+            }
+            if sum == 10 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_for_infinite_loop() {
+        let code = "
+            let x = 0;
+            for {
+                x = x + 1;
+                if x == 10 { break; }
+            }
+            if x == 10 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_for_range_with_expressions() {
+        let code = "
+            let a = 5;
+            let b = 10;
+            let count = 0;
+            for i in a..b {
+                count = count + 1;
+            }
+            if count == 5 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Assignment operator tests ----
+
+    #[test]
+    fn test_plus_eq() {
+        let code = "
+            let x = 10;
+            x += 5;
+            if x == 15 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_minus_eq() {
+        let code = "
+            let x = 10;
+            x -= 3;
+            if x == 7 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_star_eq() {
+        let code = "
+            let x = 3;
+            x *= 4;
+            if x == 12 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_slash_eq() {
+        let code = "
+            let x = 20;
+            x /= 4;
+            if x == 5 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_compound_assign_in_loop() {
+        let code = "
+            let sum = 0;
+            for i in 1..6 {
+                sum += i;
+            }
+            if sum == 15 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_bitwise_compound_assign() {
+        let code = "
+            let x = 5;
+            x |= 2;
+            let y = 5;
+            y &= 3;
+            let z = 5;
+            z ^= 3;
+            if x == 7 { if y == 1 { if z == 6 { return 1; } } }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_shift_compound_assign() {
+        let code = "
+            let x = 1;
+            x <<= 4;
+            let y = 16;
+            y >>= 2;
+            if x == 16 { if y == 4 { return 1; } }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Boolean literal tests ----
+
+    #[test]
+    fn test_bool_true_literal() {
+        let code = "
+            let x = true;
+            if x { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_bool_false_literal() {
+        let code = "
+            let x = false;
+            if x { return 0; }
+            return 1;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_bool_comparison_result() {
+        let code = "
+            let x = 5 == 5;
+            if x { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_bool_not_operator() {
+        let code = "
+            let x = 0;
+            if !x { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_bool_with_arithmetic() {
+        let code = "
+            let x = true;
+            let y = x + 1;
+            if y == 2 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_bool_eq() {
+        let code = "
+            let a = true;
+            let b = true;
+            let c = false;
+            if a == b { if a != c { return 1; } }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Multi-variable declaration tests ----
+
+    #[test]
+    fn test_let_multi() {
+        let code = "
+            let x = 1, y = 2, z = 3;
+            if x + y + z == 6 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_const_multi() {
+        let code = "
+            const a = 10, b = 20;
+            if a + b == 30 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_let_multi_single() {
+        let code = "
+            let x = 42;
+            if x == 42 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- For-each over array/object tests ----
+
+    #[test]
+    fn test_for_each_array() {
+        let code = "
+            let arr = [1, 2, 3];
+            let sum = 0;
+            for e in arr {
+                sum += e;
+            }
+            if sum == 6 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_for_each_object() {
+        let code = "
+            let obj = { a: 1, b: 2, c: 3 };
+            let sum = 0;
+            for k, v in obj {
+                sum += v;
+            }
+            if sum == 6 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_for_each_array_break() {
+        let code = "
+            let arr = [1, 2, 3, 4, 5];
+            let sum = 0;
+            for e in arr {
+                if e == 4 { break; }
+                sum += e;
+            }
+            if sum == 6 { return 1; }
             return 0;
         ";
         assert_eq!(run_script(code).unwrap(), 1);

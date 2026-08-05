@@ -2,14 +2,19 @@ mod vm;
 mod assembler;
 mod compiler;
 mod module;
+mod builtin;
 
 use std::env;
 use std::fs;
 use std::process;
+use std::collections::HashMap;
+
+use module::Module;
 
 fn print_usage() {
     println!("Usage:");
     println!("  ys <source-file> [--debug]                    Compile and run a YS source file");
+    println!("  ys repl [--debug]                              Start interactive REPL");
     println!("  ys compile <src-file>                          Compile YS source to assembly");
     println!("  ys assemble <src-file> <dest-file> [--debug]   Assemble into bytecode");
     println!("  ys run <bin-file> [--debug]                    Run compiled bytecode");
@@ -21,9 +26,26 @@ fn print_usage() {
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
 fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
+    execute_module_bytes(bytecode, std::collections::HashMap::new(), debug);
+}
+
+fn execute_module_bytes(
+    bytecode: Vec<u8>,
+    loaded_modules: std::collections::HashMap<String, Vec<u8>>,
+    debug: bool,
+) {
     let mut virtual_machine = vm::VM::new(bytecode);
     virtual_machine.debug = debug;
     virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 };
+
+    // Pre-load modules
+    for (name, bytes) in &loaded_modules {
+        if bytes.starts_with(b"YS") {
+            if let Ok(module) = Module::from_bytes(bytes) {
+                virtual_machine.loaded_modules.insert(name.clone(), module);
+            }
+        }
+    }
 
     println!("Executing VM...");
     match virtual_machine.run() {
@@ -40,34 +62,125 @@ fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
     }
 }
 
-/// Compile + assemble + run a YS source file.
+/// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
-    println!("Compiling: {}", path);
-    let assembly = match compiler::compile_file(path) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Compiler Error: {}", e);
-            process::exit(1);
-        }
-    };
+    let mut sig:[u8; 2] = [0; 2];
+    {
+        use std::io::Read;
+        std::fs::File::open(path)
+            .and_then(|mut f| {
+                f.read_exact(&mut sig)?;
+                Ok(())
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("Error reading file '{}': {}", path, e);
+                process::exit(1);
+            });
 
-    println!("Assembling...");
-    let bytecode = match assembler::assemble(&assembly) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Assembler Error:\n{}", e);
-            process::exit(1);
-        }
-    };
+    }
+    let bytecode: Vec<u8>;
+    let mut loaded_modules: HashMap<String, Vec<u8>>;
+    if (sig == [b'Y', b'S']) {
+        // Already compiled bytecode, just run it
+        bytecode = std::fs::read(path)
+            .unwrap_or_else(|e| {
+                eprintln!("Error reading file '{}': {}", path, e);
+                process::exit(1);
+            });
+        loaded_modules = HashMap::new();
+    } else {
 
-    execute_bytecode(bytecode, debug);
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| {
+                eprintln!("Error reading file '{}': {}", path, e);
+                process::exit(1);
+            });
+    
+        // Resolve imports: find `import { ... } from "..."` statements,
+        // compile each referenced module, and add to loaded_modules.
+        let parent_dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+        loaded_modules = HashMap::new();
+        resolve_imports(&source, parent_dir, &mut loaded_modules);
+    
+        println!("Compiling: {}", path);
+        bytecode = match compiler::compile_to_bytes(&source) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Compiler Error: {}", e);
+                process::exit(1);
+            }
+        };
+    }
+
+    execute_module_bytes(bytecode, loaded_modules, debug);
+}
+
+/// Scan source for `import { ... } from "..."` and compile each imported module.
+fn resolve_imports(
+    source: &str,
+    parent_dir: &std::path::Path,
+    loaded: &mut HashMap<String, Vec<u8>>,
+) {
+    // Simple regex-free scan for `import` ... `from` <module>
+    let mut rest = source;
+    while let Some(pos) = rest.find("import") {
+        rest = &rest[pos + 6..];
+        // Find the module name after "from"
+        if let Some(from_pos) = rest.find("from") {
+            let after_from = rest[from_pos + 4..].trim_start();
+            // Module name is either an identifier or a string literal
+            let module_name: String = if after_from.starts_with('"') {
+                if let Some(end) = after_from[1..].find('"') {
+                    after_from[1..=end].to_string()
+                } else {
+                    continue;
+                }
+            } else if after_from.starts_with('\'') {
+                if let Some(end) = after_from[1..].find('\'') {
+                    after_from[1..=end].to_string()
+                } else {
+                    continue;
+                }
+            } else {
+                // Identifier
+                let end = after_from.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                    .unwrap_or(after_from.len());
+                after_from[..end].to_string()
+            };
+
+            if !module_name.is_empty() && !loaded.contains_key(&module_name) {
+                // Try to compile the module file relative to the parent directory
+                let module_path = parent_dir.join(&module_name);
+                let module_path_str = module_path.to_string_lossy();
+                // Try with .ys extension
+                let file_path = if module_path_str.ends_with(".ys") {
+                    module_path.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}.ys", module_path_str))
+                };
+
+                if file_path.exists() {
+                    if let Ok(module_source) = std::fs::read_to_string(&file_path) {
+                        // Recursively resolve imports in the module
+                        let module_parent = file_path.parent().unwrap_or(parent_dir);
+                        resolve_imports(&module_source, module_parent, loaded);
+
+                        println!("Compiling imported module: {}", file_path.display());
+                        if let Ok(module_bytes) = compiler::compile_to_bytes(&module_source) {
+                            loaded.insert(module_name.clone(), module_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        print_usage();
-        process::exit(1);
+        run_repl(false);
+        return;
     }
 
     let cmd = &args[1];
@@ -85,8 +198,8 @@ fn main() {
                 process::exit(1);
             }
             match compiler::compile_file(&args[2]) {
-                Ok(assembly) => {
-                    println!("{}", assembly);
+                Ok(_) => {
+                    //println!("{}", assembly);
                 }
                 Err(e) => {
                     eprintln!("Compiler Error: {}", e);
@@ -183,6 +296,309 @@ fn main() {
     }
 }
 
+fn run_repl(debug: bool) {
+    use rustyline::error::ReadlineError;
+    use rustyline::highlight::Highlighter;
+    use rustyline::validate::{self, ValidationResult, Validator};
+    use rustyline::completion::{Completer, Pair};
+    use rustyline::hint::Hinter;
+    use rustyline::Context;
+    use rustyline::Helper;
+    use std::borrow::Cow;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const KEYWORDS: &[&str] = &[
+        "let", "const", "fn", "if", "else", "for", "return",
+        "break", "continue", "try", "catch", "finally", "throw",
+        "import", "export", "in", "true", "false", "null",
+    ];
+
+    struct YsHelper {
+        highlighter: YsHL,
+        declared: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Helper for YsHelper {}
+    impl Validator for YsHelper {
+        fn validate(&self, _ctx: &mut validate::ValidationContext) -> rustyline::Result<ValidationResult> {
+            Ok(ValidationResult::Valid(None))
+        }
+    }
+    impl Hinter for YsHelper {
+        type Hint = String;
+        fn hint(&self, _line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<String> { None }
+    }
+    impl Highlighter for YsHelper {
+        fn highlight<'l>(&self, line: &'l str, pos: usize) -> Cow<'l, str> {
+            self.highlighter.highlight(line, pos)
+        }
+        fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, p: &'p str, d: bool) -> Cow<'b, str> { self.highlighter.highlight_prompt(p, d) }
+        fn highlight_hint<'h>(&self, h: &'h str) -> Cow<'h, str> { self.highlighter.highlight_hint(h) }
+        fn highlight_candidate<'c>(&self, c: &'c str, t: rustyline::CompletionType) -> Cow<'c, str> { self.highlighter.highlight_candidate(c, t) }
+        fn highlight_char(&self, l: &str, p: usize, k: rustyline::highlight::CmdKind) -> bool { self.highlighter.highlight_char(l, p, k) }
+    }
+
+    impl Completer for YsHelper {
+        type Candidate = Pair;
+        fn complete(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+            let up_to_cursor = &line[..pos.min(line.len())];
+            let start = up_to_cursor
+                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+                .map_or(0, |i| i + 1);
+            let partial = &up_to_cursor[start..];
+
+            if partial.is_empty() {
+                return Ok((pos, vec![]));
+            }
+
+            let mut matches: Vec<Pair> = Vec::new();
+            for kw in KEYWORDS {
+                if kw.starts_with(partial) {
+                    matches.push(Pair { display: kw.to_string(), replacement: kw.to_string() });
+                }
+            }
+            for name in self.declared.borrow().iter() {
+                if name.starts_with(partial) && !matches.iter().any(|p| &p.display == name) {
+                    matches.push(Pair { display: name.clone(), replacement: name.clone() });
+                }
+            }
+            Ok((start, matches))
+        }
+    }
+
+    #[derive(Clone)]
+    struct YsHL;
+    impl Highlighter for YsHL {
+        fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+            Cow::Owned(highlight_ys(line))
+        }
+        fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+            &'s self, prompt: &'p str, _default: bool,
+        ) -> Cow<'b, str> {
+            Cow::Borrowed(prompt)
+        }
+        fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+            Cow::Borrowed(hint)
+        }
+        fn highlight_candidate<'c>(
+            &self, candidate: &'c str, _completion: rustyline::CompletionType,
+        ) -> Cow<'c, str> {
+            Cow::Borrowed(candidate)
+        }
+        fn highlight_char(&self, _line: &str, _pos: usize, _kind: rustyline::highlight::CmdKind) -> bool {
+            true
+        }
+    }
+
+    // Simple ANSI syntax highlighting for YS.
+    fn highlight_ys(line: &str) -> String {
+        let keywords = KEYWORDS;
+        let mut result = String::with_capacity(line.len() + 64);
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            // Strings
+            if c == '"' {
+                result.push_str("\x1b[32m\""); // green
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        result.push('\\');
+                        result.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        result.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if i < chars.len() { result.push('"'); i += 1; }
+                result.push_str("\x1b[0m");
+                continue;
+            }
+            // Comments
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                result.push_str("\x1b[90m"); // grey
+                while i < chars.len() {
+                    result.push(chars[i]);
+                    i += 1;
+                }
+                result.push_str("\x1b[0m");
+                continue;
+            }
+            // Numbers
+            if c.is_ascii_digit() {
+                result.push_str("\x1b[36m"); // cyan
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == 'x' || chars[i] == 'X' || chars[i].is_ascii_hexdigit()) {
+                    result.push(chars[i]);
+                    i += 1;
+                }
+                result.push_str("\x1b[0m");
+                continue;
+            }
+            // Identifiers / keywords
+            if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if keywords.contains(&word.as_str()) {
+                    result.push_str("\x1b[35m"); // magenta
+                    result.push_str(&word);
+                    result.push_str("\x1b[0m");
+                } else {
+                    result.push_str(&word);
+                }
+                continue;
+            }
+            // Default: just copy
+            result.push(c);
+            i += 1;
+        }
+        result
+    }
+
+    let declared = Rc::new(RefCell::new(Vec::<String>::new()));
+    let helper = YsHelper {
+        highlighter: YsHL,
+        declared: declared.clone(),
+    };
+
+    let mut rl = rustyline::Editor::<YsHelper, rustyline::history::DefaultHistory>::new().unwrap();
+    rl.set_helper(Some(helper));
+    let _ = rl.load_history(".ys_history");
+
+    println!("YS REPL — type expressions or statements, Ctrl+D to exit.");
+    println!();
+
+    let mut source = String::new(); // persistent declarations
+    let mut buffer = String::new(); // current multi-line input
+    let mut prompt = ">>> ";
+
+    loop {
+        match rl.readline(prompt) {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() && buffer.is_empty() { continue; }
+                if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") { break; }
+
+                if !buffer.is_empty() || !trimmed.is_empty() {
+                    buffer.push_str(&line);
+                    buffer.push('\n');
+                }
+
+                // Count open braces to decide if we need more input.
+                let open: usize = buffer.chars().filter(|&c| c == '{').count();
+                let close: usize = buffer.chars().filter(|&c| c == '}').count();
+                if open > close {
+                    prompt = "... ";
+                    continue;
+                }
+
+                // Got complete input.
+                prompt = ">>> ";
+                rl.add_history_entry(&line).ok();
+                let input = buffer.trim().to_string();
+                buffer.clear();
+
+                // Classify the input.
+                let is_decl = input.starts_with("let ")
+                    || input.starts_with("const ") || input.starts_with("fn ")
+                    || input.starts_with("import ") || input.starts_with("export ");
+
+                let is_stmt = is_decl
+                    || input.starts_with("if ") || input.starts_with("for ")
+                    || input.starts_with("return ") || input.starts_with("try ")
+                    || input.starts_with("throw ") || input.ends_with(';')
+                    || input.ends_with('}');
+                // `print(...)` calls already produce output — don't double-wrap.
+                let is_print_call = input.starts_with("print(") && input.ends_with(')');
+
+                let compilable = if is_stmt || is_print_call {
+                    if input.ends_with(';') || input.ends_with('}') {
+                        format!("{}{}\n", source, input)
+                    } else {
+                        format!("{}{};\n", source, input)
+                    }
+                } else {
+                    format!("{}print({});\n", source, input)
+                };
+
+                match compiler::compile_to_bytes(&compilable) {
+                    Ok(bytecode) => {
+                        if is_decl {
+                            source.push_str(&input);
+                            source.push('\n');
+                            // Extract declared names for autocomplete.
+                            extract_names(&input, &mut declared.borrow_mut());
+                        }
+                        let mut vm = vm::VM::new(bytecode);
+                        vm.debug = debug;
+                        match vm.run() {
+                            Ok(_) => {}
+                            Err(e) => eprintln!("Error: {}", e),
+                        }
+                    }
+                    Err(e) => eprintln!("Error: {}", e),
+                }
+            }
+            Err(ReadlineError::Interrupted) => {
+                buffer.clear();
+                prompt = ">>> ";
+                continue;
+            }
+            Err(ReadlineError::Eof) => break,
+            Err(e) => { eprintln!("read error: {}", e); break; }
+        }
+    }
+    let _ = rl.save_history(".ys_history");
+    println!("Bye!");
+}
+
+/// Extract variable and function names from a declaration for autocomplete.
+fn extract_names(input: &str, names: &mut Vec<String>) {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("let ") {
+        // let x = 1, y = 2;
+        for part in rest.split(',') {
+            if let Some(name) = part.trim().split('=').next() {
+                let name = name.trim().to_string();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("const ") {
+        for part in rest.split(',') {
+            if let Some(name) = part.trim().split('=').next() {
+                let name = name.trim().to_string();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("fn ") {
+        if let Some(name) = rest.split('(').next() {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("import ") {
+        // import { a, b } from "mod"
+        if let Some(brace_end) = rest.find('}') {
+            for part in rest[1..brace_end].split(',') {
+                let name = part.trim().to_string();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+}
+
 fn print_vm_dump(vm: &vm::VM) {
     println!("\n================ VM FINAL STATE ================");
     println!("Instruction Pointer (IP): {}", vm.ip());
@@ -201,7 +617,7 @@ fn print_vm_dump(vm: &vm::VM) {
         let vars_str: Vec<String> = frame.local_variables.iter()
             .map(|v| v.0.format(&vm.heap))
             .collect();
-        println!("  [{}] Return Addr: {}, Locals: [{}]", i, frame.return_address, vars_str.join(", "));
+        println!("  [{}] Return Addr: {}, Locals: [{}]", i, frame.ip, vars_str.join(", "));
     }
 
     println!("\n[Heap Objects] (active={}):", vm.heap.objects.len() - vm.heap.free_list.len());

@@ -4,3 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+rustyline = "18.0.1"
+rustyline-derive = "0.12.0"

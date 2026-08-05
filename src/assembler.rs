@@ -3,6 +3,209 @@ use std::collections::HashMap;
 use crate::module::{Constant, ExceptionEntry, ExceptionTable, Function, Module};
 use crate::vm::OpCode;
 
+// ============================================================================
+// Public ByteCode Builder API — used directly by the compiler
+// ============================================================================
+
+/// Low-level bytecode emitter. Writes raw instructions into a `Vec<u8>`.
+#[derive(Debug, Clone)]
+pub struct ByteCodeBuilder {
+    pub code: Vec<u8>,
+}
+
+impl ByteCodeBuilder {
+    pub fn new() -> Self {
+        ByteCodeBuilder { code: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.code.len()
+    }
+
+    // ---- helpers ----
+
+    fn emit_u8(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    fn emit_u32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // ---- opcodes ----
+
+    pub fn nop(&mut self) { self.emit_u8(OpCode::NOP as u8); }
+    pub fn pop(&mut self) { self.emit_u8(OpCode::POP as u8); }
+    pub fn add(&mut self)  { self.emit_u8(OpCode::ADD as u8); }
+    pub fn sub(&mut self)  { self.emit_u8(OpCode::SUB as u8); }
+    pub fn mul(&mut self)  { self.emit_u8(OpCode::MUL as u8); }
+    pub fn div(&mut self)  { self.emit_u8(OpCode::DIV as u8); }
+    pub fn eq(&mut self)   { self.emit_u8(OpCode::EQ as u8); }
+    pub fn lt(&mut self)   { self.emit_u8(OpCode::LT as u8); }
+    pub fn ret(&mut self)  { self.emit_u8(OpCode::RET as u8); }
+    pub fn dup(&mut self)  { self.emit_u8(OpCode::DUP as u8); }
+    pub fn new_obj(&mut self)   { self.emit_u8(OpCode::NEW_OBJ as u8); }
+    pub fn get_attr(&mut self)  { self.emit_u8(OpCode::GET_ATTR as u8); }
+    pub fn set_attr(&mut self)  { self.emit_u8(OpCode::SET_ATTR as u8); }
+    pub fn bit_and(&mut self)   { self.emit_u8(OpCode::AND as u8); }
+    pub fn bit_or(&mut self)    { self.emit_u8(OpCode::OR as u8); }
+    pub fn bit_xor(&mut self)   { self.emit_u8(OpCode::XOR as u8); }
+    pub fn bit_not(&mut self)   { self.emit_u8(OpCode::NOT as u8); }
+    pub fn shl(&mut self)       { self.emit_u8(OpCode::SHL as u8); }
+    pub fn shr(&mut self)       { self.emit_u8(OpCode::SHR as u8); }
+    pub fn throw(&mut self)     { self.emit_u8(OpCode::THROW as u8); }
+
+    pub fn halt(&mut self, code: u8) {
+        self.emit_u8(OpCode::HALT as u8);
+        self.emit_u8(code);
+    }
+
+    pub fn load(&mut self, index: u32) {
+        self.emit_u8(OpCode::LOAD as u8);
+        self.emit_u32(index);
+    }
+
+    pub fn store(&mut self, index: u32) {
+        self.emit_u8(OpCode::STORE as u8);
+        self.emit_u32(index);
+    }
+
+    pub fn load_upvalue(&mut self, index: u32) {
+        self.emit_u8(OpCode::LOAD_UPVALUE as u8);
+        self.emit_u32(index);
+    }
+
+    pub fn store_upvalue(&mut self, index: u32) {
+        self.emit_u8(OpCode::STORE_UPVALUE as u8);
+        self.emit_u32(index);
+    }
+
+    pub fn jz(&mut self, offset: u32) {
+        self.emit_u8(OpCode::JZ as u8);
+        self.emit_u32(offset);
+    }
+
+    pub fn jmp(&mut self, offset: u32) {
+        self.emit_u8(OpCode::JMP as u8);
+        self.emit_u32(offset);
+    }
+
+    /// The `const` opcode takes a constant-pool index (u32).
+    pub fn const_idx(&mut self, pool_idx: u32) {
+        self.emit_u8(OpCode::CONST as u8);
+        self.emit_u32(pool_idx);
+    }
+
+    pub fn call(&mut self, num_args: u32) {
+        self.emit_u8(OpCode::CALL as u8);
+        self.emit_u32(num_args);
+    }
+
+    /// Emit CLOSURE: func_pool_idx, num_upvalues, then (is_local | (index << 1)) pairs.
+    /// `descriptors`: each is `(is_local: bool, index: u32)`.
+    pub fn closure(&mut self, func_pool_idx: u32, descriptors: &[(bool, u32)]) {
+        self.emit_u8(OpCode::CLOSURE as u8);
+        self.emit_u32(func_pool_idx);
+        self.emit_u32(descriptors.len() as u32);
+        for &(is_local, idx) in descriptors {
+            let encoded: u32 = if is_local { idx } else { idx | (1 << 31) };
+            self.emit_u32(encoded);
+        }
+    }
+
+    /// Emit EXIT_FINALLY <resume_addr>
+    pub fn exit_finally(&mut self, resume_addr: u32) {
+        self.emit_u8(OpCode::EXIT_FINALLY as u8);
+        self.emit_u32(resume_addr);
+    }
+
+    /// Emit NEW_ARRAY <num_elements> — pops N values and creates an array.
+    pub fn new_array(&mut self, num_elems: u32) {
+        self.emit_u8(OpCode::NEW_ARRAY as u8);
+        self.emit_u32(num_elems);
+    }
+
+    /// Emit LOAD_MODULE <module_name_const_idx> — loads a module and pushes
+    /// a closure for its main function onto the stack.
+    pub fn load_module(&mut self, module_name_idx: u32) {
+        self.emit_u8(OpCode::LOAD_MODULE as u8);
+        self.emit_u32(module_name_idx);
+    }
+
+    pub fn array_len(&mut self) {
+        self.emit_u8(OpCode::ARRAY_LEN as u8);
+    }
+
+    pub fn array_get(&mut self) {
+        self.emit_u8(OpCode::ARRAY_GET as u8);
+    }
+
+    pub fn object_keys(&mut self) {
+        self.emit_u8(OpCode::OBJECT_KEYS as u8);
+    }
+}
+
+
+/// Higher-level builder that manages a `Module` and a current `ByteCodeBuilder`
+/// for the function being compiled.  The compiler uses this directly instead of
+/// emitting text assembly.
+#[derive(Debug, Clone)]
+pub struct ModuleBuilder {
+    pub module: Module,
+    pub func_name_to_idx: HashMap<String, usize>,
+}
+
+impl ModuleBuilder {
+    pub fn new(name: &str) -> Self {
+        ModuleBuilder {
+            module: Module::new(name.to_string(), 1),
+            func_name_to_idx: HashMap::new(),
+        }
+    }
+
+    /// Add a constant to the pool and return its index.
+    pub fn add_constant(&mut self, c: Constant) -> usize {
+        self.module.add_constant(c)
+    }
+
+    /// Reserve a new function slot and return its index.
+    pub fn add_function(&mut self, name: &str, num_upvalues: u32) -> usize {
+        let idx = self.module.add_function(Function::new(
+            name.to_string(),
+            0,
+            num_upvalues,
+            vec![],
+            ExceptionTable::new(),
+        ));
+        self.func_name_to_idx.insert(name.to_string(), idx);
+        idx
+    }
+
+    /// Get the function index for a name.  If it doesn't exist yet, add it
+    /// (with 0 upvalues as default — callers should use `add_function` with
+    /// the real upvalue count before finalising).
+    pub fn get_or_add_function(&mut self, name: &str, num_upvalues: u32) -> usize {
+        if let Some(&idx) = self.func_name_to_idx.get(name) {
+            idx
+        } else {
+            self.add_function(name, num_upvalues)
+        }
+    }
+
+    /// Finish a function with full metadata: bytecode + exception table.
+    pub fn finish_function_with_exn(
+        &mut self, idx: usize, bytecode: Vec<u8>, exception_table: ExceptionTable,
+    ) {
+        self.module.functions[idx].instructions = bytecode;
+        self.module.functions[idx].exception_table = exception_table;
+    }
+
+    /// Finalise and return the `Module`.
+    pub fn finalize(self) -> Module {
+        self.module
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Statement {
     Instruction {

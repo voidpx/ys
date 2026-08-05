@@ -3,6 +3,7 @@ pub enum Constant {
     Null,
     Integer(i64),
     Float(f64),
+    Bool(bool),
     String(String),
     Function(u32), // Index of the function in Module.functions
 }
@@ -69,11 +70,17 @@ impl ExceptionTable {
     }
 }
 
+/// Function flag bits (stored in `Function.flags`).
+pub const FUNC_NATIVE: u8   = 0x01; // Built-in native function (no bytecode)
+pub const FUNC_EXPORTED: u8 = 0x02; // Exported from this module
+pub const FUNC_IMPORTED: u8 = 0x04; // Imported from another module
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
     pub num_args: u32,
     pub num_upvalues: u32,
+    pub flags: u8,
     pub instructions: Vec<u8>,
     pub exception_table: ExceptionTable,
 }
@@ -90,10 +97,20 @@ impl Function {
             name,
             num_args,
             num_upvalues,
+            flags: 0,
             instructions,
             exception_table,
         }
     }
+
+    pub fn with_flags(mut self, flags: u8) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    pub fn is_native(&self) -> bool   { self.flags & FUNC_NATIVE != 0 }
+    pub fn is_exported(&self) -> bool { self.flags & FUNC_EXPORTED != 0 }
+    pub fn is_imported(&self) -> bool { self.flags & FUNC_IMPORTED != 0 }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +173,10 @@ impl Module {
                     buf.push(0x02);
                     buf.extend_from_slice(&f.to_le_bytes());
                 }
+                Constant::Bool(b) => {
+                    buf.push(0x05);
+                    buf.push(if *b { 1 } else { 0 });
+                }
                 Constant::String(s) => {
                     buf.push(0x03);
                     write_string(&mut buf, s);
@@ -174,6 +195,7 @@ impl Module {
             write_string(&mut buf, &f.name);
             buf.extend_from_slice(&f.num_args.to_le_bytes());
             buf.extend_from_slice(&f.num_upvalues.to_le_bytes());
+            buf.push(f.flags);
 
             // Instructions
             let inst_len = f.instructions.len() as u32;
@@ -253,6 +275,10 @@ impl Module {
                     let f = read_f64(bytes, &mut cursor)?;
                     constants.add(Constant::Float(f));
                 }
+                0x05 => {
+                    let b = read_byte(bytes, &mut cursor)? != 0;
+                    constants.add(Constant::Bool(b));
+                }
                 0x03 => {
                     let s = read_string(bytes, &mut cursor)?;
                     constants.add(Constant::String(s));
@@ -272,6 +298,7 @@ impl Module {
             let func_name = read_string(bytes, &mut cursor)?;
             let num_args = read_u32(bytes, &mut cursor)?;
             let num_upvalues = read_u32(bytes, &mut cursor)?;
+            let flags = read_byte(bytes, &mut cursor)?;
 
             let inst_len = read_u32(bytes, &mut cursor)? as usize;
             if cursor + inst_len > bytes.len() {
@@ -312,6 +339,7 @@ impl Module {
                 name: func_name,
                 num_args,
                 num_upvalues,
+                flags,
                 instructions,
                 exception_table,
             });
@@ -409,4 +437,121 @@ mod tests {
         assert_eq!(decoded.functions.len(), 1);
         assert_eq!(decoded.functions[0].name, "main");
     }
+
+    #[test]
+    fn test_function_flags_roundtrip() {
+        let mut module = Module::new("test".to_string(), 1);
+        module.add_function(Function::new(
+            "main".to_string(), 0, 0,
+            vec![OpCode::HALT as u8, 0],
+            ExceptionTable::new(),
+        ));
+        // Add functions with different flag combinations
+        module.add_function(Function::new(
+            "native_fn".to_string(), 0, 0,
+            vec![OpCode::RET as u8],
+            ExceptionTable::new(),
+        ).with_flags(FUNC_NATIVE));
+        module.add_function(Function::new(
+            "exported_fn".to_string(), 0, 0,
+            vec![OpCode::RET as u8],
+            ExceptionTable::new(),
+        ).with_flags(FUNC_EXPORTED));
+        module.add_function(Function::new(
+            "combo_fn".to_string(), 0, 0,
+            vec![OpCode::RET as u8],
+            ExceptionTable::new(),
+        ).with_flags(FUNC_NATIVE | FUNC_EXPORTED));
+
+        let bytes = module.to_bytes();
+        let decoded = Module::from_bytes(&bytes).unwrap();
+
+        assert_eq!(decoded.functions.len(), 4);
+        assert_eq!(decoded.functions[0].flags, 0);
+        assert_eq!(decoded.functions[1].flags, FUNC_NATIVE);
+        assert!(decoded.functions[1].is_native());
+        assert!(!decoded.functions[1].is_exported());
+        assert_eq!(decoded.functions[2].flags, FUNC_EXPORTED);
+        assert!(decoded.functions[2].is_exported());
+        assert!(!decoded.functions[2].is_native());
+        assert_eq!(decoded.functions[3].flags, FUNC_NATIVE | FUNC_EXPORTED);
+        assert!(decoded.functions[3].is_native());
+        assert!(decoded.functions[3].is_exported());
+    }
+
+    #[test]
+    fn test_flag_constants_are_distinct() {
+        // Verify bits are distinct (no overlap)
+        assert_eq!(FUNC_NATIVE & FUNC_EXPORTED, 0);
+        assert_eq!(FUNC_NATIVE & FUNC_IMPORTED, 0);
+        assert_eq!(FUNC_EXPORTED & FUNC_IMPORTED, 0);
+        // Verify bit values
+        assert_eq!(FUNC_NATIVE, 0x01);
+        assert_eq!(FUNC_EXPORTED, 0x02);
+        assert_eq!(FUNC_IMPORTED, 0x04);
+    }
+
+    #[test]
+    fn test_exception_table_roundtrip() {
+        let mut module = Module::new("test".to_string(), 1);
+        let mut exn = ExceptionTable::new();
+        exn.add(ExceptionEntry {
+            start_ip: 0,
+            end_ip: 10,
+            catch_ip: Some(11),
+            finally_ip: Some(20),
+            depth: 0,
+        });
+        exn.add(ExceptionEntry {
+            start_ip: 5,
+            end_ip: 8,
+            catch_ip: None,
+            finally_ip: Some(15),
+            depth: 1,
+        });
+        module.add_function(Function::new(
+            "main".to_string(), 0, 0,
+            vec![OpCode::HALT as u8, 0],
+            exn,
+        ));
+
+        let bytes = module.to_bytes();
+        let decoded = Module::from_bytes(&bytes).unwrap();
+
+        assert_eq!(decoded.functions[0].exception_table.entries.len(), 2);
+        let e0 = &decoded.functions[0].exception_table.entries[0];
+        assert_eq!(e0.start_ip, 0);
+        assert_eq!(e0.end_ip, 10);
+        assert_eq!(e0.catch_ip, Some(11));
+        assert_eq!(e0.finally_ip, Some(20));
+        assert_eq!(e0.depth, 0);
+        let e1 = &decoded.functions[0].exception_table.entries[1];
+        assert_eq!(e1.depth, 1);
+        assert_eq!(e1.catch_ip, None);
+    }
+
+    #[test]
+    fn test_constant_pool_deduplication() {
+        let mut pool = ConstantPool::new();
+        let a = pool.add(Constant::Integer(42));
+        let b = pool.add(Constant::Integer(42));
+        let c = pool.add(Constant::String("hi".to_string()));
+        let d = pool.add(Constant::String("hi".to_string()));
+        assert_eq!(a, b, "same integer should get same index");
+        assert_eq!(c, d, "same string should get same index");
+        assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn test_function_with_flags_builder() {
+        let f = Function::new("test".to_string(), 1, 2, vec![], ExceptionTable::new())
+            .with_flags(FUNC_EXPORTED | FUNC_NATIVE);
+        assert!(f.is_native());
+        assert!(f.is_exported());
+        assert!(!f.is_imported());
+        assert_eq!(f.num_args, 1);
+        assert_eq!(f.num_upvalues, 2);
+    }
+
+    use crate::vm::OpCode;
 }
