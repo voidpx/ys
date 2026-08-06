@@ -7,7 +7,7 @@ bytecode VM.  It has two tiers:
 
 | Tier | Input | Pipeline | Output |
 |---|---|---|---|
-| **YS language** | `.ys` source files | compiler → assembler → VM | exit code + side effects |
+| **YS language** | `.ys` source files | compiler → VM | exit code + side effects |
 | **YS assembly** | `.asm` source files | assembler → VM | exit code + side effects |
 
 ---
@@ -15,52 +15,101 @@ bytecode VM.  It has two tiers:
 ## 1. YS Language (compiler)
 
 The compiler accepts a JavaScript-like syntax with static scope and compiles
-to YS assembly.
+directly to bytecode.
 
 ### 1.1 Types and literals
 
 ```
 null                        // null
+true                        // boolean true
+false                       // boolean false
 42                          // integer (i64)
 3.14                        // float (f64)
+0x1F                        // hex integer
 "hello"                     // string
 'a'                         // char → stored as integer
+[1, 2, 3]                   // array literal
+["a", 1, true]              // mixed-type array
+[]                          // empty array
 ```
 
-There are no implicit type coercions.  `1 == 1.0` is **false**; the `+`
-operator on strings does concatenation.
+Equality (`==`) and comparison (`<`) return `Bool`, not `Integer`.
+`Bool` coerces to `Integer` in arithmetic: `true` → 1, `false` → 0.
+`1 == 1.0` is **false** (no cross-type coercion).  String `+` does
+concatenation.
 
 ### 1.2 Variables
 
 ```js
 let x = 10;                 // mutable
+let a = 1, b = 2, c = 3;   // multi-declaration
 const PI = 3.14;            // immutable (assignment error)
 ```
 
 Variables are function-scoped.  Top-level variables are locals of the `main`
-function.
+function.  Semicolons are **optional** — newlines serve as statement
+terminators.
 
 ### 1.3 Operators
 
 | Category | Operators | Semantics |
 |---|---|---|
-| arithmetic | `+` `-` `*` `/` | int, float, mixed (→ float) |
+| arithmetic | `+` `-` `*` `/` | int, float, bool (→ int), mixed (→ float) |
 | string concat | `+` | only string + string |
-| comparison | `==` `!=` `<` `>` `<=` `>=` | return 0 or 1 |
+| comparison | `==` `!=` `<` `>` `<=` `>=` | return `Bool` |
 | logical | `&&` `\|\|` | bitwise AND / OR (no short-circuit) |
-| bitwise | `&` `\|` `^` `<<` `>>` | integer only |
+| bitwise | `&` `\|` `^` `<<` `>>` | integer/bool only |
 | unary | `-x` `!x` `~x` | negate, boolean-not, bitwise-not |
+| assignment | `=` `+=` `-=` `*=` `/=` `&=` `\|=` `^=` `<<=` `>>=` | desugars to `x = x op v` |
 
 ### 1.4 Control flow
 
+#### If / else — braces optional for single-statement branches
+
 ```js
-if (cond) { ... }
-else if (cond) { ... }
-else { ... }
+if x == 1
+    return 1
+else if x == 2
+    return 2
+else
+    return 3
 
-for (let i = 0; i < 10; i = i + 1) { ... }
-for (;;) { ... }             // infinite loop
+// with braces:
+if cond {
+    ...
+} else {
+    ...
+}
+```
 
+#### For — range-based
+
+```js
+for i in 0..5 {             // i = 0, 1, 2, 3, 4 (exclusive end)
+    print(i)
+}
+for i in 0.. {              // infinite range (omit end)
+    if i == 10 { break }
+}
+for {                       // infinite loop
+    ...
+}
+```
+
+#### For — collection iteration
+
+```js
+for e in [1, 2, 3] {        // iterate array elements
+    print(e)
+}
+for k, v in {a:1, b:2} {    // iterate object key-value pairs
+    print(k, v)
+}
+```
+
+#### Break / continue / return
+
+```js
 break;                       // exit innermost loop
 continue;                    // next iteration of innermost loop
 return expr;                 // from function
@@ -90,44 +139,110 @@ fn counter() {
 }
 ```
 
-Capture analysis cascades through intermediate scopes: if `inner` references
-`x` from two scopes up and `middle` doesn't reference `x` itself, `middle`
-still captures `x` so it can forward it to `inner` via a non-local upvalue
-descriptor.
+#### Lambda expressions
+
+```js
+let add = (a, b) => a + b;
+add(3, 7)                    // → 10
+
+let greet = (name) => {
+    return "Hello, " + name;
+};
+```
+
+Lambda body can be an expression (implicit return) or a block `{ ... }`.
+
+#### Calling methods on objects
+
+```js
+let obj = { greet: fn() { print("hi") } };
+obj.greet();                 // method-style call
+```
+
+Any expression can be called, not just identifiers: `get_fn()()`, `arr[0]()`.
 
 ### 1.6 Objects
 
 ```js
 let point = { x: 10, y: 20 };
 point.x = point.x + 5;       // field assignment
+point.x += 5;                // compound field assignment
 let v = point.x;             // field access
 let child = point.child;     // missing → null
 ```
 
 Objects are heap-allocated and traced by the garbage collector.
 
-### 1.7 Exception handling
+### 1.7 Arrays
+
+```js
+let arr = [1, 2, 3];
+let mixed = [1, "two", true];
+let empty = [];
+
+for e in arr {               // iterate
+    print(e)
+}
+```
+
+### 1.8 Exception handling
 
 ```js
 try {
     throw "something broke";
 } catch (err) {
     // err is the thrown message string
+    throw err;               // rethrow — finally still runs
 } finally {
-    // always executes (on exception path)
+    // always executes (normal + exception paths)
 }
 ```
 
+- `throw` is a **keyword** (not an identifier).
 - `throw expr` converts the expression to a string and raises the exception.
-- `finally` blocks run during unwind (exception path only; normal-path
-  finally runs via compiler-inserted jumps).
+- `finally` blocks always run, even if `catch` rethrows.
 - Nested `try` blocks pick the innermost matching handler (depth-ordered).
+- When `catch` and `finally` are both present, the compiler generates a
+  nested exception table so exceptions from the catch body still trigger the
+  finally.
 
-### 1.8 Built-in functions
+### 1.9 Modules: import / export
+
+```js
+// lib.ys
+export fn greet(name) {
+    return "Hello, " + name;
+}
+export fn add(a, b) {
+    return a + b;
+}
+```
+
+```js
+// main.ys
+import { greet, add } from "lib.ys";
+let msg = greet("World");    // → "Hello, World"
+let sum = add(10, 20);       // → 30
+```
+
+- `export fn` compiles the function normally and sets the `FUNC_EXPORTED`
+  flag on its module entry.
+- `import { ... } from "module"` emits `LOAD_MODULE` + `GET_ATTR` for each
+  name.  Exported functions are looked up by name from the loaded module.
+- Modules are loaded once and reused on re-import (deduplicated via
+  `loaded_module_refs`).
+- Import resolution searches for the module file relative to the importing
+  file's directory, trying both the exact name and `.ys` extension.
+
+### 1.10 Built-in functions
 
 | Function | Signature | Behaviour |
 |---|---|---|
-| `print` | `print(a, b, ...)` | Formats each arg with `Value::format` and prints them space-separated to stdout. Returns nothing. |
+| `print` | `print(a, b, ...)` | Formats each arg and prints them space-separated to stdout. |
+
+Builtins are registered via `builtin::NATIVE_FUNCTIONS`.  The compiler
+automatically creates a `FUNC_NATIVE` stub when a call to an undefined
+function matches a builtin name.
 
 ---
 
@@ -147,10 +262,8 @@ it can also be written by hand.
 ```
 
 - `num_upvalues` (default 0) declares how many upvalues the function captures.
-  Used by the VM's `CLOSURE` instruction.
-- If **no `.fn` directives appear** in a source, all instructions are wrapped
-  in a single `main` function (backward-compatible fallback for trivial
-  snippets).
+- If **no `.fn` directives appear**, all instructions are wrapped in a single
+  `main` function (fallback for trivial snippets).
 
 #### Exception tables
 
@@ -166,32 +279,21 @@ it can also be written by hand.
 .endfinally]
 ```
 
-Nested `try` blocks are supported.  The assembler generates proper depth
-information so the VM picks the innermost handler.  After `.endtry` and
-`.endcatch` the assembler inserts `jmp` instructions so normal and catch
-paths both enter the `finally` block when one is present.  The `.endfinally`
-point gets an `exit_finally` instruction that resumes or rethrows depending
-on context.
+Nested `try` blocks are supported with proper depth ordering.
 
 ### 2.2 Instructions
 
-Each instruction is a mnemonic optionally followed by operands.  Spacing is
-free-form.  Comments start with `;` or `#`.
+Comments start with `;` or `#`.
 
-#### Stack operations
+#### Stack / literals
 
 | Mnemonic | Operand | Bytes | Description |
 |---|---|---|---|
 | `nop` | — | 1 | no-op |
 | `pop` | — | 1 | discard stack top |
 | `dup` | — | 1 | duplicate stack top |
-
-#### Literals
-
-| Mnemonic | Operand | Bytes | Description |
-|---|---|---|---|
-| `const` | literal | 5 | push a value from the constant pool |
-| `const` | `null` | 5 | push `null` |
+| `const` | `null` | 5 | push null |
+| `const` | `true` / `false` | 5 | push bool |
 | `const` | `42` | 5 | push integer |
 | `const` | `3.14` | 5 | push float |
 | `const` | `"hi"` | 5 | push string |
@@ -205,48 +307,33 @@ free-form.  Comments start with `;` or `#`.
 |---|---|---|---|
 | `load` | `N` | 5 | push local slot `N` |
 | `store` | `N` | 5 | pop into local slot `N` |
-| `load_upvalue` | `N` | 5 | push upvalue slot `N` of current closure |
-| `store_upvalue`| `N` | 5 | pop into upvalue slot `N` of current closure |
+| `load_upvalue` | `N` | 5 | push upvalue slot `N` |
+| `store_upvalue`| `N` | 5 | pop into upvalue slot `N` |
 
-#### Arithmetic
+#### Arithmetic / bitwise
 
 | Mnemonic | Operand | Bytes | Description |
 |---|---|---|---|
-| `add` | — | 1 | `a + b` (int/float/mixed/string concat) |
+| `add` | — | 1 | `a + b` |
 | `sub` | — | 1 | `a - b` |
 | `mul` | — | 1 | `a * b` |
-| `div` | — | 1 | `a / b` (division by zero → exception) |
-
-#### Comparisons
-
-| Mnemonic | Operand | Bytes | Description |
-|---|---|---|---|
-| `eq` | — | 1 | push `a == b` (0 or 1) |
-| `lt` | — | 1 | push `a < b` (0 or 1; int/float/mixed) |
-
-`eq` compares string *content* (not heap index).  Object/array identities are
-compared by reference.
-
-#### Bitwise
-
-| Mnemonic | Operand | Bytes | Description |
-|---|---|---|---|
+| `div` | — | 1 | `a / b` (÷0 → exception) |
+| `eq` | — | 1 | `a == b` (Bool) |
+| `lt` | — | 1 | `a < b` (Bool) |
 | `and` | — | 1 | `a & b` |
 | `or` | — | 1 | `a \| b` |
 | `xor` | — | 1 | `a ^ b` |
-| `not` | — | 1 | `~a` (bitwise NOT) |
+| `not` | — | 1 | `~a` |
 | `shl` | — | 1 | `a << b` |
 | `shr` | — | 1 | `a >> b` |
-
-All bitwise operations require both operands to be integers.
 
 #### Control flow
 
 | Mnemonic | Operand | Bytes | Description |
 |---|---|---|---|
-| `jmp` | `<label>` | 5 | unconditionally jump to offset of label |
+| `jmp` | `<label>` | 5 | unconditional jump |
 | `jz` | `<label>` | 5 | pop, jump if zero/null/false |
-| `halt` | `N` (opt) | 2 | stop execution, exit code `N` (default 0) |
+| `halt` | `N` (opt) | 2 | stop, exit code `N` (default 0) |
 
 #### Functions / closures
 
@@ -255,29 +342,27 @@ All bitwise operations require both operands to be integers.
 | `call` | `<name> <N>` | 10 | push closure for `<name>`, call with `N` args |
 | `call` | `<N>` | 5 | pop closure, call with `N` args |
 | `ret` | — | 1 | return from function |
-| `closure` | `<name> [l\|u idx]...` | varies | create closure capturing upvalues |
+| `closure` | `<name> [l\|u idx]...` | varies | create closure. `l <slot>` = local, `u <idx>` = non-local chain |
 
-Upvalue descriptors:
-- `l <slot>` — capture local variable at slot `<slot>` of the **current** frame.
-- `u <idx>` — capture upvalue at index `<idx>` from the current frame's **own closure** (non-local chain).
-
-#### Objects
+#### Objects / arrays / modules
 
 | Mnemonic | Operand | Bytes | Description |
 |---|---|---|---|
-| `newobj` | — | 1 | allocate empty object on heap, push ref |
-| `getattr` | — | 1 | `obj.key` → push value or `null` |
+| `newobj` | — | 1 | allocate empty object, push ref |
+| `getattr` | — | 1 | `obj.key` → value or null. Works on `ModuleRef` for exports. |
 | `setattr` | — | 1 | `obj.key = val` |
-
-Stack order for `getattr`: `[..., obj, key]` → `[..., value]`
-Stack order for `setattr`: `[..., obj, key, val]` → `[...]`
+| `new_array` | `N` | 5 | pop `N` values, push `ArrayRef` |
+| `array_len` | — | 1 | pop array, push length (int) |
+| `array_get` | — | 1 | pop index & array, push element |
+| `object_keys` | — | 1 | pop object, push array of string keys |
+| `load_module` | const-idx | 5 | load module by name, push `ModuleRef` |
 
 #### Exceptions
 
 | Mnemonic | Operand | Bytes | Description |
 |---|---|---|---|
-| `throw` | — | 1 | pop string and throw as exception |
-| `exit_finally`| — (internal) | 5 | emitted at `.endfinally`; resumes or rethrows |
+| `throw` | — | 1 | pop string and throw |
+| `exit_finally`| — (internal) | 5 | resume or rethrow |
 
 ### 2.3 Labels
 
@@ -287,50 +372,15 @@ loop:
     jmp loop
 ```
 
-Labels are local to the function.  They resolve to instruction offsets at
-assembly time.
-
-### 2.4 String escapes
-
-Inside `"…"` strings: `\\n` `\\r` `\\t` `\\\\` `\\"` `\\'`
-Inside `'…'` char literals: same set.
-
-### 2.5 Example
-
-```
-.fn main
-    .try
-        const "boom"
-        throw
-    .endtry
-    .catch
-        const "caught: "
-        load 0          ; exception message (on stack from VM)
-        add             ; string concat
-        call print 1
-    .endcatch
-    halt 0
-.endfn
-```
+Labels are local to the function.
 
 ---
 
 ## 3. VM Bytecode Format
 
-Binary files start with a 2-byte magic header `YS` followed by a structured
-module.
+Binary files start with magic `YS` (2 bytes), version (u16 LE = 1).
 
-### 3.1 Module layout
-
-| Field | Size | Description |
-|---|---|---|
-| magic | 2 bytes | `0x59 0x53` ("YS") |
-| version | 2 bytes | u16 LE (currently 1) |
-| module name | length-prefixed string | u32 length + UTF-8 bytes |
-| constant pool | … | u32 count + tagged entries |
-| functions | … | u32 count + function records |
-
-#### Constant tags
+### 3.1 Constant tags
 
 | Tag | Type | Payload |
 |---|---|---|
@@ -338,26 +388,28 @@ module.
 | `0x01` | Integer | i64 LE |
 | `0x02` | Float | f64 LE |
 | `0x03` | String | length-prefixed UTF-8 |
-| `0x04` | Function | u32 LE (index into functions table) |
+| `0x04` | Function | u32 LE (functions index) |
+| `0x05` | Bool | u8 (0=false, 1=true) |
 
-#### Function record
+### 3.2 Function record
 
 | Field | Type |
 |---|---|
 | name | length-prefixed string |
 | num_args | u32 LE |
 | num_upvalues | u32 LE |
+| flags | u8 (`0x01`=NATIVE, `0x02`=EXPORTED, `0x04`=IMPORTED) |
 | instructions | u32 length + bytes |
-| exception table | u32 entry count + entries |
+| exception table | u32 count + entries |
 
-#### Exception entry
+### 3.3 Exception entry
 
 | Field | Type |
 |---|---|
 | start_ip | u32 LE |
 | end_ip | u32 LE |
-| catch_ip | byte flag + optional u32 LE |
-| finally_ip | byte flag + optional u32 LE |
+| catch_ip | u8 flag + optional u32 LE |
+| finally_ip | u8 flag + optional u32 LE |
 | depth | u32 LE |
 
 ---
@@ -367,9 +419,9 @@ module.
 | Hex | Mnemonic | Operands |
 |---|---|---|
 | `0x00` | `nop` | — |
-| `0x01` | `const` | u32 LE (constant index) |
-| `0x02` | `load` | u32 LE (slot) |
-| `0x03` | `store` | u32 LE (slot) |
+| `0x01` | `const` | u32 LE |
+| `0x02` | `load` | u32 LE |
+| `0x03` | `store` | u32 LE |
 | `0x04` | `pop` | — |
 | `0x05` | `add` | — |
 | `0x06` | `sub` | — |
@@ -377,11 +429,11 @@ module.
 | `0x08` | `div` | — |
 | `0x09` | `eq` | — |
 | `0x0A` | `lt` | — |
-| `0x0B` | `call` | u32 LE (arg count) |
+| `0x0B` | `call` | u32 LE |
 | `0x0C` | `ret` | — |
-| `0x0D` | `jz` | u32 LE (target offset) |
-| `0x0E` | `jmp` | u32 LE (target offset) |
-| `0x0F` | `halt` | u8 (exit code) |
+| `0x0D` | `jz` | u32 LE |
+| `0x0E` | `jmp` | u32 LE |
+| `0x0F` | `halt` | u8 |
 | `0x10` | `dup` | — |
 | `0x11` | `newobj` | — |
 | `0x12` | `getattr` | — |
@@ -393,12 +445,15 @@ module.
 | `0x18` | `shl` | — |
 | `0x19` | `shr` | — |
 | `0x1A` | `throw` | — |
-| `0x1B` | `try` | u32 LE (catch address) — *legacy, unused* |
-| `0x1C` | `catch_pop`| — — *legacy, unused* |
-| `0x1D` | `closure` | u32 function-const + u32 num-upvalues + N×u32 descriptors |
-| `0x1E` | `load_upvalue` | u32 LE (upvalue slot) |
-| `0x1F` | `store_upvalue`| u32 LE (upvalue slot) |
-| `0x21` | `exit_finally`| u32 LE (resume address) |
+| `0x1D` | `closure` | u32 + u32 + N×u32 |
+| `0x1E` | `load_upvalue` | u32 LE |
+| `0x1F` | `store_upvalue`| u32 LE |
+| `0x20` | `new_array` | u32 LE |
+| `0x21` | `exit_finally`| u32 LE |
+| `0x22` | `load_module`| u32 LE |
+| `0x23` | `array_len` | — |
+| `0x24` | `array_get` | — |
+| `0x25` | `object_keys`| — |
 
 ---
 
@@ -407,136 +462,74 @@ module.
 ### 5.1 Stack
 
 Operand stack carries `Value` items.  Arithmetic pops 2 pushes 1; comparison
-pops 2 pushes 1 integer (0 or 1).
+pops 2 pushes 1 `Bool`.
 
 ### 5.2 Call frames
 
 Each `CALL` pushes a `CallFrame`:
-- `func_index` — index into `module.functions`
-- `ip` — instruction pointer within the function's bytecode
-- `return_address` — ip to resume at after `RET`
+- `module_idx` — index into `VM.modules`
+- `func_index` — index into the module's function table
+- `ip` — instruction pointer
 - `local_variables` — `Vec<(Value, upvalue_heap_idx)>`
-- `closure` — the `ClosureRef` that was invoked (for upvalue access)
+- `closure` — the `ClosureRef` that was invoked
 
-### 5.3 Heap and GC
+### 5.3 Modules
 
-All objects, strings, closures, and upvalues live on a `VMHeap`.  A
-tracing mark-sweep collector runs opportunistically between VM steps when
-`allocations_since_gc >= gc_threshold` (default 10).  Roots: operand stack
-values, call-frame locals, and call-frame closures.  Cycles are correctly
-collected via reachability from roots.
+`VM.modules` is a global list of all loaded modules (index 0 = main).
+`LOAD_MODULE` pushes a `ModuleRef` (heap index to a `Module` heap object).
+`GET_ATTR` on a `ModuleRef` looks up exported functions by name and creates
+closures pointing into the correct module.  Re-imports reuse the same module.
 
-### 5.4 Upvalues
+### 5.4 Heap and GC
 
-An `UpValue` is either `Open` (pointing at a live call-frame slot) or
-`Closed` (holding a snapshot `Value`).  When a frame is popped, any open
-upvalue referencing its slots is closed.  Two closures capturing the same
-local slot share a single `UpValue` object (dedup via the `.1` field of the
-`(Value, upvalue_heap_idx)` tuple in `local_variables`).
+All objects, strings, arrays, closures, modules, and upvalues live on a
+`VMHeap`.  A tracing mark-sweep collector runs opportunistically between VM
+steps.  Roots: operand stack, call-frame locals, call-frame closures.
 
-### 5.5 Exception propagation
+### 5.5 Upvalues
 
-1. Error returned from `step()` (via `throw`, `div` by zero, stack
-   underflow, etc.).
-2. `handle_exception` sets `pending_rethrow` and walks the call stack.
-3. In each frame it searches the exception table for the innermost matching
-   entry (by `depth`).
-4. If an entry has a `catch` → jump to `catch_ip`, push the error message.
-5. If an entry has a `finally` (but no `catch`) → jump to `finally_ip` with
-   `pending_rethrow` set.  The finally block runs; `exit_finally` rethrows
-   to the next outer handler.
-6. If no entry matches and there are more frames → unwind (close upvalues,
-   pop frame).  If no frames remain → return `Err` with stack trace.
+`Open` (live frame slot) or `Closed` (snapshot).  When a frame pops, open
+upvalues are closed.  Multiple closures sharing a slot share one `UpValue`.
 
-### 5.6 Native functions
+### 5.6 Exception propagation
 
-`VM.native_functions: HashMap<String, fn(&[Value], &VMHeap) -> Result<Option<Value>, String>>`
+1. `step()` returns error (throw, div/0, etc.)
+2. `handle_exception` walks call stack, checks exception tables
+3. `catch_ip` → jump to catch, push error message
+4. `finally_ip` (no catch) → set `pending_rethrow`, jump to finally
+5. `exit_finally` resumes or rethrows based on `pending_rethrow`
 
-Natives receive already-popped args and the heap.  Return `Some(v)` to push
-a result, `None` for void.  The assembler automatically creates empty
-`Function` entries for names referenced by `call`/`closure`; the VM routes
-native calls at runtime by checking the name against the registry.
+### 5.7 Native functions
+
+Registered in `VM.native_functions`.  Functions with `FUNC_NATIVE` flag
+dispatch through this registry.  `__native_` prefix is stripped for lookup.
 
 ---
 
-## 6. Examples
+## 6. Interactive REPL
 
-### 6.1 YS language → assembly → VM
-
-```js
-// counter.ys
-fn make_counter() {
-    let n = 0;
-    fn inc() { n = n + 1; }
-    fn get() { return n; }
-    inc();
-    inc();
-    return get();
-}
-return make_counter();
-```
-
-Assembles to (simplified):
-```
-.fn main
-    call __fn_make_counter 0
-    halt 3
-.endfn
-.fn __fn_make_counter 0
-    const 0
-    store 0                        ; n = 0
-    closure __fn_inc l 0
-    store 1
-    closure __fn_get l 0
-    store 2
-    load 1
-    call 0                          ; inc()
-    load 1
-    call 0                          ; inc()
-    load 2
-    call 0                          ; get() → 2
-    ret
-.endfn
-.fn __fn_inc 1                      ; captures [n]
-    load_upvalue 0                  ; n
-    const 1
-    add
-    store_upvalue 0                 ; n = n + 1
-    ret
-.endfn
-.fn __fn_get 1                      ; captures [n]
-    load_upvalue 0                  ; n
-    ret
-.endfn
-```
-
-### 6.2 Hand-written assembly
-
-```asm
-; hello.asm
-.fn main
-    const "Hello, World!"
-    call print 1
-    halt 0
-.endfn
-```
+Run `ys` without arguments:
 
 ```
-$ ys run-asm hello.asm
-"Hello, World!"
+$ ys
+YS REPL — type expressions or statements, Ctrl+D to exit.
+
+>>> let x = 42
+>>> x + 1
+43
+>>> fn greet(n) { return "Hi, " + n }
+>>> greet("there")
+Hi, there
+>>> exit
+Bye!
 ```
 
----
-
-## 7. CLI
-
-```
-ys compile <src.ys>         — compile to assembly (stdout)
-ys assemble <src.asm> <out.bin> [--debug]
-                            — assemble to bytecode file
-ys run <out.bin> [--debug]  — execute bytecode file
-ys run-asm <src.asm> [--debug]
-                            — assemble + run in one step
-```
-
-`--debug` enables per-instruction VM tracing and lowers the GC threshold.
+Features:
+- **Persistent state** — `let`, `const`, `fn` declarations persist.
+- **Auto-print** — expressions are wrapped in `print()`.  `print(...)` calls
+  are not double-wrapped.
+- **Multi-line** — unbalanced braces trigger continuation (`>>>` → `...`).
+- **Syntax highlighting** — keywords (magenta), strings (green), numbers (cyan),
+  comments (grey).
+- **Autocomplete** — Tab completes keywords and declared names.
+- **History** — saved to `.ys_history`.
