@@ -366,6 +366,11 @@ fn run_repl(debug: bool) {
                     matches.push(Pair { display: name.clone(), replacement: name.clone() });
                 }
             }
+            for name in builtin::NATIVE_FUNCTIONS.keys() {
+                if name.starts_with(partial) && !matches.iter().any(|p| &p.display == *name) {
+                    matches.push(Pair { display: name.to_string().clone(), replacement: name.to_string().clone() });
+                }
+            }
             Ok((start, matches))
         }
     }
@@ -512,7 +517,7 @@ fn run_repl(debug: bool) {
                     || input.starts_with("import ") || input.starts_with("export ");
 
                 // Detect if the input contains a top-level assignment `=` (not ==, !=, <=, etc.)
-                let is_assign = has_bare_assign(&input);
+                let is_assign = has_assign(&input);
 
                 let is_stmt = is_decl
                     || is_assign
@@ -576,9 +581,9 @@ fn run_repl(debug: bool) {
     println!("Bye!");
 }
 
-/// Check if input contains a bare `=` (assignment) that isn't part of
-/// `==`, `!=`, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
-fn has_bare_assign(input: &str) -> bool {
+/// Check if input contains an assignment: bare `=` or compound `+=`, `-=`, etc.
+/// Returns false for `==`, `!=`, `<=`, `>=`, `=>` which are comparisons/arrows.
+fn has_assign(input: &str) -> bool {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     // Skip past string literals
@@ -602,15 +607,14 @@ fn has_bare_assign(input: &str) -> bool {
             continue;
         }
         if chars[i] == '=' {
-            // Check preceding char — if it's one of !<>=+-*/&|^, it's compound
+            // Check preceding char — if it's one of !<>=+-*/&|^%, it's compound assignment
             if i > 0 {
                 let prev = chars[i - 1];
                 if prev == '!' || prev == '<' || prev == '>' || prev == '='
                     || prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '%'
                     || prev == '&' || prev == '|' || prev == '^'
                 {
-                    i += 1;
-                    continue;
+                    return true; // compound assignment: +=, -=, *=, etc.
                 }
             }
             // Check next char — if it's '=', it's ==
@@ -623,7 +627,7 @@ fn has_bare_assign(input: &str) -> bool {
                 i += 2;
                 continue;
             }
-            return true;
+            return true; // bare assignment: =
         }
         i += 1;
     }
