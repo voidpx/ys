@@ -19,18 +19,24 @@ pub enum Exception {
 pub struct StackFrame {
     pub function_name: String,
     pub instruction_pointer: usize,
+    pub source_line: Option<u32>,
 }
 
 impl StackFrame {
-    pub fn new(function_name: String, instruction_pointer: usize) -> Self {
+    pub fn new(function_name: String, instruction_pointer: usize, source_line: Option<u32>) -> Self {
         StackFrame {
             function_name,
             instruction_pointer,
+            source_line,
         }
     }
 
     pub fn format(&self) -> String {
-        format!("  at {}() [ip: 0x{:x}]", self.function_name, self.instruction_pointer)
+        if let Some(line) = self.source_line {
+            format!("  at {}() [line {}]", self.function_name, line)
+        } else {
+            format!("  at {}() [ip: 0x{:x}]", self.function_name, self.instruction_pointer)
+        }
     }
 }
 
@@ -1487,11 +1493,31 @@ impl VM {
     fn capture_stack_trace(&mut self) {
         self.stack_trace.clear();
         for frame in &self.call_stack {
+            let source_line = self.lookup_source_line(frame.module_idx, frame.func_index, frame.ip);
             self.stack_trace.push(StackFrame::new(
                 frame.function_name.clone(),
                 frame.ip,
+                source_line,
             ));
         }
+    }
+
+    /// Look up the source line for a given IP in a function's line table.
+    /// Returns the line whose offset is the greatest <= ip, or None if the
+    /// table is empty or ip is before the first entry.
+    fn lookup_source_line(&self, module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
+        let func = self.modules[module_idx].functions.get(func_idx)?;
+        let ip = ip as u32;
+        // line_table is sorted by offset; find the last entry with offset <= ip.
+        let mut best: Option<u32> = None;
+        for entry in &func.line_table {
+            if entry.offset <= ip {
+                best = Some(entry.line);
+            } else {
+                break;
+            }
+        }
+        best
     }
 
     fn format_error_with_trace(&self, error: &str) -> String {

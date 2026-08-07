@@ -75,6 +75,13 @@ pub const FUNC_NATIVE: u8   = 0x01; // Built-in native function (no bytecode)
 pub const FUNC_EXPORTED: u8 = 0x02; // Exported from this module
 pub const FUNC_IMPORTED: u8 = 0x04; // Imported from another module
 
+/// Maps a bytecode offset to a source line number (1-based).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineEntry {
+    pub offset: u32,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
@@ -83,6 +90,8 @@ pub struct Function {
     pub flags: u8,
     pub instructions: Vec<u8>,
     pub exception_table: ExceptionTable,
+    /// Sorted by offset; maps bytecode IP ranges to source lines.
+    pub line_table: Vec<LineEntry>,
 }
 
 impl Function {
@@ -100,6 +109,7 @@ impl Function {
             flags: 0,
             instructions,
             exception_table,
+            line_table: Vec::new(),
         }
     }
 
@@ -225,6 +235,14 @@ impl Module {
                 // depth
                 buf.extend_from_slice(&entry.depth.to_le_bytes());
             }
+
+            // Line Table
+            let num_lines = f.line_table.len() as u32;
+            buf.extend_from_slice(&num_lines.to_le_bytes());
+            for le in &f.line_table {
+                buf.extend_from_slice(&le.offset.to_le_bytes());
+                buf.extend_from_slice(&le.line.to_le_bytes());
+            }
         }
 
         buf
@@ -335,6 +353,15 @@ impl Module {
                 });
             }
 
+            // Line Table
+            let num_lines = read_u32(bytes, &mut cursor)?;
+            let mut line_table = Vec::with_capacity(num_lines as usize);
+            for _ in 0..num_lines {
+                let offset = read_u32(bytes, &mut cursor)?;
+                let line = read_u32(bytes, &mut cursor)?;
+                line_table.push(LineEntry { offset, line });
+            }
+
             functions.push(Function {
                 name: func_name,
                 num_args,
@@ -342,6 +369,7 @@ impl Module {
                 flags,
                 instructions,
                 exception_table,
+                line_table,
             });
         }
 

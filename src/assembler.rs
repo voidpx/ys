@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::module::{Constant, ExceptionEntry, ExceptionTable, Function, Module};
+use crate::module::{Constant, ExceptionEntry, ExceptionTable, Function, LineEntry, Module};
 use crate::vm::OpCode;
 
 // ============================================================================
@@ -11,15 +11,30 @@ use crate::vm::OpCode;
 #[derive(Debug, Clone)]
 pub struct ByteCodeBuilder {
     pub code: Vec<u8>,
+    /// Maps bytecode offsets to source line numbers (1-based).
+    pub line_entries: Vec<LineEntry>,
+    /// Current source line; set before emitting instructions.
+    current_line: u32,
 }
 
 impl ByteCodeBuilder {
     pub fn new() -> Self {
-        ByteCodeBuilder { code: Vec::new() }
+        ByteCodeBuilder { code: Vec::new(), line_entries: Vec::new(), current_line: 0 }
     }
 
     pub fn len(&self) -> usize {
         self.code.len()
+    }
+
+    /// Set the source line for subsequent instructions.
+    pub fn mark_line(&mut self, line: u32) {
+        if line != self.current_line {
+            self.current_line = line;
+            self.line_entries.push(LineEntry {
+                offset: self.code.len() as u32,
+                line,
+            });
+        }
     }
 
     // ---- helpers ----
@@ -211,6 +226,16 @@ impl ModuleBuilder {
     ) {
         self.module.functions[idx].instructions = bytecode;
         self.module.functions[idx].exception_table = exception_table;
+    }
+
+    /// Finish a function with instructions, exception table, and line table.
+    pub fn finish_function_with_lines(
+        &mut self, idx: usize, bytecode: Vec<u8>, exception_table: ExceptionTable,
+        line_entries: Vec<LineEntry>,
+    ) {
+        self.module.functions[idx].instructions = bytecode;
+        self.module.functions[idx].exception_table = exception_table;
+        self.module.functions[idx].line_table = line_entries;
     }
 
     /// Finalise and return the `Module`.

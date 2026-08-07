@@ -520,10 +520,19 @@ fn run_repl(debug: bool) {
                     || input.starts_with("return ") || input.starts_with("try ")
                     || input.starts_with("throw ") || input.ends_with(';')
                     || input.ends_with('}');
-                // `print(...)` calls already produce output — don't double-wrap.
+                // Bare function calls like `foo(args)` and `print(...)` are
+                // compiled as statements — the function itself produces output.
+                // Other expressions are wrapped in `print()` to show their value.
+                let is_bare_call = input.ends_with(')')
+                    && !is_decl
+                    && !is_assign
+                    && !input.starts_with("if ") && !input.starts_with("for ")
+                    && !input.starts_with("return ") && !input.starts_with("try ")
+                    && !input.starts_with("throw ") && !input.ends_with(';')
+                    && !input.ends_with('}');
                 let is_print_call = input.starts_with("print(") && input.ends_with(')');
 
-                let compilable = if is_stmt || is_print_call {
+                let compilable = if is_stmt || is_print_call || is_bare_call {
                     if input.ends_with(';') || input.ends_with('}') {
                         format!("{}{}\n", source, input)
                     } else {

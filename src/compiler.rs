@@ -363,16 +363,17 @@ pub enum Expr {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Let { name: String, value: Expr },
-    Const { name: String, value: Expr },
-    Assign { name: String, value: Expr },
-    FieldAssign { object: Expr, field: String, value: Expr },
-    IndexAssign { object: Expr, index: Expr, value: Expr },
+    Let { name: String, value: Expr, line: usize },
+    Const { name: String, value: Expr, line: usize },
+    Assign { name: String, value: Expr, line: usize },
+    FieldAssign { object: Expr, field: String, value: Expr, line: usize },
+    IndexAssign { object: Expr, index: Expr, value: Expr, line: usize },
     If {
         condition: Expr,
         then_block: Vec<Stmt>,
         else_if_blocks: Vec<(Expr, Vec<Stmt>)>,
         else_block: Option<Vec<Stmt>>,
+        line: usize,
     },
     For {
         var: String,
@@ -381,20 +382,22 @@ pub enum Stmt {
         end: Option<Expr>,    // end for range, or None for iteration/infinite
         is_range: bool,       // true if range loop, false if iterating collection
         body: Vec<Stmt>,
+        line: usize,
     },
-    Return(Option<Expr>),
-    Break,
-    Continue,
-    ExprStmt(Expr),
-    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt> },
-    Import { names: Vec<String>, module: String },
-    Export { name: String, params: Vec<String>, body: Vec<Stmt> },
+    Return { value: Option<Expr>, line: usize },
+    Break { line: usize },
+    Continue { line: usize },
+    ExprStmt { expr: Expr, line: usize },
+    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
+    Import { names: Vec<String>, module: String, line: usize },
+    Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
     Try {
         try_block: Vec<Stmt>,
         catch_block: Option<(String, Vec<Stmt>)>, // variable name and block
         finally_block: Option<Vec<Stmt>>,
+        line: usize,
     },
-    Throw(Expr),
+    Throw { expr: Expr, line: usize },
 }
 
 // ===== Parser =====
@@ -464,21 +467,23 @@ impl Parser {
             Token::For => Ok(vec![self.parse_for()?]),
             Token::Return => Ok(vec![self.parse_return()?]),
             Token::Try => Ok(vec![self.parse_try()?]),
-            Token::Break => { let _ = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break]) }
-            Token::Continue => { let _ = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue]) }
+            Token::Break => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break { line }]) }
+            Token::Continue => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue { line }]) }
             Token::Throw => Ok(vec![self.parse_throw()?]),
             _ => Ok(vec![self.parse_assign_or_expr_stmt(true)?]),
         }
     }
 
     fn parse_throw(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
         self.advance(); // consume throw
         let expr = self.parse_expr()?;
         self.skip_semi();
-        Ok(Stmt::Throw(expr))
+        Ok(Stmt::Throw { expr, line })
     }
 
     fn parse_fn_decl(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
         self.advance(); // consume fn
         let name = self.expect_ident()?;
         self.expect(&Token::LParen)?;
@@ -492,10 +497,11 @@ impl Parser {
         }
         self.expect(&Token::RParen)?;
         let body = self.parse_block()?;
-        Ok(Stmt::FnDecl { name, params, body })
+        Ok(Stmt::FnDecl { name, params, body, line })
     }
 
     fn parse_export(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
         self.advance(); // consume export
         self.expect(&Token::Fn)?;
         let name = self.expect_ident()?;
@@ -510,10 +516,11 @@ impl Parser {
         }
         self.expect(&Token::RParen)?;
         let body = self.parse_block()?;
-        Ok(Stmt::Export { name, params, body })
+        Ok(Stmt::Export { name, params, body, line })
     }
 
     fn parse_import(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
         self.advance(); // consume import
         self.expect(&Token::LBrace)?;
         let mut names = Vec::new();
@@ -542,17 +549,18 @@ impl Parser {
             }
         };
         self.skip_semi();
-        Ok(Stmt::Import { names, module })
+        Ok(Stmt::Import { names, module, line })
     }
 
     fn parse_let(&mut self) -> Result<Vec<Stmt>, String> {
+        let let_line = self.line();
         self.advance(); // consume let
         let mut stmts = Vec::new();
         loop {
             let name = self.expect_ident()?;
             self.expect(&Token::Eq)?;
             let value = self.parse_expr()?;
-            stmts.push(Stmt::Let { name, value });
+            stmts.push(Stmt::Let { name, value, line: let_line });
             if *self.peek() != Token::Comma { break; }
             self.advance(); // consume comma
         }
@@ -561,13 +569,14 @@ impl Parser {
     }
 
     fn parse_const(&mut self) -> Result<Vec<Stmt>, String> {
+        let const_line = self.line();
         self.advance(); // consume const
         let mut stmts = Vec::new();
         loop {
             let name = self.expect_ident()?;
             self.expect(&Token::Eq)?;
             let value = self.parse_expr()?;
-            stmts.push(Stmt::Const { name, value });
+            stmts.push(Stmt::Const { name, value, line: const_line });
             if *self.peek() != Token::Comma { break; }
             self.advance(); // consume comma
         }
@@ -576,6 +585,7 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
         self.advance(); // consume if
         let condition = self.parse_expr()?;
         let then_block = self.parse_stmt_or_block()?;
@@ -593,7 +603,7 @@ impl Parser {
                 break;
             }
         }
-        Ok(Stmt::If { condition, then_block, else_if_blocks, else_block })
+        Ok(Stmt::If { condition, then_block, else_if_blocks, else_block, line })
     }
 
     /// Parse either a `{ ... }` block or a single statement (for if/else branches).
@@ -606,6 +616,7 @@ impl Parser {
     }
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
+        let for_line = self.line();
         self.advance(); // consume for
         // Infinite loop: `for { ... }`
         if *self.peek() == Token::LBrace {
@@ -617,6 +628,7 @@ impl Parser {
                 end: None,
                 is_range: false,
                 body,
+                line: for_line,
             });
         }
 
@@ -647,31 +659,33 @@ impl Parser {
                 Some(self.parse_expr()?)
             };
             let body = self.parse_block()?;
-            Ok(Stmt::For { var, var2: None, start, end, is_range: true, body })
+            Ok(Stmt::For { var, var2: None, start, end, is_range: true, body, line: for_line })
         } else {
             // Collection iteration: `for e in expr { ... }` or `for k, v in expr { ... }`
             let body = self.parse_block()?;
             if var2.is_some() {
-                Ok(Stmt::For { var, var2, start, end: None, is_range: false, body })
+                Ok(Stmt::For { var, var2, start, end: None, is_range: false, body, line: for_line })
             } else {
-                Ok(Stmt::For { var, var2: None, start, end: None, is_range: false, body })
+                Ok(Stmt::For { var, var2: None, start, end: None, is_range: false, body, line: for_line })
             }
         }
     }
 
     fn parse_return(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
         self.advance(); // consume return
         if *self.peek() == Token::Semicolon {
             self.advance();
-            Ok(Stmt::Return(None))
+            Ok(Stmt::Return { value: None, line })
         } else {
             let expr = self.parse_expr()?;
             self.skip_semi();
-            Ok(Stmt::Return(Some(expr)))
+            Ok(Stmt::Return { value: Some(expr), line })
         }
     }
 
     fn parse_try(&mut self) -> Result<Stmt, String> {
+        let try_line = self.line();
         self.advance(); // consume try
         let try_block = self.parse_block()?;
         
@@ -702,6 +716,7 @@ impl Parser {
             try_block,
             catch_block,
             finally_block,
+            line: try_line,
         })
     }
 
@@ -719,6 +734,7 @@ impl Parser {
     }
 
     fn parse_assign_or_expr_stmt(&mut self, expect_semi: bool) -> Result<Stmt, String> {
+        let line = self.line();
         let expr = self.parse_expr()?;
 
         // Check for assignment or compound assignment.
@@ -743,12 +759,12 @@ impl Parser {
                 let value = self.parse_expr()?;
                 if expect_semi { self.skip_semi(); }
                 match expr {
-                    Expr::Ident(name) => Ok(Stmt::Assign { name, value }),
+                    Expr::Ident(name) => Ok(Stmt::Assign { name, value, line }),
                     Expr::FieldAccess { object, field } => {
-                        Ok(Stmt::FieldAssign { object: *object, field, value })
+                        Ok(Stmt::FieldAssign { object: *object, field, value, line })
                     }
                     Expr::IndexAccess { object, index } => {
-                        Ok(Stmt::IndexAssign { object: *object, index: *index, value })
+                        Ok(Stmt::IndexAssign { object: *object, index: *index, value, line })
                     }
                     _ => Err(format!("Invalid assignment target on line {}", self.line())),
                 }
@@ -764,7 +780,7 @@ impl Parser {
                             left: Box::new(Expr::Ident(name.clone())),
                             right: Box::new(value),
                         };
-                        Ok(Stmt::Assign { name, value: desugared })
+                        Ok(Stmt::Assign { name, value: desugared, line })
                     }
                     Expr::FieldAccess { object, field } => {
                         let desugared = Expr::Binary {
@@ -772,7 +788,7 @@ impl Parser {
                             left: Box::new(Expr::FieldAccess { object: object.clone(), field: field.clone() }),
                             right: Box::new(value),
                         };
-                        Ok(Stmt::FieldAssign { object: *object, field, value: desugared })
+                        Ok(Stmt::FieldAssign { object: *object, field, value: desugared, line })
                     }
                     _ => Err(format!("Invalid assignment target on line {}", self.line())),
                 }
@@ -780,7 +796,7 @@ impl Parser {
             None => {
                 // no assignment — it's an expression statement
                 if expect_semi { self.skip_semi(); }
-                Ok(Stmt::ExprStmt(expr))
+                Ok(Stmt::ExprStmt { expr, line })
             }
         }
     }
@@ -1021,7 +1037,7 @@ impl Parser {
                     self.parse_block()?
                 } else {
                     let expr = self.parse_expr()?;
-                    vec![Stmt::Return(Some(expr))]
+                    vec![Stmt::Return { value: Some(expr), line }]
                 };
                 Ok(Expr::Lambda { params, body })
             }
@@ -1054,7 +1070,8 @@ impl Parser {
                                 self.parse_block()?
                             } else {
                                 let expr = self.parse_expr()?;
-                                vec![Stmt::Return(Some(expr))]
+                                let line = self.line();
+                                vec![Stmt::Return { value: Some(expr), line }]
                             };
                             return Ok(Expr::Lambda { params, body });
                         }
@@ -1276,7 +1293,7 @@ struct FnCaptures {
 /// Recursively collect all local variable/function declarations from statements.
 fn collect_locals(stmt: &Stmt, locals: &mut std::collections::HashSet<String>) {
     match stmt {
-        Stmt::Let { name, value } | Stmt::Const { name, value } => {
+        Stmt::Let { name, value, .. } | Stmt::Const { name, value, .. } => {
             locals.insert(name.clone());
             collect_locals_expr(value, locals);
         }
@@ -1311,13 +1328,13 @@ fn collect_locals(stmt: &Stmt, locals: &mut std::collections::HashSet<String>) {
             if let Some(e) = end { collect_locals_expr(e, locals); }
             for s in body { collect_locals(s, locals); }
         }
-        Stmt::Return(Some(e)) | Stmt::Throw(e) | Stmt::ExprStmt(e) => {
+        Stmt::Return { value: Some(e), .. } | Stmt::Throw { expr: e, .. } | Stmt::ExprStmt { expr: e, .. } => {
             collect_locals_expr(e, locals);
         }
         Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
             collect_locals_expr(value, locals);
         }
-        Stmt::Try { try_block, catch_block, finally_block } => {
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
             for s in try_block { collect_locals(s, locals); }
             if let Some((_, b)) = catch_block { for s in b { collect_locals(s, locals); } }
             if let Some(b) = finally_block { for s in b { collect_locals(s, locals); } }
@@ -1385,7 +1402,7 @@ fn collect_locals_expr(expr: &Expr, locals: &mut std::collections::HashSet<Strin
 fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::Const { value, .. } => collect_refs_expr(value, refs),
-        Stmt::Assign { name, value } => {
+        Stmt::Assign { name, value, .. } => {
             refs.push(name.clone());
             collect_refs_expr(value, refs);
         }
@@ -1393,12 +1410,12 @@ fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
             collect_refs_expr(object, refs);
             collect_refs_expr(value, refs);
         }
-        Stmt::IndexAssign { object, index, value } => {
+        Stmt::IndexAssign { object, index, value, .. } => {
             collect_refs_expr(object, refs);
             collect_refs_expr(index, refs);
             collect_refs_expr(value, refs);
         }
-        Stmt::If { condition, then_block, else_if_blocks, else_block } => {
+        Stmt::If { condition, then_block, else_if_blocks, else_block, .. } => {
             collect_refs_expr(condition, refs);
             for s in then_block { collect_refs_stmt(s, refs); }
             for (cond, block) in else_if_blocks {
@@ -1409,14 +1426,14 @@ fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
                 for s in block { collect_refs_stmt(s, refs); }
             }
         }
-        Stmt::For { var: _, var2: _, start, end, is_range: _, body } => {
+        Stmt::For { var: _, var2: _, start, end, is_range: _, body, .. } => {
             collect_refs_expr(start, refs);
             if let Some(e) = end { collect_refs_expr(e, refs); }
             for s in body { collect_refs_stmt(s, refs); }
         }
-        Stmt::Return(Some(e)) => collect_refs_expr(e, refs),
-        Stmt::ExprStmt(e) | Stmt::Throw(e) => collect_refs_expr(e, refs),
-        Stmt::Try { try_block, catch_block, finally_block } => {
+        Stmt::Return { value: Some(e), .. } => collect_refs_expr(e, refs),
+        Stmt::ExprStmt { expr: e, .. } | Stmt::Throw { expr: e, .. } => collect_refs_expr(e, refs),
+        Stmt::Try { try_block, catch_block, finally_block, .. } => {
             for s in try_block { collect_refs_stmt(s, refs); }
             if let Some((_, block)) = catch_block {
                 for s in block { collect_refs_stmt(s, refs); }
@@ -1502,8 +1519,8 @@ fn analyze_fn(params: &[String], body: &[Stmt]) -> FnCaptures {
 
     // Now collect refs and handle nested functions.
     for stmt in body {
-        if let Stmt::FnDecl { name: fn_name, params: fn_params, body: fn_body }
-             | Stmt::Export { name: fn_name, params: fn_params, body: fn_body } = stmt
+        if let Stmt::FnDecl { name: fn_name, params: fn_params, body: fn_body, .. }
+             | Stmt::Export { name: fn_name, params: fn_params, body: fn_body, .. } = stmt
         {
             let child = analyze_fn(fn_params, fn_body);
             nested.push((fn_name.clone(), child));
@@ -1650,11 +1667,11 @@ impl<'a> CodeGen<'a> {
         let mut out = Vec::new();
         for stmt in stmts {
             match stmt {
-                Stmt::FnDecl { name, params, body } => {
+                Stmt::FnDecl { name, params, body, .. } => {
                     out.push((name.as_str(), params.as_slice(), body.as_slice()));
                     out.extend(Self::collect_fns(body));
                 }
-                Stmt::Export { name, params, body } => {
+                Stmt::Export { name, params, body, .. } => {
                     out.push((name.as_str(), params.as_slice(), body.as_slice()));
                     out.extend(Self::collect_fns(body));
                 }
@@ -1672,7 +1689,7 @@ impl<'a> CodeGen<'a> {
         let mut out = Vec::new();
         for stmt in stmts {
             match stmt {
-                Stmt::FnDecl { name, params, body } | Stmt::Export { name, params, body } => {
+                Stmt::FnDecl { name, params, body, .. } | Stmt::Export { name, params, body, .. } => {
                     let full_name = if scope_prefix.is_empty() {
                         name.clone()
                     } else {
@@ -1729,10 +1746,11 @@ impl<'a> CodeGen<'a> {
         self.resolve_patches()?;
         let main_idx = *self.mb.func_name_to_idx.get("main").unwrap();
         let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
-        self.mb.finish_function_with_exn(
+        self.mb.finish_function_with_lines(
             main_idx,
             std::mem::take(&mut self.bc.code),
             exn_table,
+            std::mem::take(&mut self.bc.line_entries),
         );
 
         // 5. Compile each user function
@@ -1772,10 +1790,11 @@ impl<'a> CodeGen<'a> {
 
         let idx = *self.mb.func_name_to_idx.get(scoped_name).unwrap();
         let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
-        self.mb.finish_function_with_exn(
+        self.mb.finish_function_with_lines(
             idx,
             std::mem::take(&mut self.bc.code),
             exn_table,
+            std::mem::take(&mut self.bc.line_entries),
         );
 
         // Restore scope path
@@ -1799,18 +1818,38 @@ impl<'a> CodeGen<'a> {
 
     fn gen_stmt(&mut self, stmt: &Stmt, mut scope: Option<&mut Scope>) -> Result<(), String> {
         let scope = scope.as_deref_mut().ok_or("expected scope")?;
+        // Extract source line for debugging
+        let stmt_line = match stmt {
+            Stmt::Let { line, .. } => *line,
+            Stmt::Const { line, .. } => *line,
+            Stmt::Assign { line, .. } => *line,
+            Stmt::FieldAssign { line, .. } => *line,
+            Stmt::IndexAssign { line, .. } => *line,
+            Stmt::If { line, .. } => *line,
+            Stmt::For { line, .. } => *line,
+            Stmt::Return { line, .. } => *line,
+            Stmt::Break { line } => *line,
+            Stmt::Continue { line } => *line,
+            Stmt::ExprStmt { line, .. } => *line,
+            Stmt::FnDecl { line, .. } => *line,
+            Stmt::Import { line, .. } => *line,
+            Stmt::Export { line, .. } => *line,
+            Stmt::Try { line, .. } => *line,
+            Stmt::Throw { line, .. } => *line,
+        };
+        self.bc.mark_line(stmt_line as u32);
         match stmt {
-            Stmt::Let { name, value } => {
+            Stmt::Let { name, value, .. } => {
                 self.gen_expr(value, Some(scope))?;
                 let slot = scope.declare(name, false)? as u32;
                 self.bc.store(slot);
             }
-            Stmt::Const { name, value } => {
+            Stmt::Const { name, value, .. } => {
                 self.gen_expr(value, Some(scope))?;
                 let slot = scope.declare(name, true)? as u32;
                 self.bc.store(slot);
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value, .. } => {
                 let vr = scope.lookup(name)
                     .ok_or_else(|| format!("Undefined variable '{}'", name))?;
                 if scope.is_const(name) {
@@ -1822,13 +1861,13 @@ impl<'a> CodeGen<'a> {
                     VarRef::Upvalue(idx) => self.bc.store_upvalue(idx as u32),
                 }
             }
-            Stmt::FieldAssign { object, field, value } => {
+            Stmt::FieldAssign { object, field, value, .. } => {
                 self.gen_expr(object, Some(scope))?;
                 self.emit_const(Constant::String(field.clone()));
                 self.gen_expr(value, Some(scope))?;
                 self.bc.set_attr();
             }
-            Stmt::IndexAssign { object, index, value } => {
+            Stmt::IndexAssign { object, index, value, .. } => {
                 // Runtime dispatch: array or object?
                 self.gen_expr(object, Some(scope))?;
                 self.bc.dup();
@@ -1852,7 +1891,7 @@ impl<'a> CodeGen<'a> {
 
                 self.emit_label(&merge_label);
             }
-            Stmt::If { condition, then_block, else_if_blocks, else_block } => {
+            Stmt::If { condition, then_block, else_if_blocks, else_block, .. } => {
                 let end_label = self.new_label("if_end_");
                 let mut next_label = self.new_label("if_elif_");
 
@@ -1881,7 +1920,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.emit_label(&end_label);
             }
-            Stmt::For { var, var2, start, end, is_range, body } => {
+            Stmt::For { var, var2, start, end, is_range, body, .. } => {
                 let start_label = self.new_label("loop_start_");
                 let cont_label = self.new_label("loop_cont_");
                 let end_label = self.new_label("loop_end_");
@@ -1996,7 +2035,7 @@ impl<'a> CodeGen<'a> {
                 scope.loop_stack.pop();
                 scope.pop();
             }
-            Stmt::Return(expr) => {
+            Stmt::Return { value: expr, .. } => {
                 if self.in_main {
                     match expr {
                         Some(Expr::IntLit(n)) if *n >= 0 && *n <= 255 => {
@@ -2019,23 +2058,23 @@ impl<'a> CodeGen<'a> {
                     self.bc.ret();
                 }
             }
-            Stmt::Break => {
+            Stmt::Break { .. } => {
                 let label = scope.loop_stack.last()
                     .ok_or_else(|| "'break' outside of loop".to_string())?
                     .1.clone();
                 self.emit_jmp(&label);
             }
-            Stmt::Continue => {
+            Stmt::Continue { .. } => {
                 let label = scope.loop_stack.last()
                     .ok_or_else(|| "'continue' outside of loop".to_string())?
                     .0.clone();
                 self.emit_jmp(&label);
             }
-            Stmt::ExprStmt(expr) => {
+            Stmt::ExprStmt { expr, .. } => {
                 self.gen_expr(expr, Some(scope))?;
                 self.bc.pop();
             }
-            Stmt::FnDecl { name, params: _, body: _ } => {
+            Stmt::FnDecl { name, params: _, body: _, .. } => {
                 let slot = scope.declare(name, true)? as u32;
                 let scoped_fn = self.full_fn_name(name);
                 let child_a = self.fn_captures.get(&scoped_fn).cloned()
@@ -2057,7 +2096,7 @@ impl<'a> CodeGen<'a> {
                 self.bc.closure(fn_pool_idx, &descriptors);
                 self.bc.store(slot);
             }
-            Stmt::Export { name, params: _, body: _ } => {
+            Stmt::Export { name, params: _, body: _, .. } => {
                 let slot = scope.declare(name, true)? as u32;
                 let scoped_fn = self.full_fn_name(name);
                 let child_a = self.fn_captures.get(&scoped_fn).cloned()
@@ -2081,7 +2120,7 @@ impl<'a> CodeGen<'a> {
                 self.bc.closure(fn_pool_idx, &descriptors);
                 self.bc.store(slot);
             }
-            Stmt::Import { names, module } => {
+            Stmt::Import { names, module, .. } => {
                 // Generate code to load the module and extract each imported name.
                 let module_name_idx = self.mb.add_constant(
                     Constant::String(module.clone())) as u32;
@@ -2096,7 +2135,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.bc.pop(); // pop the ModuleRef
             }
-            Stmt::Try { try_block, catch_block, finally_block } => {
+            Stmt::Try { try_block, catch_block, finally_block, .. } => {
                 let after_label = self.new_label("try_after_");
                 let catch_label = if catch_block.is_some() { Some(self.new_label("try_catch_")) } else { None };
                 let finally_label = if finally_block.is_some() { Some(self.new_label("try_finally_")) } else { None };
@@ -2211,7 +2250,7 @@ impl<'a> CodeGen<'a> {
 
                 self.try_depth -= 1;
             }
-            Stmt::Throw(expr) => {
+            Stmt::Throw { expr, .. } => {
                 self.gen_expr(expr, Some(scope))?;
                 self.bc.throw();
             }
@@ -2231,11 +2270,23 @@ impl<'a> CodeGen<'a> {
             Expr::NullLit => { self.emit_const(Constant::Null); }
             Expr::BoolLit(b) => { self.emit_const(Constant::Bool(*b)); }
             Expr::Ident(name) => {
-                let vr = scope.lookup(name)
-                    .ok_or_else(|| format!("Undefined variable '{}'", name))?;
+                let vr = scope.lookup(name);
                 match vr {
-                    VarRef::Local(slot) => self.bc.load(slot as u32),
-                    VarRef::Upvalue(idx) => self.bc.load_upvalue(idx as u32),
+                    Some(VarRef::Local(slot)) => self.bc.load(slot as u32),
+                    Some(VarRef::Upvalue(idx)) => self.bc.load_upvalue(idx as u32),
+                    None => {
+                        // Native functions are first-class: create a closure stub.
+                        if crate::builtin::NATIVE_FUNCTIONS.contains_key(name.as_str()) {
+                            let native_name = format!("__native_{}", name);
+                            let fn_idx = self.mb.get_or_add_function(&native_name, 0);
+                            self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
+                            let fn_pool_idx = self.mb.add_constant(
+                                Constant::Function(fn_idx as u32)) as u32;
+                            self.bc.closure(fn_pool_idx, &[]);
+                        } else {
+                            return Err(format!("Undefined variable '{}'", name));
+                        }
+                    }
                 }
             }
             Expr::Binary { op, left, right } => {
@@ -2769,7 +2820,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.resolve_patches()?;
                 let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
-                self.mb.finish_function_with_exn(fn_idx, std::mem::take(&mut self.bc.code), exn_table);
+                self.mb.finish_function_with_lines(fn_idx, std::mem::take(&mut self.bc.code), exn_table, std::mem::take(&mut self.bc.line_entries));
 
                 // Restore outer function state
                 self.bc = saved_bc;

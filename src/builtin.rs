@@ -32,7 +32,10 @@ fn print(vm: &mut VM, args: &[Value]) -> Result<Option<Value>, String> {
 
 fn gc(vm: &mut VM, _args: &[Value]) -> Result<Option<Value>, String> {
     vm.collect_garbage();
-    Ok(None)
+
+    return print_vm_dump(vm, _args);
+
+    //Ok(None)
 }
 
 fn print_vm_dump(vm: &mut VM, _args: &[Value]) -> Result<Option<Value>, String> {
