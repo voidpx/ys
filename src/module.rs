@@ -423,7 +423,12 @@ mod tests {
             "main".to_string(),
             0,
             0,
-            vec![0x01, c1 as u8, 0x01, c2 as u8, 0x01, c3 as u8, 0x0F, 0x00],
+            vec![
+                OpCode::CONST as u8, c1 as u8,
+                OpCode::CONST as u8, c2 as u8,
+                OpCode::CONST as u8, c3 as u8,
+                OpCode::HALT as u8, 0x00,
+            ],
             ExceptionTable::new(),
         ));
         let _ = module.add_constant(Constant::Function(f0_idx as u32));

@@ -40,6 +40,7 @@ impl ByteCodeBuilder {
     pub fn sub(&mut self)  { self.emit_u8(OpCode::SUB as u8); }
     pub fn mul(&mut self)  { self.emit_u8(OpCode::MUL as u8); }
     pub fn div(&mut self)  { self.emit_u8(OpCode::DIV as u8); }
+    pub fn modulo(&mut self) { self.emit_u8(OpCode::MOD as u8); }
     pub fn eq(&mut self)   { self.emit_u8(OpCode::EQ as u8); }
     pub fn lt(&mut self)   { self.emit_u8(OpCode::LT as u8); }
     pub fn ret(&mut self)  { self.emit_u8(OpCode::RET as u8); }
@@ -138,6 +139,18 @@ impl ByteCodeBuilder {
 
     pub fn array_get(&mut self) {
         self.emit_u8(OpCode::ARRAY_GET as u8);
+    }
+    pub fn array_push(&mut self) {
+        self.emit_u8(OpCode::ARRAY_PUSH as u8);
+    }
+    pub fn array_set(&mut self) {
+        self.emit_u8(OpCode::ARRAY_SET as u8);
+    }
+    pub fn tostr(&mut self) {
+        self.emit_u8(OpCode::TOSTR as u8);
+    }
+    pub fn is_obj(&mut self) {
+        self.emit_u8(OpCode::IS_OBJ as u8);
     }
 
     pub fn object_keys(&mut self) {
@@ -1057,7 +1070,7 @@ mod tests {
         let module = Module::from_bytes(&bc).unwrap();
         assert_eq!(module.functions.len(), 1);
         let insts = &module.functions[0].instructions;
-        let expected = vec![0x00, 0x04, 0x0F, 0x00];
+        let expected = vec![0x00, 0x02, 0x01, 0x00];
         assert_eq!(insts, &expected);
     }
 
@@ -1142,8 +1155,8 @@ mod tests {
         let module = Module::from_bytes(&bc).unwrap();
         let insts = &module.functions[0].instructions;
         let expected = vec![
-            0x00, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
-            0x16, 0x17, 0x18, 0x19, 0x1A, 0x0F, 0x00,
+            0x00, 0x02, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x03, 0x1B, 0x1C, 0x1D, 0x10, 0x11,
+            0x12, 0x13, 0x14, 0x15, 0x26, 0x01, 0x00,
         ];
         assert_eq!(insts, &expected);
     }
@@ -1175,18 +1188,18 @@ mod tests {
         // Offsets: const0(5) store0(5) loop:10 load0(5) const10(5) lt(1) jz done(done=47)
         // load0(5) const1(5) add(1) store0(5) jmp loop(loop=10) done:47 halt(2)
         let expected = vec![
-            0x01, 0, 0, 0, 0,   // const 0
-            0x03, 0, 0, 0, 0,   // store 0
-            0x02, 0, 0, 0, 0,   // load 0
-            0x01, 1, 0, 0, 0,   // const 10
-            0x0A,                // lt
-            0x0D, 47, 0, 0, 0,  // jz done
-            0x02, 0, 0, 0, 0,   // load 0
-            0x01, 2, 0, 0, 0,   // const 1
-            0x05,                // add
-            0x03, 0, 0, 0, 0,   // store 0
-            0x0E, 10, 0, 0, 0,  // jmp loop
-            0x0F, 0,             // halt 0
+            0x04, 0, 0, 0, 0,   // const 0
+            0x06, 0, 0, 0, 0,   // store 0
+            0x05, 0, 0, 0, 0,   // load 0
+            0x04, 1, 0, 0, 0,   // const 10
+            0x0F,                // lt
+            0x17, 47, 0, 0, 0,  // jz done
+            0x05, 0, 0, 0, 0,   // load 0
+            0x04, 2, 0, 0, 0,   // const 1
+            0x09,                // add
+            0x06, 0, 0, 0, 0,   // store 0
+            0x16, 10, 0, 0, 0,  // jmp loop
+            0x01, 0,             // halt 0
         ];
         assert_eq!(insts, &expected);
     }
@@ -1209,9 +1222,9 @@ mod tests {
         assert_eq!(module.functions[1].name, "helper");
         assert_eq!(
             module.functions[0].instructions,
-            vec![0x01, 0, 0, 0, 0, 0x0B, 2, 0, 0, 0, 0x0F, 0]
+            vec![0x04, 0, 0, 0, 0, 0x18, 2, 0, 0, 0, 0x01, 0]
         );
-        assert_eq!(module.functions[1].instructions, vec![0x0C]);
+        assert_eq!(module.functions[1].instructions, vec![0x19]);
         assert_eq!(module.constants.constants, vec![Constant::Function(1)]);
     }
 
@@ -1232,14 +1245,14 @@ mod tests {
         assert_eq!(
             module.functions[0].instructions,
             vec![
-                0x1D, 0, 0, 0, 0,    // func constant
+                0x1A, 0, 0, 0, 0,    // func constant
                 2, 0, 0, 0,           // num upvalues
                 0, 0, 0, 0,           // l 0
                 1, 0, 0, 0x80,        // u 1
-                0x0F, 0,              // halt
+                0x01, 0,              // halt
             ]
         );
-        assert_eq!(module.functions[1].instructions, vec![0x0C]);
+        assert_eq!(module.functions[1].instructions, vec![0x19]);
     }
 
     #[test]
@@ -1380,11 +1393,11 @@ mod tests {
     fn test_halt_exit_code_encoding() {
         let bc = assemble("halt 42\n").unwrap();
         let module = Module::from_bytes(&bc).unwrap();
-        assert_eq!(module.functions[0].instructions, vec![0x0F, 42]);
+        assert_eq!(module.functions[0].instructions, vec![0x01, 42]);
 
         let bc = assemble("halt\n").unwrap();
         let module = Module::from_bytes(&bc).unwrap();
-        assert_eq!(module.functions[0].instructions, vec![0x0F, 0]);
+        assert_eq!(module.functions[0].instructions, vec![0x01, 0]);
     }
 
     #[test]

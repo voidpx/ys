@@ -192,6 +192,9 @@ fn main() {
     }
 
     match cmd.as_str() {
+        "repl" => {
+            run_repl(debug);
+        }
         "compile" => {
             if args.len() < 3 {
                 print_usage();
@@ -508,7 +511,11 @@ fn run_repl(debug: bool) {
                     || input.starts_with("const ") || input.starts_with("fn ")
                     || input.starts_with("import ") || input.starts_with("export ");
 
+                // Detect if the input contains a top-level assignment `=` (not ==, !=, <=, etc.)
+                let is_assign = has_bare_assign(&input);
+
                 let is_stmt = is_decl
+                    || is_assign
                     || input.starts_with("if ") || input.starts_with("for ")
                     || input.starts_with("return ") || input.starts_with("try ")
                     || input.starts_with("throw ") || input.ends_with(';')
@@ -528,11 +535,14 @@ fn run_repl(debug: bool) {
 
                 match compiler::compile_to_bytes(&compilable) {
                     Ok(bytecode) => {
-                        if is_decl {
+                        // Persist declarations and assignments so they're
+                        // available to subsequent REPL commands.
+                        if is_decl || is_assign {
                             source.push_str(&input);
                             source.push('\n');
-                            // Extract declared names for autocomplete.
-                            extract_names(&input, &mut declared.borrow_mut());
+                            if is_decl {
+                                extract_names(&input, &mut declared.borrow_mut());
+                            }
                         }
                         let mut vm = vm::VM::new(bytecode);
                         vm.debug = debug;
@@ -555,6 +565,60 @@ fn run_repl(debug: bool) {
     }
     let _ = rl.save_history(".ys_history");
     println!("Bye!");
+}
+
+/// Check if input contains a bare `=` (assignment) that isn't part of
+/// `==`, `!=`, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
+fn has_bare_assign(input: &str) -> bool {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    // Skip past string literals
+    while i < chars.len() {
+        if chars[i] == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' { i += 1; }
+                i += 1;
+            }
+            if i < chars.len() { i += 1; } // skip closing "
+            continue;
+        }
+        if chars[i] == '\'' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                if chars[i] == '\\' { i += 1; }
+                i += 1;
+            }
+            if i < chars.len() { i += 1; }
+            continue;
+        }
+        if chars[i] == '=' {
+            // Check preceding char — if it's one of !<>=+-*/&|^, it's compound
+            if i > 0 {
+                let prev = chars[i - 1];
+                if prev == '!' || prev == '<' || prev == '>' || prev == '='
+                    || prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '%'
+                    || prev == '&' || prev == '|' || prev == '^'
+                {
+                    i += 1;
+                    continue;
+                }
+            }
+            // Check next char — if it's '=', it's ==
+            if i + 1 < chars.len() && chars[i + 1] == '=' {
+                i += 2;
+                continue;
+            }
+            // Check next char — if it's '>', it's =>
+            if i + 1 < chars.len() && chars[i + 1] == '>' {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Extract variable and function names from a declaration for autocomplete.

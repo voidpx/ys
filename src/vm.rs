@@ -338,48 +338,88 @@ pub struct CallFrame {
     pub function_name: String,
 }
 
+impl CallFrame {
+    pub fn get_closure<'a>(&self, heap: &'a VMHeap) -> Option<&'a Closure> {
+        if let Value::ClosureRef(idx) = self.closure {
+            heap.get_closure(idx).ok()
+        } else {
+            None
+        }
+    }
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OpCode {
+    // ── Misc / Control ──
     NOP = 0x00,
-    CONST = 0x01,
-    LOAD = 0x02,
-    STORE = 0x03,
-    POP = 0x04,
-    ADD = 0x05,
-    SUB = 0x06,
-    MUL = 0x07,
-    DIV = 0x08,
-    EQ = 0x09,
-    LT = 0x0A,
-    CALL = 0x0B,
-    RET = 0x0C,
-    JZ = 0x0D,
-    JMP = 0x0E,
-    HALT = 0x0F,
-    DUP = 0x10,
-    NEW_OBJ = 0x11,
-    GET_ATTR = 0x12,
-    SET_ATTR = 0x13,
-    AND = 0x14,
-    OR = 0x15,
-    XOR = 0x16,
-    NOT = 0x17,
-    SHL = 0x18,
-    SHR = 0x19,
-    THROW = 0x1A,
-    TRY = 0x1B,
-    CATCH_POP = 0x1C,
-    CLOSURE = 0x1D,
-    LOAD_UPVALUE = 0x1E,
-    STORE_UPVALUE = 0x1F,
-    NEW_ARRAY = 0x20,
-    EXIT_FINALLY = 0x21,
-    LOAD_MODULE = 0x22,
-    ARRAY_LEN = 0x23,
-    ARRAY_GET = 0x24,
-    OBJECT_KEYS = 0x25,
+    HALT = 0x01,
+
+    // ── Stack ──
+    POP = 0x02,
+    DUP = 0x03,
+
+    // ── Constants & Variables ──
+    CONST = 0x04,
+    LOAD = 0x05,
+    STORE = 0x06,
+    LOAD_UPVALUE = 0x07,
+    STORE_UPVALUE = 0x08,
+
+    // ── Arithmetic ──
+    ADD = 0x09,
+    SUB = 0x0A,
+    MUL = 0x0B,
+    DIV = 0x0C,
+    MOD = 0x0D,
+
+    // ── Comparison ──
+    EQ = 0x0E,
+    LT = 0x0F,
+
+    // ── Bitwise / Logical ──
+    AND = 0x10,
+    OR = 0x11,
+    XOR = 0x12,
+    NOT = 0x13,
+    SHL = 0x14,
+    SHR = 0x15,
+
+    // ── Control Flow ──
+    JMP = 0x16,
+    JZ = 0x17,
+    CALL = 0x18,
+    RET = 0x19,
+
+    // ── Closures ──
+    CLOSURE = 0x1A,
+
+    // ── Objects ──
+    NEW_OBJ = 0x1B,
+    GET_ATTR = 0x1C,
+    SET_ATTR = 0x1D,
+    OBJECT_KEYS = 0x1E,
+
+    // ── Arrays ──
+    NEW_ARRAY = 0x1F,
+    ARRAY_LEN = 0x20,
+    ARRAY_GET = 0x21,
+    ARRAY_SET = 0x22,
+    ARRAY_PUSH = 0x23,
+
+    // ── Type / Conversion ──
+    TOSTR = 0x24,
+    IS_OBJ = 0x25,
+
+    // ── Exceptions ──
+    THROW = 0x26,
+    TRY = 0x27,
+    CATCH_POP = 0x28,
+    EXIT_FINALLY = 0x29,
+
+    // ── Modules ──
+    LOAD_MODULE = 0x2A,
 }
 
 impl TryFrom<u8> for OpCode {
@@ -387,44 +427,62 @@ impl TryFrom<u8> for OpCode {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
+            // ── Misc / Control ──
             0x00 => Ok(OpCode::NOP),
-            0x01 => Ok(OpCode::CONST),
-            0x02 => Ok(OpCode::LOAD),
-            0x03 => Ok(OpCode::STORE),
-            0x04 => Ok(OpCode::POP),
-            0x05 => Ok(OpCode::ADD),
-            0x06 => Ok(OpCode::SUB),
-            0x07 => Ok(OpCode::MUL),
-            0x08 => Ok(OpCode::DIV),
-            0x09 => Ok(OpCode::EQ),
-            0x0A => Ok(OpCode::LT),
-            0x0B => Ok(OpCode::CALL),
-            0x0C => Ok(OpCode::RET),
-            0x0D => Ok(OpCode::JZ),
-            0x0E => Ok(OpCode::JMP),
-            0x0F => Ok(OpCode::HALT),
-            0x10 => Ok(OpCode::DUP),
-            0x11 => Ok(OpCode::NEW_OBJ),
-            0x12 => Ok(OpCode::GET_ATTR),
-            0x13 => Ok(OpCode::SET_ATTR),
-            0x14 => Ok(OpCode::AND),
-            0x15 => Ok(OpCode::OR),
-            0x16 => Ok(OpCode::XOR),
-            0x17 => Ok(OpCode::NOT),
-            0x18 => Ok(OpCode::SHL),
-            0x19 => Ok(OpCode::SHR),
-            0x1A => Ok(OpCode::THROW),
-            0x1B => Ok(OpCode::TRY),
-            0x1C => Ok(OpCode::CATCH_POP),
-            0x1D => Ok(OpCode::CLOSURE),
-            0x1E => Ok(OpCode::LOAD_UPVALUE),
-            0x1F => Ok(OpCode::STORE_UPVALUE),
-            0x20 => Ok(OpCode::NEW_ARRAY),
-            0x21 => Ok(OpCode::EXIT_FINALLY),
-            0x22 => Ok(OpCode::LOAD_MODULE),
-            0x23 => Ok(OpCode::ARRAY_LEN),
-            0x24 => Ok(OpCode::ARRAY_GET),
-            0x25 => Ok(OpCode::OBJECT_KEYS),
+            0x01 => Ok(OpCode::HALT),
+            // ── Stack ──
+            0x02 => Ok(OpCode::POP),
+            0x03 => Ok(OpCode::DUP),
+            // ── Constants & Variables ──
+            0x04 => Ok(OpCode::CONST),
+            0x05 => Ok(OpCode::LOAD),
+            0x06 => Ok(OpCode::STORE),
+            0x07 => Ok(OpCode::LOAD_UPVALUE),
+            0x08 => Ok(OpCode::STORE_UPVALUE),
+            // ── Arithmetic ──
+            0x09 => Ok(OpCode::ADD),
+            0x0A => Ok(OpCode::SUB),
+            0x0B => Ok(OpCode::MUL),
+            0x0C => Ok(OpCode::DIV),
+            0x0D => Ok(OpCode::MOD),
+            // ── Comparison ──
+            0x0E => Ok(OpCode::EQ),
+            0x0F => Ok(OpCode::LT),
+            // ── Bitwise / Logical ──
+            0x10 => Ok(OpCode::AND),
+            0x11 => Ok(OpCode::OR),
+            0x12 => Ok(OpCode::XOR),
+            0x13 => Ok(OpCode::NOT),
+            0x14 => Ok(OpCode::SHL),
+            0x15 => Ok(OpCode::SHR),
+            // ── Control Flow ──
+            0x16 => Ok(OpCode::JMP),
+            0x17 => Ok(OpCode::JZ),
+            0x18 => Ok(OpCode::CALL),
+            0x19 => Ok(OpCode::RET),
+            // ── Closures ──
+            0x1A => Ok(OpCode::CLOSURE),
+            // ── Objects ──
+            0x1B => Ok(OpCode::NEW_OBJ),
+            0x1C => Ok(OpCode::GET_ATTR),
+            0x1D => Ok(OpCode::SET_ATTR),
+            0x1E => Ok(OpCode::OBJECT_KEYS),
+            // ── Arrays ──
+            0x1F => Ok(OpCode::NEW_ARRAY),
+            0x20 => Ok(OpCode::ARRAY_LEN),
+            0x21 => Ok(OpCode::ARRAY_GET),
+            0x22 => Ok(OpCode::ARRAY_SET),
+            0x23 => Ok(OpCode::ARRAY_PUSH),
+            // ── Type / Conversion ──
+            0x24 => Ok(OpCode::TOSTR),
+            0x25 => Ok(OpCode::IS_OBJ),
+            // ── Exceptions ──
+            0x26 => Ok(OpCode::THROW),
+            0x27 => Ok(OpCode::TRY),
+            0x28 => Ok(OpCode::CATCH_POP),
+            0x29 => Ok(OpCode::EXIT_FINALLY),
+            // ── Modules ──
+            0x2A => Ok(OpCode::LOAD_MODULE),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }
@@ -447,7 +505,7 @@ pub struct VM {
     /// Maps module name to the heap index of its ModuleRef, so re-imports reuse
     /// the same module object.
     loaded_module_refs: std::collections::HashMap<String, usize>,
-    pub native_functions: HashMap<String, fn(&Self, &[Value]) -> Result<Option<Value>, String>>,
+    pub native_functions: HashMap<String, fn(&mut Self, &[Value]) -> Result<Option<Value>, String>>,
 }
 
 impl VM {
@@ -558,7 +616,10 @@ impl VM {
     fn pop_frame(&mut self) {
         // pop first so that it won't prevent garbage collection of objects referenced by the frame
         let frame = self.call_stack.pop().unwrap();
-        self.collect_garbage();
+        // Always close upvalues referenced by the frame's local variables.
+        // A frame can have upvalue references in its locals even when its
+        // own closure has no captured variables (e.g. when a nested closure
+        // captured the variable and the intermediate function doesn't).
         self.close_frame_upvalues(&frame);
     }
 
@@ -785,6 +846,33 @@ impl VM {
                             self.stack.push(Value::Float(if *x { 1.0 } else { 0.0 } / y));
                         }
                         _ => return Err(format!("Invalid types for DIV: {:?} and {:?}", a, b)),
+                    },
+                }
+            }
+            OpCode::MOD => {
+                let b = self.stack.pop()?;
+                let a = self.stack.pop()?;
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => {
+                        if y == 0 {
+                            return Err("Modulo by zero".to_string());
+                        }
+                        self.stack.push(Value::Integer(x % y));
+                    }
+                    _ => match (&a, &b) {
+                        (Value::Float(x), Value::Float(y)) => {
+                            if *y == 0.0 { return Err("Modulo by zero".to_string()); }
+                            self.stack.push(Value::Float(x % y));
+                        }
+                        (Value::Integer(x), Value::Float(y)) => {
+                            if *y == 0.0 { return Err("Modulo by zero".to_string()); }
+                            self.stack.push(Value::Float(*x as f64 % y));
+                        }
+                        (Value::Float(x), Value::Integer(y)) => {
+                            if *y == 0 { return Err("Modulo by zero".to_string()); }
+                            self.stack.push(Value::Float(x % *y as f64));
+                        }
+                        _ => return Err(format!("Invalid types for MOD: {:?} and {:?}", a, b)),
                     },
                 }
             }
@@ -1181,6 +1269,55 @@ impl VM {
                     }
                     _ => return Err(format!("ARRAY_GET target must be an array, got {:?}", arr)),
                 }
+            }
+            OpCode::ARRAY_PUSH => {
+                let value = self.stack.pop()?;
+                let arr = self.stack.pop()?;
+                match arr {
+                    Value::ArrayRef(idx) => {
+                        self.heap.get_array_mut(idx)?.push(value);
+                        self.stack.push(Value::ArrayRef(idx));
+                    }
+                    _ => return Err(format!("ARRAY_PUSH target must be an array, got {:?}", arr)),
+                }
+            }
+            OpCode::ARRAY_SET => {
+                let value = self.stack.pop()?;
+                let index_val = self.stack.pop()?;
+                let index = match index_val {
+                    Value::Integer(i) => i as usize,
+                    Value::Bool(b) => if b { 1 } else { 0 },
+                    _ => return Err(format!("ARRAY_SET index must be integer, got {:?}", index_val)),
+                };
+                let arr = self.stack.pop()?;
+                match arr {
+                    Value::ArrayRef(idx) => {
+                        let array = self.heap.get_array_mut(idx)?;
+                        if index >= array.len() {
+                            return Err(format!("ARRAY_SET index {} out of bounds (len {})", index, array.len()));
+                        }
+                        array[index] = value;
+                    }
+                    _ => return Err(format!("ARRAY_SET target must be an array, got {:?}", arr)),
+                }
+            }
+            OpCode::TOSTR => {
+                let val = self.stack.pop()?;
+                let s = match val {
+                    Value::StringRef(idx) => self.heap.get_string(idx)?.clone(),
+                    Value::Integer(i) => i.to_string(),
+                    Value::Float(f) => f.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Null => "null".to_string(),
+                    other => format!("{:?}", other),
+                };
+                let idx = self.heap.alloc_string(s);
+                self.stack.push(Value::StringRef(idx));
+            }
+            OpCode::IS_OBJ => {
+                let val = self.stack.pop()?;
+                let is_obj = matches!(val, Value::ObjectRef(_));
+                self.stack.push(Value::Bool(is_obj));
             }
             OpCode::OBJECT_KEYS => {
                 let obj = self.stack.pop()?;
