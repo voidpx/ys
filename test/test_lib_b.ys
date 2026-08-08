@@ -1,0 +1,7 @@
+import { get_magic } from "test_lib_a"
+
+let cached = get_magic()
+
+export fn magic_plus(n) {
+    return n + n
+}

@@ -1,0 +1,11 @@
+import { double, answer } from "test_lib"
+
+let x = double(7)
+let y = answer()
+
+if x == 14 {
+    if y == 42 {
+        return 1
+    }
+}
+return 0

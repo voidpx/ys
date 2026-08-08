@@ -121,11 +121,29 @@ fn resolve_imports(
     parent_dir: &std::path::Path,
     loaded: &mut HashMap<String, Vec<u8>>,
 ) {
-    // Simple regex-free scan for `import` ... `from` <module>
     let mut rest = source;
     while let Some(pos) = rest.find("import") {
         rest = &rest[pos + 6..];
-        // Find the module name after "from"
+
+        // Try module-as syntax first: import "path" as alias
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with('"') {
+            if let Some(end) = trimmed[1..].find('"') {
+                let module_name = trimmed[1..=end].to_string();
+                if !module_name.is_empty() && !loaded.contains_key(&module_name) {
+                    compile_module_file(&module_name, parent_dir, loaded);
+                }
+            }
+        } else if trimmed.starts_with('\'') {
+            if let Some(end) = trimmed[1..].find('\'') {
+                let module_name = trimmed[1..=end].to_string();
+                if !module_name.is_empty() && !loaded.contains_key(&module_name) {
+                    compile_module_file(&module_name, parent_dir, loaded);
+                }
+            }
+        }
+
+        // Named-import syntax: import { names } from "path"
         if let Some(from_pos) = rest.find("from") {
             let after_from = rest[from_pos + 4..].trim_start();
             // Module name is either an identifier or a string literal
@@ -149,28 +167,33 @@ fn resolve_imports(
             };
 
             if !module_name.is_empty() && !loaded.contains_key(&module_name) {
-                // Try to compile the module file relative to the parent directory
-                let module_path = parent_dir.join(&module_name);
-                let module_path_str = module_path.to_string_lossy();
-                // Try with .ys extension
-                let file_path = if module_path_str.ends_with(".ys") {
-                    module_path.clone()
-                } else {
-                    std::path::PathBuf::from(format!("{}.ys", module_path_str))
-                };
+                compile_module_file(&module_name, parent_dir, loaded);
+            }
+        }
+    }
+}
 
-                if file_path.exists() {
-                    if let Ok(module_source) = std::fs::read_to_string(&file_path) {
-                        // Recursively resolve imports in the module
-                        let module_parent = file_path.parent().unwrap_or(parent_dir);
-                        resolve_imports(&module_source, module_parent, loaded);
+fn compile_module_file(
+    module_name: &str,
+    parent_dir: &std::path::Path,
+    loaded: &mut HashMap<String, Vec<u8>>,
+) {
+    let module_path = parent_dir.join(module_name);
+    let module_path_str = module_path.to_string_lossy();
+    let file_path = if module_path_str.ends_with(".ys") {
+        module_path.clone()
+    } else {
+        std::path::PathBuf::from(format!("{}.ys", module_path_str))
+    };
 
-                        println!("Compiling imported module: {}", file_path.display());
-                        if let Ok(module_bytes) = compiler::compile_to_bytes(&module_source) {
-                            loaded.insert(module_name.clone(), module_bytes);
-                        }
-                    }
-                }
+    if file_path.exists() {
+        if let Ok(module_source) = std::fs::read_to_string(&file_path) {
+            let module_parent = file_path.parent().unwrap_or(parent_dir);
+            resolve_imports(&module_source, module_parent, loaded);
+
+            println!("Compiling imported module: {}", file_path.display());
+            if let Ok(module_bytes) = compiler::compile_to_bytes(&module_source) {
+                loaded.insert(module_name.to_string(), module_bytes);
             }
         }
     }

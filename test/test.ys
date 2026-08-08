@@ -1,3 +1,5 @@
+import "mod1" as mod1
+print(mod1.func_export(11))
 
 fn test() {
 	for i in 0..5 {

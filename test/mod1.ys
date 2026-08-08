@@ -1,0 +1,4 @@
+export fn func_export(a) {
+	return a * a
+}
+//export func_export

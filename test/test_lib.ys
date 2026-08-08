@@ -1,0 +1,11 @@
+export fn double(x) {
+    return x + x
+}
+
+export fn greet(name) {
+    return "Hello, " + name
+}
+
+export fn answer() {
+    return 42
+}

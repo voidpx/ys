@@ -17,7 +17,7 @@ pub enum Token {
     Ident(String),
     // Keywords
     Let, Const, If, Else, For, Continue, Break, Return, Fn, Try, Catch, Throw, Finally,
-    Import, Export,
+    Import, Export, As,
     // Operators
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq,
@@ -178,6 +178,7 @@ impl Lexer {
                         "fn" => Token::Fn, "null" => Token::Null,
                         "try" => Token::Try, "catch" => Token::Catch, "finally" => Token::Finally,
                         "import" => Token::Import, "export" => Token::Export, "throw" => Token::Throw,
+                        "as" => Token::As,
                         "true" => Token::BoolLit(true), "false" => Token::BoolLit(false),
                         _ => Token::Ident(ident),
                     }
@@ -390,6 +391,7 @@ pub enum Stmt {
     ExprStmt { expr: Expr, line: usize },
     FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
     Import { names: Vec<String>, module: String, line: usize },
+    ImportModule { path: String, alias: String, line: usize },
     Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
     Try {
         try_block: Vec<Stmt>,
@@ -521,7 +523,28 @@ impl Parser {
 
     fn parse_import(&mut self) -> Result<Stmt, String> {
         let line = self.line();
-        self.advance(); // consume import
+        self.advance(); // consume `import`
+
+        // Check for module-as syntax: import "path" as alias
+        // or: import ident as alias
+        if matches!(self.peek(), Token::StringLit(_)) || *self.peek() == Token::As {
+            // If `as` appears first, it must be an ident-as syntax.
+            // Actually, only string-lit-as makes sense.
+        }
+        if matches!(self.peek(), Token::StringLit(_)) {
+            // Peek ahead: if followed by `as`, it's module-as import.
+            let path = if let (Token::StringLit(s), _) = self.advance() { s } else { unreachable!() };
+            if *self.peek() == Token::As {
+                self.advance(); // consume `as`
+                let alias = self.expect_ident()?;
+                self.skip_semi();
+                return Ok(Stmt::ImportModule { path, alias, line });
+            }
+            // Fell through — string alone isn't valid; fall back to error below.
+            return Err(format!("Expected 'as' after module path on line {}", self.line()));
+        }
+
+        // Original named-import syntax: import { names } from module
         self.expect(&Token::LBrace)?;
         let mut names = Vec::new();
         if *self.peek() != Token::RBrace {
@@ -1443,6 +1466,7 @@ fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
             }
         }
         Stmt::Import { .. } => {} // import has no expressions to collect
+        Stmt::ImportModule { .. } => {}
         Stmt::Export { params: _, body, .. } => {
             for s in body { collect_refs_stmt(s, refs); }
         }
@@ -1833,6 +1857,7 @@ impl<'a> CodeGen<'a> {
             Stmt::ExprStmt { line, .. } => *line,
             Stmt::FnDecl { line, .. } => *line,
             Stmt::Import { line, .. } => *line,
+            Stmt::ImportModule { line, .. } => *line,
             Stmt::Export { line, .. } => *line,
             Stmt::Try { line, .. } => *line,
             Stmt::Throw { line, .. } => *line,
@@ -2135,6 +2160,14 @@ impl<'a> CodeGen<'a> {
                 }
                 self.bc.pop(); // pop the ModuleRef
             }
+            Stmt::ImportModule { path, alias, .. } => {
+                // import "path" as alias → LOAD_MODULE, store ModuleRef as local.
+                let module_name_idx = self.mb.add_constant(
+                    Constant::String(path.clone())) as u32;
+                self.bc.load_module(module_name_idx);
+                let slot = scope.declare(&alias, true)? as u32;
+                self.bc.store(slot);
+            }
             Stmt::Try { try_block, catch_block, finally_block, .. } => {
                 let after_label = self.new_label("try_after_");
                 let catch_label = if catch_block.is_some() { Some(self.new_label("try_catch_")) } else { None };
@@ -2316,8 +2349,32 @@ impl<'a> CodeGen<'a> {
                     BinOp::BitXor => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_xor(); }
                     BinOp::Shl   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.shl(); }
                     BinOp::Shr   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.shr(); }
-                    BinOp::And   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_and(); }
-                    BinOp::Or    => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_or(); }
+                    BinOp::And   => {
+                        // Short-circuit: left && right
+                        // If left is falsy, skip right and return left.
+                        self.gen_expr(left, Some(scope))?;
+                        self.bc.dup();
+                        let end_label = self.new_label("sc_and_end_");
+                        self.emit_jz(&end_label);
+                        self.bc.pop(); // left was truthy, discard it
+                        self.gen_expr(right, Some(scope))?;
+                        self.emit_label(&end_label);
+                    }
+                    BinOp::Or    => {
+                        // Short-circuit: left || right
+                        // If left is truthy, skip right and return left.
+                        self.gen_expr(left, Some(scope))?;
+                        self.bc.dup();
+                        let eval_right = self.new_label("sc_or_right_");
+                        let end_label = self.new_label("sc_or_end_");
+                        self.emit_jz(&eval_right);   // if falsy → evaluate right
+                        // truthy path: stack has [a], keep it and skip right
+                        self.emit_jmp(&end_label);
+                        self.emit_label(&eval_right);
+                        self.bc.pop(); // discard falsy left
+                        self.gen_expr(right, Some(scope))?;
+                        self.emit_label(&end_label);
+                    }
                 }
             }
             Expr::Unary { op, operand } => {
@@ -3450,6 +3507,294 @@ mod tests {
         let module = compile_to_module(source).unwrap();
         let has_exported = module.functions.iter().any(|f| f.is_exported());
         assert!(!has_exported, "fn decl should not set FUNC_EXPORTED flag");
+    }
+
+    // ---- Import/export compiler tests ----
+
+    /// Helper: compile main source with `import`, pre-load a library module,
+    /// run the VM, and return the exit code.
+    fn run_import_script(
+        main_source: &str,
+        lib_name: &str,
+        lib_module: crate::module::Module,
+    ) -> Result<i64, String> {
+        let bytecode = compile_to_bytes(main_source)?;
+        let mut vm = crate::vm::VM::new(bytecode);
+        vm.loaded_modules.insert(lib_name.to_string(), lib_module);
+        vm.run()
+    }
+
+    /// Helper: build a tiny library module with exported functions.
+    /// Each entry is `(name, return_value)`.
+    fn make_lib(exports: &[(&str, i64)]) -> crate::module::Module {
+        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
+        let mut lib = Module::new("lib".to_string(), 1);
+        for (name, val) in exports {
+            let val_idx = lib.add_constant(Constant::Integer(*val)) as u32;
+            let mut instrs = Vec::new();
+            instrs.push(OpCode::CONST as u8);
+            instrs.extend_from_slice(&val_idx.to_le_bytes());
+            instrs.push(OpCode::RET as u8);
+            let scoped = format!("main_{}", name);
+            lib.add_function(
+                Function::new(scoped, 0, 0, instrs, ExceptionTable::new())
+                    .with_flags(FUNC_EXPORTED),
+            );
+        }
+        lib
+    }
+
+    #[test]
+    fn test_import_and_call_function() {
+        let main_src = r#"
+            import { greet } from "lib";
+            let x = greet();
+            if x == 42 { return 1; }
+            return 0;
+        "#;
+        let lib = make_lib(&[("greet", 42)]);
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_multiple_functions() {
+        let main_src = r#"
+            import { foo, bar, baz } from "lib";
+            let sum = foo() + bar() + baz();
+            if sum == 60 { return 1; }
+            return 0;
+        "#;
+        let lib = make_lib(&[("foo", 10), ("bar", 20), ("baz", 30)]);
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_non_exported_returns_null() {
+        let main_src = r#"
+            import { secret } from "lib";
+            if secret == null { return 1; }
+            return 0;
+        "#;
+        // lib has no exported function named "secret"
+        let lib = make_lib(&[("greet", 42)]);
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_function_with_argument() {
+        // Build a lib with a function that reads its argument.
+        // fn double(x) { return x * 2; }
+        // In scoped form: main_double
+        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
+        let mut lib = Module::new("lib".to_string(), 1);
+        let mut instrs = Vec::new();
+        // LOAD 0 (the argument), DUP, ADD (x + x = x * 2), RET
+        instrs.push(OpCode::LOAD as u8);
+        instrs.extend_from_slice(&0u32.to_le_bytes());
+        instrs.push(OpCode::DUP as u8);
+        instrs.push(OpCode::ADD as u8);
+        instrs.push(OpCode::RET as u8);
+        lib.add_function(
+            Function::new("main_double".to_string(), 1, 0, instrs, ExceptionTable::new())
+                .with_flags(FUNC_EXPORTED),
+        );
+
+        let main_src = r#"
+            import { double } from "lib";
+            let x = double(7);
+            if x == 14 { return 1; }
+            return 0;
+        "#;
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_chain() {
+        // main imports from mod_a, mod_a's function uses mod_b internally
+        // But at the YS source level, import chain means main imports from A
+        // which was compiled from a file that itself imports from B.
+        // For the compiler test, we test: main imports two different modules.
+        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
+        let mut lib_a = Module::new("lib_a".to_string(), 1);
+        let val_idx = lib_a.add_constant(Constant::Integer(100)) as u32;
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val_idx.to_le_bytes());
+        instrs.push(OpCode::RET as u8);
+        lib_a.add_function(
+            Function::new("main_get_a".to_string(), 0, 0, instrs, ExceptionTable::new())
+                .with_flags(FUNC_EXPORTED),
+        );
+
+        let mut lib_b = Module::new("lib_b".to_string(), 1);
+        let val_idx = lib_b.add_constant(Constant::Integer(200)) as u32;
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val_idx.to_le_bytes());
+        instrs.push(OpCode::RET as u8);
+        lib_b.add_function(
+            Function::new("main_get_b".to_string(), 0, 0, instrs, ExceptionTable::new())
+                .with_flags(FUNC_EXPORTED),
+        );
+
+        let main_src = r#"
+            import { get_a } from "lib_a";
+            import { get_b } from "lib_b";
+            let x = get_a() + get_b();
+            if x == 300 { return 1; }
+            return 0;
+        "#;
+        let bytecode = compile_to_bytes(main_src).unwrap();
+        let mut vm = crate::vm::VM::new(bytecode);
+        vm.loaded_modules.insert("lib_a".to_string(), lib_a);
+        vm.loaded_modules.insert("lib_b".to_string(), lib_b);
+        assert_eq!(vm.run().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_reimport_same_module() {
+        // Import different names from the same module — verifies ModuleRef reuse.
+        let lib = make_lib(&[("greet", 42), ("farewell", 99)]);
+        let main_src = r#"
+            import { greet } from "lib";
+            import { farewell } from "lib";
+            let a = greet() + farewell();
+            if a == 141 { return 1; }
+            return 0;
+        "#;
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_empty_module() {
+        // Import from a module with no exported functions.
+        let main_src = r#"
+            import { anything } from "lib";
+            if anything == null { return 1; }
+            return 0;
+        "#;
+        let lib = make_lib(&[]);
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_multiple_exports() {
+        let main_src = r#"
+            import { a, b, c } from "lib";
+            let sum = a() + b() + c();
+            if sum == 9 { return 1; }
+            return 0;
+        "#;
+        let lib = make_lib(&[("a", 1), ("b", 3), ("c", 5)]);
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_export_fn_compiles_and_runs() {
+        // Verify that `export fn` compiles and runs (even without import).
+        let source = "
+            export fn hello() {
+                return 42;
+            }
+            let x = hello();
+            if x == 42 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(source).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_missing_module_error() {
+        // Import from a module that was never pre-loaded.
+        let main_src = r#"
+            import { foo } from "nonexistent";
+            return 0;
+        "#;
+        assert!(run_script(main_src).is_err());
+    }
+
+    // ---- Module-as import tests ----
+
+    #[test]
+    fn test_import_module_as_parse() {
+        // Verify the parser produces an ImportModule node (compiles without error).
+        let source = r#"import "math" as m"#;
+        let module = compile_to_module(source).unwrap();
+        // Should have a main function with LOAD_MODULE + STORE instructions.
+        let func = &module.functions[0];
+        assert!(!func.instructions.is_empty(), "should compile to bytecode");
+    }
+
+    #[test]
+    fn test_import_module_as_and_call_method() {
+        let lib = make_lib(&[("double", 42), ("answer", 99)]);
+        let main_src = r#"
+            import "lib" as mod
+            let x = mod.double()
+            let y = mod.answer()
+            if x == 42 { if y == 99 { return 1; } }
+            return 0;
+        "#;
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_module_as_non_exported_returns_null() {
+        let lib = make_lib(&[("greet", 42)]);
+        let main_src = r#"
+            import "lib" as m
+            if m.nonexistent == null { return 1; }
+            return 0;
+        "#;
+        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_module_as_multiple_modules() {
+        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
+        let mut lib_a = Module::new("lib_a".to_string(), 1);
+        let val_idx = lib_a.add_constant(Constant::Integer(10)) as u32;
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val_idx.to_le_bytes());
+        instrs.push(OpCode::RET as u8);
+        lib_a.add_function(
+            Function::new("main_get_a".to_string(), 0, 0, instrs, ExceptionTable::new())
+                .with_flags(FUNC_EXPORTED),
+        );
+
+        let mut lib_b = Module::new("lib_b".to_string(), 1);
+        let val_idx = lib_b.add_constant(Constant::Integer(20)) as u32;
+        let mut instrs = Vec::new();
+        instrs.push(OpCode::CONST as u8);
+        instrs.extend_from_slice(&val_idx.to_le_bytes());
+        instrs.push(OpCode::RET as u8);
+        lib_b.add_function(
+            Function::new("main_get_b".to_string(), 0, 0, instrs, ExceptionTable::new())
+                .with_flags(FUNC_EXPORTED),
+        );
+
+        let main_src = r#"
+            import "lib_a" as a
+            import "lib_b" as b
+            let sum = a.get_a() + b.get_b()
+            if sum == 30 { return 1; }
+            return 0;
+        "#;
+        let bytecode = compile_to_bytes(main_src).unwrap();
+        let mut vm = crate::vm::VM::new(bytecode);
+        vm.loaded_modules.insert("lib_a".to_string(), lib_a);
+        vm.loaded_modules.insert("lib_b".to_string(), lib_b);
+        assert_eq!(vm.run().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_import_module_as_missing_module_error() {
+        let main_src = r#"
+            import "nonexistent" as m
+            return 0;
+        "#;
+        assert!(run_script(main_src).is_err());
     }
 
     // ---- Edge case: empty program ----
