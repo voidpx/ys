@@ -977,10 +977,22 @@ impl VM {
                 });
             }
             OpCode::RET => {
+                let ret_val = if self.stack.is_empty() {
+                    Value::Null
+                } else {
+                    self.stack.pop()?
+                };
                 if self.call_stack.len() <= 1 {
+                    // Returning from main: use the value as exit code.
+                    self.exit_code = match ret_val {
+                        Value::Integer(n) => n,
+                        Value::Bool(b) => if b { 1 } else { 0 },
+                        _ => 0,
+                    };
                     self.halted = true;
                 } else {
                     self.pop_frame();
+                    self.stack.push(ret_val);
                 }
             }
             OpCode::NEW_OBJ => {

@@ -357,7 +357,7 @@ pub enum Expr {
     FieldAccess { object: Box<Expr>, field: String },
     Ternary { condition: Box<Expr>, then_branch: Box<Expr>, else_branch: Box<Expr> },
     IndexAccess { object: Box<Expr>, index: Box<Expr> },
-    ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
+    ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>>, is_range: bool, end: Option<Box<Expr>> },
     ObjectComp { key: Box<Expr>, value: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
     // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
 }
@@ -681,11 +681,21 @@ impl Parser {
             } else {
                 Some(self.parse_expr()?)
             };
-            let body = self.parse_block()?;
+            let body = if *self.peek() == Token::LBrace {
+                self.parse_block()?
+            } else {
+                // single statement loop body
+                self.parse_stmt()?
+            };
             Ok(Stmt::For { var, var2: None, start, end, is_range: true, body, line: for_line })
         } else {
             // Collection iteration: `for e in expr { ... }` or `for k, v in expr { ... }`
-            let body = self.parse_block()?;
+            let body = if *self.peek() == Token::LBrace {
+                self.parse_block()?
+            } else {
+                // single statement loop body
+                self.parse_stmt()?
+            };
             if var2.is_some() {
                 Ok(Stmt::For { var, var2, start, end: None, is_range: false, body, line: for_line })
             } else {
@@ -1194,6 +1204,19 @@ impl Parser {
                 return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
             }
             let iterable = self.parse_expr()?;
+            // Check for range comprehension: [expr for var in start..end]
+            let (is_range, end) = if *self.peek() == Token::DotDot {
+                self.advance(); // consume ..
+                let end = if *self.peek() == Token::RBracket || *self.peek() == Token::If {
+                    // don't allow infinite range comprehension without an end expression
+                    return Err(format!("Expected expression after '..' in range comprehension, got '{:?}' on line {}", self.peek(), self.line()));
+                } else {
+                    Some(Box::new(self.parse_expr()?))
+                };
+                (true, end)
+            } else {
+                (false, None)
+            };
             let condition = if *self.peek() == Token::If {
                 self.advance(); // consume if
                 Some(Box::new(self.parse_expr()?))
@@ -1207,6 +1230,8 @@ impl Parser {
                 var2,
                 iterable: Box::new(iterable),
                 condition,
+                is_range,
+                end,
             })
         } else {
             // Regular array literal
@@ -1371,7 +1396,7 @@ fn collect_locals(stmt: &Stmt, locals: &mut std::collections::HashSet<String>) {
 
 fn collect_locals_expr(expr: &Expr, locals: &mut std::collections::HashSet<String>) {
     match expr {
-        Expr::ListComp { var, var2, iterable, expr: inner, condition } => {
+        Expr::ListComp { var, var2, iterable, expr: inner, condition, .. } => {
             locals.insert(var.clone());
             if let Some(v2) = var2 { locals.insert(v2.clone()); }
             collect_locals_expr(iterable, locals);
@@ -1508,7 +1533,7 @@ fn collect_refs_expr(expr: &Expr, refs: &mut Vec<String>) {
             collect_refs_expr(then_branch, refs);
             collect_refs_expr(else_branch, refs);
         }
-        Expr::ListComp { expr: inner, var: _, var2: _, iterable, condition } => {
+        Expr::ListComp { expr: inner, var: _, var2: _, iterable, condition, .. } => {
             collect_refs_expr(inner, refs);
             collect_refs_expr(iterable, refs);
             if let Some(cond) = condition {
@@ -1757,7 +1782,7 @@ impl<'a> CodeGen<'a> {
         let mut main_scope = Scope::new();
 
         for stmt in program {
-            self.gen_stmt(stmt, Some(&mut main_scope))?;
+            self.gen_stmt(stmt, &mut main_scope)?;
         }
 
         let halted = self.bc.code.last().map_or(false, |&b| {
@@ -1801,7 +1826,7 @@ impl<'a> CodeGen<'a> {
 
         let mut fs = Scope::with_params(params);
         fs.captures = a.captures.clone();
-        self.gen_stmts_slice(body, Some(&mut fs))?;
+        self.gen_stmts_slice(body, &mut fs)?;
 
         let terminated = self.bc.code.last().map_or(false, |&b| {
             b == OpCode::RET as u8 || b == OpCode::HALT as u8
@@ -1828,20 +1853,19 @@ impl<'a> CodeGen<'a> {
 
     // ---- Statement emission ----
 
-    fn gen_stmts_slice(&mut self, stmts: &[Stmt], scope: Option<&mut Scope>) -> Result<(), String> {
+    fn gen_stmts_slice(&mut self, stmts: &[Stmt], scope: &mut Scope) -> Result<(), String> {
         let refs: Vec<&Stmt> = stmts.iter().collect();
         self.gen_stmts(&refs, scope)
     }
 
-    fn gen_stmts(&mut self, stmts: &[&Stmt], mut scope: Option<&mut Scope>) -> Result<(), String> {
+    fn gen_stmts(&mut self, stmts: &[&Stmt], mut scope: &mut Scope) -> Result<(), String> {
         for stmt in stmts {
-            self.gen_stmt(stmt, scope.as_deref_mut())?;
+            self.gen_stmt(stmt, scope)?;
         }
         Ok(())
     }
 
-    fn gen_stmt(&mut self, stmt: &Stmt, mut scope: Option<&mut Scope>) -> Result<(), String> {
-        let scope = scope.as_deref_mut().ok_or("expected scope")?;
+    fn gen_stmt(&mut self, stmt: &Stmt, mut scope: &mut Scope) -> Result<(), String> {
         // Extract source line for debugging
         let stmt_line = match stmt {
             Stmt::Let { line, .. } => *line,
@@ -1865,12 +1889,12 @@ impl<'a> CodeGen<'a> {
         self.bc.mark_line(stmt_line as u32);
         match stmt {
             Stmt::Let { name, value, .. } => {
-                self.gen_expr(value, Some(scope))?;
+                self.gen_expr(value, scope)?;
                 let slot = scope.declare(name, false)? as u32;
                 self.bc.store(slot);
             }
             Stmt::Const { name, value, .. } => {
-                self.gen_expr(value, Some(scope))?;
+                self.gen_expr(value, scope)?;
                 let slot = scope.declare(name, true)? as u32;
                 self.bc.store(slot);
             }
@@ -1880,21 +1904,21 @@ impl<'a> CodeGen<'a> {
                 if scope.is_const(name) {
                     return Err(format!("Cannot reassign const variable '{}'", name));
                 }
-                self.gen_expr(value, Some(scope))?;
+                self.gen_expr(value, scope)?;
                 match vr {
                     VarRef::Local(slot) => self.bc.store(slot as u32),
                     VarRef::Upvalue(idx) => self.bc.store_upvalue(idx as u32),
                 }
             }
             Stmt::FieldAssign { object, field, value, .. } => {
-                self.gen_expr(object, Some(scope))?;
+                self.gen_expr(object, scope)?;
                 self.emit_const(Constant::String(field.clone()));
-                self.gen_expr(value, Some(scope))?;
+                self.gen_expr(value, scope)?;
                 self.bc.set_attr();
             }
             Stmt::IndexAssign { object, index, value, .. } => {
                 // Runtime dispatch: array or object?
-                self.gen_expr(object, Some(scope))?;
+                self.gen_expr(object, scope)?;
                 self.bc.dup();
                 self.bc.is_obj();
                 let arr_label = self.new_label("idx_set_arr_");
@@ -1902,16 +1926,16 @@ impl<'a> CodeGen<'a> {
                 self.emit_jz(&arr_label);
 
                 // Object path: TOSTR index, SET_ATTR
-                self.gen_expr(index, Some(scope))?;
+                self.gen_expr(index, scope)?;
                 self.bc.tostr();
-                self.gen_expr(value, Some(scope))?;
+                self.gen_expr(value, scope)?;
                 self.bc.set_attr();
                 self.emit_jmp(&merge_label);
 
                 // Array path: integer index, ARRAY_SET
                 self.emit_label(&arr_label);
-                self.gen_expr(index, Some(scope))?;
-                self.gen_expr(value, Some(scope))?;
+                self.gen_expr(index, scope)?;
+                self.gen_expr(value, scope)?;
                 self.bc.array_set();
 
                 self.emit_label(&merge_label);
@@ -1920,27 +1944,27 @@ impl<'a> CodeGen<'a> {
                 let end_label = self.new_label("if_end_");
                 let mut next_label = self.new_label("if_elif_");
 
-                self.gen_expr(condition, Some(scope))?;
+                self.gen_expr(condition, scope)?;
                 self.emit_jz(&next_label);
                 scope.push();
-                self.gen_stmts_slice(then_block, Some(scope))?;
+                self.gen_stmts_slice(then_block, scope)?;
                 scope.pop();
                 self.emit_jmp(&end_label);
 
                 for (cond, block) in else_if_blocks {
                     self.emit_label(&next_label);
                     next_label = self.new_label("if_elif_");
-                    self.gen_expr(cond, Some(scope))?;
+                    self.gen_expr(cond, scope)?;
                     self.emit_jz(&next_label);
                     scope.push();
-                    self.gen_stmts_slice(block, Some(scope))?;
+                    self.gen_stmts_slice(block, scope)?;
                     scope.pop();
                     self.emit_jmp(&end_label);
                 }
                 self.emit_label(&next_label);
                 if let Some(block) = else_block {
                     scope.push();
-                    self.gen_stmts_slice(block, Some(scope))?;
+                    self.gen_stmts_slice(block, scope)?;
                     scope.pop();
                 }
                 self.emit_label(&end_label);
@@ -1956,23 +1980,23 @@ impl<'a> CodeGen<'a> {
                 if var.is_empty() {
                     // Infinite loop: `for { ... }`
                     self.emit_label(&start_label);
-                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.gen_stmts_slice(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
                 } else if *is_range {
                     // Range loop: `for VAR in START..END { ... }`
                     let slot = scope.declare(&var, false)? as u32;
-                    self.gen_expr(start, Some(scope))?;
+                    self.gen_expr(start, scope)?;
                     self.bc.store(slot);
 
                     self.emit_label(&start_label);
                     if let Some(end_expr) = end {
                         self.bc.load(slot);
-                        self.gen_expr(end_expr, Some(scope))?;
+                        self.gen_expr(end_expr, scope)?;
                         self.bc.lt();
                         self.emit_jz(&end_label);
                     }
-                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.gen_stmts_slice(body, scope)?;
                     self.emit_label(&cont_label);
                     self.bc.load(slot);
                     self.emit_const(Constant::Integer(1));
@@ -1988,7 +2012,7 @@ impl<'a> CodeGen<'a> {
                     let key_slot = scope.declare(&var, false)? as u32;
                     let val_slot = scope.declare(&val_var, false)? as u32;
 
-                    self.gen_expr(start, Some(scope))?;
+                    self.gen_expr(start, scope)?;
                     self.bc.store(obj_slot);
                     self.bc.load(obj_slot);
                     self.bc.object_keys();
@@ -2014,7 +2038,7 @@ impl<'a> CodeGen<'a> {
                     self.bc.get_attr();
                     self.bc.store(val_slot);
 
-                    self.gen_stmts_slice(body, Some(scope))?;
+                    self.gen_stmts_slice(body, scope)?;
                     self.emit_label(&cont_label);
                     self.bc.load(i_slot);
                     self.emit_const(Constant::Integer(1));
@@ -2022,38 +2046,102 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(i_slot);
                     self.emit_jmp(&start_label);
                 } else {
-                    // Array iteration: `for e in expr { ... }`
-                    let arr_slot = scope.declare("__arr", false)? as u32;
-                    let len_slot = scope.declare("__len", false)? as u32;
-                    let i_slot = scope.declare("__i", false)? as u32;
+                    // Single-var iteration: for e in expr { ... }
+                    // Runtime dispatch: array or object?
+                    // Declare loop variable once for both paths.
                     let elem_slot = scope.declare(&var, false)? as u32;
 
-                    self.gen_expr(start, Some(scope))?;
-                    self.bc.store(arr_slot);
-                    self.bc.load(arr_slot);
+                    self.gen_expr(start, scope)?;
+                    self.bc.dup();
+                    self.bc.is_obj();
+                    let arr_path = self.new_label("for_arr_");
+                    let merge_label = self.new_label("for_merge_");
+                    self.emit_jz(&arr_path);
+
+                    // == Object path: iterate keys ==
+                    let obj_slot = scope.declare_temp()? as u32;
+                    self.bc.store(obj_slot);
+                    let keys_slot = scope.declare_temp()? as u32;
+                    self.bc.load(obj_slot);
+                    self.bc.object_keys();
+                    self.bc.store(keys_slot);
+                    self.bc.load(keys_slot);
                     self.bc.array_len();
+                    let len_slot = scope.declare_temp()? as u32;
                     self.bc.store(len_slot);
                     self.emit_const(Constant::Integer(0));
+                    let i_slot = scope.declare_temp()? as u32;
                     self.bc.store(i_slot);
 
-                    self.emit_label(&start_label);
+                    let obj_start = self.new_label("for_obj_start_");
+                    let obj_cont = self.new_label("for_obj_cont_");
+                    let obj_end = self.new_label("for_obj_end_");
+
+                    scope.loop_stack.push((obj_cont.clone(), obj_end.clone()));
+
+                    self.emit_label(&obj_start);
                     self.bc.load(i_slot);
                     self.bc.load(len_slot);
                     self.bc.lt();
-                    self.emit_jz(&end_label);
+                    self.emit_jz(&obj_end);
 
-                    self.bc.load(arr_slot);
+                    self.bc.load(keys_slot);
                     self.bc.load(i_slot);
                     self.bc.array_get();
                     self.bc.store(elem_slot);
 
-                    self.gen_stmts_slice(body, Some(scope))?;
-                    self.emit_label(&cont_label);
+                    self.gen_stmts_slice(body, scope)?;
+                    self.emit_label(&obj_cont);
                     self.bc.load(i_slot);
                     self.emit_const(Constant::Integer(1));
                     self.bc.add();
                     self.bc.store(i_slot);
-                    self.emit_jmp(&start_label);
+                    self.emit_jmp(&obj_start);
+
+                    self.emit_label(&obj_end);
+                    scope.loop_stack.pop();
+                    self.emit_jmp(&merge_label);
+
+                    // == Array path ==
+                    self.emit_label(&arr_path);
+                    let arr_slot = scope.declare_temp()? as u32;
+                    self.bc.store(arr_slot);
+                    self.bc.load(arr_slot);
+                    self.bc.array_len();
+                    let len_slot2 = scope.declare_temp()? as u32;
+                    self.bc.store(len_slot2);
+                    self.emit_const(Constant::Integer(0));
+                    let i_slot2 = scope.declare_temp()? as u32;
+                    self.bc.store(i_slot2);
+
+                    let arr_start = self.new_label("for_arr_start_");
+                    let arr_cont = self.new_label("for_arr_cont_");
+                    let arr_end = self.new_label("for_arr_end_");
+
+                    scope.loop_stack.push((arr_cont.clone(), arr_end.clone()));
+
+                    self.emit_label(&arr_start);
+                    self.bc.load(i_slot2);
+                    self.bc.load(len_slot2);
+                    self.bc.lt();
+                    self.emit_jz(&arr_end);
+
+                    self.bc.load(arr_slot);
+                    self.bc.load(i_slot2);
+                    self.bc.array_get();
+                    self.bc.store(elem_slot);
+
+                    self.gen_stmts_slice(body, scope)?;
+                    self.emit_label(&arr_cont);
+                    self.bc.load(i_slot2);
+                    self.emit_const(Constant::Integer(1));
+                    self.bc.add();
+                    self.bc.store(i_slot2);
+                    self.emit_jmp(&arr_start);
+
+                    self.emit_label(&arr_end);
+                    scope.loop_stack.pop();
+                    self.emit_label(&merge_label);
                 }
                 self.emit_label(&end_label);
 
@@ -2067,9 +2155,10 @@ impl<'a> CodeGen<'a> {
                             self.bc.halt(*n as u8);
                         }
                         Some(e) => {
-                            self.gen_expr(e, Some(scope))?;
-                            self.bc.pop();
-                            self.bc.halt(0);
+                            self.gen_expr(e, scope)?;
+                            // Use RET for non-literal main returns — the VM
+                            // will halt on RET from the entry frame.
+                            self.bc.ret();
                         }
                         None => {
                             self.bc.halt(0);
@@ -2077,7 +2166,7 @@ impl<'a> CodeGen<'a> {
                     }
                 } else {
                     match expr {
-                        Some(e) => { self.gen_expr(e, Some(scope))?; }
+                        Some(e) => { self.gen_expr(e, scope)?; }
                         None => { self.emit_const(Constant::Null); }
                     }
                     self.bc.ret();
@@ -2096,7 +2185,7 @@ impl<'a> CodeGen<'a> {
                 self.emit_jmp(&label);
             }
             Stmt::ExprStmt { expr, .. } => {
-                self.gen_expr(expr, Some(scope))?;
+                self.gen_expr(expr, scope)?;
                 self.bc.pop();
             }
             Stmt::FnDecl { name, params: _, body: _, .. } => {
@@ -2189,7 +2278,7 @@ impl<'a> CodeGen<'a> {
                     let inner_depth = outer_depth + 1;
 
                     scope.push();
-                    self.gen_stmts_slice(try_block, Some(scope))?;
+                    self.gen_stmts_slice(try_block, scope)?;
                     scope.pop();
 
                     let inner_end = self.bc.len() as u32;
@@ -2200,7 +2289,7 @@ impl<'a> CodeGen<'a> {
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         scope.push();
-                        self.gen_stmts_slice(catch_body, Some(scope))?;
+                        self.gen_stmts_slice(catch_body, scope)?;
                         scope.pop();
                         if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
                     }
@@ -2226,7 +2315,7 @@ impl<'a> CodeGen<'a> {
 
                     if let Some(finally_body) = finally_block {
                         scope.push();
-                        self.gen_stmts_slice(finally_body, Some(scope))?;
+                        self.gen_stmts_slice(finally_body, scope)?;
                         scope.pop();
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
@@ -2238,7 +2327,7 @@ impl<'a> CodeGen<'a> {
                     let start_ip = self.bc.len() as u32;
 
                     scope.push();
-                    self.gen_stmts_slice(try_block, Some(scope))?;
+                    self.gen_stmts_slice(try_block, scope)?;
                     scope.pop();
 
                     let end_ip = self.bc.len() as u32;
@@ -2253,7 +2342,7 @@ impl<'a> CodeGen<'a> {
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         scope.push();
-                        self.gen_stmts_slice(catch_body, Some(scope))?;
+                        self.gen_stmts_slice(catch_body, scope)?;
                         scope.pop();
                         if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
                     }
@@ -2263,7 +2352,7 @@ impl<'a> CodeGen<'a> {
                         let finally_body = finally_block.as_ref().unwrap();
                         self.emit_label(fl);
                         scope.push();
-                        self.gen_stmts_slice(finally_body, Some(scope))?;
+                        self.gen_stmts_slice(finally_body, scope)?;
                         scope.pop();
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
@@ -2284,7 +2373,7 @@ impl<'a> CodeGen<'a> {
                 self.try_depth -= 1;
             }
             Stmt::Throw { expr, .. } => {
-                self.gen_expr(expr, Some(scope))?;
+                self.gen_expr(expr, scope)?;
                 self.bc.throw();
             }
         }
@@ -2293,8 +2382,7 @@ impl<'a> CodeGen<'a> {
 
     // ---- Expression emission ----
 
-    fn gen_expr(&mut self, expr: &Expr, mut scope: Option<&mut Scope>) -> Result<(), String> {
-        let scope = scope.as_deref_mut().ok_or("expected scope")?;
+    fn gen_expr(&mut self, expr: &Expr, mut scope: &mut Scope) -> Result<(), String> {
         match expr {
             Expr::IntLit(n) => { self.emit_const(Constant::Integer(*n)); }
             Expr::FloatLit(f) => { self.emit_const(Constant::Float(*f)); }
@@ -2324,46 +2412,46 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Binary { op, left, right } => {
                 match op {
-                    BinOp::Add => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.add(); }
-                    BinOp::Sub => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.sub(); }
-                    BinOp::Mul => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.mul(); }
-                    BinOp::Div => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.div(); }
-                    BinOp::Mod => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.modulo(); }
-                    BinOp::Eq => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.eq(); }
+                    BinOp::Add => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.add(); }
+                    BinOp::Sub => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.sub(); }
+                    BinOp::Mul => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.mul(); }
+                    BinOp::Div => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.div(); }
+                    BinOp::Mod => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.modulo(); }
+                    BinOp::Eq => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.eq(); }
                     BinOp::NotEq => {
-                        self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?;
+                        self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
                         self.bc.eq(); self.emit_const(Constant::Integer(0)); self.bc.eq();
                     }
-                    BinOp::Lt => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.lt(); }
-                    BinOp::Gt => { self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?; self.bc.lt(); }
+                    BinOp::Lt => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.lt(); }
+                    BinOp::Gt => { self.gen_expr(right, scope)?; self.gen_expr(left, scope)?; self.bc.lt(); }
                     BinOp::GtEq => {
-                        self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?;
+                        self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
                         self.bc.lt(); self.emit_const(Constant::Integer(0)); self.bc.eq();
                     }
                     BinOp::LtEq => {
-                        self.gen_expr(right, Some(scope))?; self.gen_expr(left, Some(scope))?;
+                        self.gen_expr(right, scope)?; self.gen_expr(left, scope)?;
                         self.bc.lt(); self.emit_const(Constant::Integer(0)); self.bc.eq();
                     }
-                    BinOp::BitAnd => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_and(); }
-                    BinOp::BitOr  => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_or(); }
-                    BinOp::BitXor => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.bit_xor(); }
-                    BinOp::Shl   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.shl(); }
-                    BinOp::Shr   => { self.gen_expr(left, Some(scope))?; self.gen_expr(right, Some(scope))?; self.bc.shr(); }
+                    BinOp::BitAnd => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_and(); }
+                    BinOp::BitOr  => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_or(); }
+                    BinOp::BitXor => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_xor(); }
+                    BinOp::Shl   => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.shl(); }
+                    BinOp::Shr   => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.shr(); }
                     BinOp::And   => {
                         // Short-circuit: left && right
                         // If left is falsy, skip right and return left.
-                        self.gen_expr(left, Some(scope))?;
+                        self.gen_expr(left, scope)?;
                         self.bc.dup();
                         let end_label = self.new_label("sc_and_end_");
                         self.emit_jz(&end_label);
                         self.bc.pop(); // left was truthy, discard it
-                        self.gen_expr(right, Some(scope))?;
+                        self.gen_expr(right, scope)?;
                         self.emit_label(&end_label);
                     }
                     BinOp::Or    => {
                         // Short-circuit: left || right
                         // If left is truthy, skip right and return left.
-                        self.gen_expr(left, Some(scope))?;
+                        self.gen_expr(left, scope)?;
                         self.bc.dup();
                         let eval_right = self.new_label("sc_or_right_");
                         let end_label = self.new_label("sc_or_end_");
@@ -2372,7 +2460,7 @@ impl<'a> CodeGen<'a> {
                         self.emit_jmp(&end_label);
                         self.emit_label(&eval_right);
                         self.bc.pop(); // discard falsy left
-                        self.gen_expr(right, Some(scope))?;
+                        self.gen_expr(right, scope)?;
                         self.emit_label(&end_label);
                     }
                 }
@@ -2381,15 +2469,15 @@ impl<'a> CodeGen<'a> {
                 match op {
                     UnOp::Neg => {
                         self.emit_const(Constant::Integer(0));
-                        self.gen_expr(operand, Some(scope))?;
+                        self.gen_expr(operand, scope)?;
                         self.bc.sub();
                     }
                     UnOp::BitNot => {
-                        self.gen_expr(operand, Some(scope))?;
+                        self.gen_expr(operand, scope)?;
                         self.bc.bit_not();
                     }
                     UnOp::Not => {
-                        self.gen_expr(operand, Some(scope))?;
+                        self.gen_expr(operand, scope)?;
                         self.emit_const(Constant::Integer(0));
                         self.bc.eq();
                     }
@@ -2398,19 +2486,19 @@ impl<'a> CodeGen<'a> {
             Expr::Ternary { condition, then_branch, else_branch } => {
                 let else_label = self.new_label("tern_else_");
                 let end_label = self.new_label("tern_end_");
-                self.gen_expr(condition, Some(scope))?;
+                self.gen_expr(condition, scope)?;
                 self.emit_jz(&else_label);
-                self.gen_expr(then_branch, Some(scope))?;
+                self.gen_expr(then_branch, scope)?;
                 self.emit_jmp(&end_label);
                 self.emit_label(&else_label);
-                self.gen_expr(else_branch, Some(scope))?;
+                self.gen_expr(else_branch, scope)?;
                 self.emit_label(&end_label);
             }
             Expr::Call { callee, args } => {
                 // If callee is a simple Ident, use the existing name-resolution path.
                 if let Expr::Ident(name) = callee.as_ref() {
                     for arg in args {
-                        self.gen_expr(arg, Some(scope))?;
+                        self.gen_expr(arg, scope)?;
                     }
                     match scope.lookup(name) {
                         Some(VarRef::Local(slot)) => {
@@ -2459,9 +2547,9 @@ impl<'a> CodeGen<'a> {
                 } else {
                     // General case: evaluate arguments first, then callee, then CALL.
                     for arg in args {
-                        self.gen_expr(arg, Some(scope))?;
+                        self.gen_expr(arg, scope)?;
                     }
-                    self.gen_expr(callee, Some(scope))?;
+                    self.gen_expr(callee, scope)?;
                     self.bc.call(args.len() as u32);
                 }
             }
@@ -2470,23 +2558,62 @@ impl<'a> CodeGen<'a> {
                 for (key, value) in fields {
                     self.bc.dup();
                     self.emit_const(Constant::String(key.clone()));
-                    self.gen_expr(value, Some(scope))?;
+                    self.gen_expr(value, scope)?;
                     self.bc.set_attr();
                 }
             }
             Expr::ArrayLit(elems) => {
                 for elem in elems {
-                    self.gen_expr(elem, Some(scope))?;
+                    self.gen_expr(elem, scope)?;
                 }
                 self.bc.new_array(elems.len() as u32);
             }
-            Expr::ListComp { expr, var, var2, iterable, condition } => {
+            Expr::ListComp { expr, var, var2, iterable, condition, is_range, end } => {
                 scope.push();
                 self.bc.new_array(0);
                 let result_slot = scope.declare_temp()? as u32;
                 self.bc.store(result_slot);
 
-                if let Some(val_var) = var2 {
+                if *is_range {
+                    // --- Range: [expr for var in start..end] ---
+                    let slot = scope.declare(&var, false)? as u32;
+                    self.gen_expr(iterable, scope)?;
+                    self.bc.store(slot);
+
+                    let loop_label = self.new_label("lc_range_loop_");
+                    let end_label = self.new_label("lc_range_end_");
+                    let skip_label = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
+
+                    self.emit_label(&loop_label);
+                    if let Some(end_expr) = end {
+                        self.bc.load(slot);
+                        self.gen_expr(end_expr, scope)?;
+                        self.bc.lt();
+                        self.emit_jz(&end_label);
+                    }
+
+                    if let Some(cond) = condition {
+                        self.gen_expr(cond, scope)?;
+                        self.emit_jz(&skip_label.clone().unwrap());
+                    }
+
+                    self.bc.load(result_slot);
+                    self.gen_expr(expr, scope)?;
+                    self.bc.array_push();
+                    self.bc.store(result_slot);
+
+                    if let Some(ref label) = skip_label {
+                        self.emit_label(label);
+                    }
+
+                    self.bc.load(slot);
+                    self.emit_const(Constant::Integer(1));
+                    self.bc.add();
+                    self.bc.store(slot);
+                    self.emit_jmp(&loop_label);
+
+                    self.emit_label(&end_label);
+                } else if let Some(val_var) = var2 {
                     // --- Object iteration: [expr for k, v in obj] ---
                     let obj_slot = scope.declare_temp()? as u32;
                     let keys_slot = scope.declare_temp()? as u32;
@@ -2495,7 +2622,7 @@ impl<'a> CodeGen<'a> {
                     let key_slot = scope.declare(&var, false)? as u32;
                     let val_slot = scope.declare(&val_var, false)? as u32;
 
-                    self.gen_expr(iterable, Some(scope))?;
+                    self.gen_expr(iterable, scope)?;
                     self.bc.store(obj_slot);
                     self.bc.load(obj_slot);
                     self.bc.object_keys();
@@ -2527,12 +2654,12 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(val_slot);
 
                     if let Some(cond) = condition {
-                        self.gen_expr(cond, Some(scope))?;
+                        self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label.clone().unwrap());
                     }
 
                     self.bc.load(result_slot);
-                    self.gen_expr(expr, Some(scope))?;
+                    self.gen_expr(expr, scope)?;
                     self.bc.array_push();
                     self.bc.store(result_slot);
 
@@ -2550,7 +2677,7 @@ impl<'a> CodeGen<'a> {
                 } else {
                     // --- Single-var iteration: array or object ---
                     // Runtime dispatch: DUP, IS_OBJ to decide path
-                    self.gen_expr(iterable, Some(scope))?;
+                    self.gen_expr(iterable, scope)?;
                     self.bc.dup();
                     self.bc.is_obj();
                     let arr_label = self.new_label("lc_arr_");
@@ -2591,11 +2718,11 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(var_slot);
 
                     if let Some(cond) = condition {
-                        self.gen_expr(cond, Some(scope))?;
+                        self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label.clone().unwrap());
                     }
                     self.bc.load(result_slot);
-                    self.gen_expr(expr, Some(scope))?;
+                    self.gen_expr(expr, scope)?;
                     self.bc.array_push();
                     self.bc.store(result_slot);
                     if let Some(ref label) = skip_label {
@@ -2636,11 +2763,11 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(var_slot);
 
                     if let Some(cond) = condition {
-                        self.gen_expr(cond, Some(scope))?;
+                        self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label2.clone().unwrap());
                     }
                     self.bc.load(result_slot);
-                    self.gen_expr(expr, Some(scope))?;
+                    self.gen_expr(expr, scope)?;
                     self.bc.array_push();
                     self.bc.store(result_slot);
                     if let Some(ref label) = skip_label2 {
@@ -2676,7 +2803,7 @@ impl<'a> CodeGen<'a> {
                     let key_slot = scope.declare(&var, false)? as u32;
                     let val_slot = scope.declare(&val_var, false)? as u32;
 
-                    self.gen_expr(iterable, Some(scope))?;
+                    self.gen_expr(iterable, scope)?;
                     self.bc.store(obj_slot);
                     self.bc.load(obj_slot);
                     self.bc.object_keys();
@@ -2709,15 +2836,15 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(val_slot);
 
                     if let Some(cond) = condition {
-                        self.gen_expr(cond, Some(scope))?;
+                        self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label.clone().unwrap());
                     }
 
                     // LOAD result, gen key, TOSTR, gen value, SET_ATTR (modifies in-place)
                     self.bc.load(result_slot);
-                    self.gen_expr(key, Some(scope))?;
+                    self.gen_expr(key, scope)?;
                     self.bc.tostr();
-                    self.gen_expr(value, Some(scope))?;
+                    self.gen_expr(value, scope)?;
                     self.bc.set_attr();
 
                     if let Some(ref label) = skip_label {
@@ -2733,7 +2860,7 @@ impl<'a> CodeGen<'a> {
                     self.emit_label(&end_label);
                 } else {
                     // --- Single-var iteration over array or object ---
-                    self.gen_expr(iterable, Some(scope))?;
+                    self.gen_expr(iterable, scope)?;
                     self.bc.dup();
                     self.bc.is_obj();
                     let arr_label = self.new_label("oc_arr_");
@@ -2774,13 +2901,13 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(var_slot);
 
                     if let Some(cond) = condition {
-                        self.gen_expr(cond, Some(scope))?;
+                        self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label.clone().unwrap());
                     }
                     self.bc.load(result_slot);
-                    self.gen_expr(key, Some(scope))?;
+                    self.gen_expr(key, scope)?;
                     self.bc.tostr();
-                    self.gen_expr(value, Some(scope))?;
+                    self.gen_expr(value, scope)?;
                     self.bc.set_attr();
                     if let Some(ref label) = skip_label {
                         self.emit_label(label);
@@ -2820,13 +2947,13 @@ impl<'a> CodeGen<'a> {
                     self.bc.store(var_slot);
 
                     if let Some(cond) = condition {
-                        self.gen_expr(cond, Some(scope))?;
+                        self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label2.clone().unwrap());
                     }
                     self.bc.load(result_slot);
-                    self.gen_expr(key, Some(scope))?;
+                    self.gen_expr(key, scope)?;
                     self.bc.tostr();
-                    self.gen_expr(value, Some(scope))?;
+                    self.gen_expr(value, scope)?;
                     self.bc.set_attr();
                     if let Some(ref label) = skip_label2 {
                         self.emit_label(label);
@@ -2867,7 +2994,7 @@ impl<'a> CodeGen<'a> {
 
                 let mut fs = Scope::with_params(&params);
                 fs.captures = a.captures.clone();
-                self.gen_stmts_slice(&body, Some(&mut fs))?;
+                self.gen_stmts_slice(&body, &mut fs)?;
                 let terminated = self.bc.code.last().map_or(false, |&b| {
                     b == OpCode::RET as u8 || b == OpCode::HALT as u8
                 });
@@ -2903,13 +3030,13 @@ impl<'a> CodeGen<'a> {
                 self.bc.closure(fn_pool_idx, &descriptors);
             }
             Expr::FieldAccess { object, field } => {
-                self.gen_expr(object, Some(scope))?;
+                self.gen_expr(object, scope)?;
                 self.emit_const(Constant::String(field.clone()));
                 self.bc.get_attr();
             }
             Expr::IndexAccess { object, index } => {
                 // Runtime dispatch: array or object?
-                self.gen_expr(object, Some(scope))?;
+                self.gen_expr(object, scope)?;
                 self.bc.dup();
                 self.bc.is_obj();
                 let arr_label = self.new_label("idx_arr_");
@@ -2917,14 +3044,14 @@ impl<'a> CodeGen<'a> {
                 self.emit_jz(&arr_label);
 
                 // Object path: TOSTR index, GET_ATTR
-                self.gen_expr(index, Some(scope))?;
+                self.gen_expr(index, scope)?;
                 self.bc.tostr();
                 self.bc.get_attr();
                 self.emit_jmp(&merge_label);
 
                 // Array path: integer index, ARRAY_GET
                 self.emit_label(&arr_label);
-                self.gen_expr(index, Some(scope))?;
+                self.gen_expr(index, scope)?;
                 self.bc.array_get();
 
                 self.emit_label(&merge_label);
