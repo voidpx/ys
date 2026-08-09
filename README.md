@@ -1,6 +1,6 @@
-# YS
+# Y script
 
-A lightweight, JavaScript-inspired scripting language with a custom stack-based bytecode VM, written in Rust.
+A lightweight scripting language inspired by JavaScript, Python and other languages with a stack-based bytecode VM, written in Rust.
 
 ```js
 fn fib(n) {
