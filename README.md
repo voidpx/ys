@@ -1,6 +1,6 @@
 # Y script
 
-A lightweight scripting language inspired by JavaScript, Python and other languages with a stack-based bytecode VM, written in Rust.
+A lightweight scripting language inspired by JavaScript, Python and other languages with a stack-based bytecode VM.
 
 ```js
 fn fib(n) {
@@ -13,13 +13,12 @@ print(fib(20))   // → 6765
 ## Features
 
 - **JavaScript-like syntax** — `let`/`const`, `fn`, lambdas, objects, arrays, `if`/`else`, `for` loops
-- **Stack-based VM** — 43 opcodes, hand-written in Rust, fast and minimal
+- **Stack-based VM** — vm with a minimal instruction set
 - **Closures** — Lua-style upvalue model with full lexical scoping
 - **Exception handling** — `try`/`catch`/`finally` with structured exception tables
 - **Tracing GC** — mark-sweep garbage collector with automatic triggering
 - **Module system** — `import`/`export` with recursive compilation
-- **Two tiers** — high-level `.ys` source and low-level `.asm` text assembly share the same VM
-- **Zero external parser generators** — hand-written lexer and recursive-descent parser
+- **list/object comprehension** — support list/object comprehension like Python
 
 ## Quick Start
 
