@@ -82,7 +82,7 @@ fn print_vm_dump(vm: &mut VM, _args: &[Value]) -> Result<Option<Value>, String> 
                 active_count += 1;
             }
             HeapObject::Closure(closure) => {
-                println!("  Heap[{}] Closure: func_addr=0x{:x}, captures={}", idx, closure.function_address, closure.upvalues.len());
+                println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
                 active_count += 1;
             }
             _ => {

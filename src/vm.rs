@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use crate::module::*;
+use std::{cell::UnsafeCell, collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicI64, AtomicU64}}, thread::{self, JoinHandle}};
+use crate::{module::*, vm};
 
 /// Exception types for the VM
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +13,26 @@ pub enum Exception {
     Custom(String),
 }
 
+pub enum ErrorKind {
+    RuntimeError,
+    TypeError,
+    ReferenceError,
+    DivisionByZero,
+    StackUnderflow,
+    NullPointer,
+}
+
+pub struct Error {
+    pub kind: ErrorKind,
+    pub msg: String,
+    pub trace: Vec<StackTraceItem>
+}
+
+pub struct StackTraceItem {
+    pub module_idx: isize, // -1 means native
+    pub func_idx: isize,
+    pub source_line: Option<u32> 
+}
 
 /// Stack frame information for debugging
 #[derive(Debug, Clone)]
@@ -51,10 +71,41 @@ pub enum Value {
     ArrayRef(usize),  // Index into Heap
     ByteArrayRef(usize), // Index into Heap
     ClosureRef(usize), // Index into Heap (Closure object)
-    ModuleRef(usize), // Index into Heap (loaded Module object)
+    ModuleRef(usize), // Index into vm loaded modules
 }
 
 impl Value {
+
+    // pub fn copy_to(&self, from: &VMHeap, to: &mut VMHeap) -> Result<Value, String> {
+    //     let v = match self {
+    //         Value::Null => Value::Null,
+    //         Value::Integer(i) => Value::Integer(*i),
+    //         Value::Float(f) => Value::Float(*f),
+    //         Value::Bool(b) => Value::Bool(*b),
+    //         Value::StringRef(idx) => {
+    //             let s = from.get_string(*idx)?.clone();
+    //             let new_idx = to.alloc_string(s);
+    //             Value::StringRef(new_idx)
+    //         },
+    //         Value::ObjectRef(idx) => {
+    //             let obj = from.get_object(*idx)?.clone();
+    //             let new_idx = to.alloc_object(;)
+    //             let new_obj = to.get_object_mut(new_idx)?;
+    //             *new_obj = obj;
+    //             Value::ObjectRef(new_idx)
+
+    //         },
+    //         Value::ArrayRef(idx) => {
+    //             let array = from.get_array(*idx)?.clone();
+    //             let new_idx = to.alloc_array(array);
+    //             Value::ArrayRef(new_idx)
+    //         },
+    //         Value::ByteArrayRef(idx) => Value::ByteArrayRef(*idx),
+    //         Value::ClosureRef(idx) => Value::ClosureRef(*idx),
+    //         Value::ModuleRef(idx) => Value::ModuleRef(*idx),
+    //     }
+    // }
+  
     pub fn format(&self, heap: &VMHeap) -> String {
         let mut visited = HashSet::new();
         self.format_recursive(heap, &mut visited)
@@ -139,10 +190,10 @@ impl UpValue {
 #[derive(Debug, Clone)]
 pub struct Closure {
     pub module_idx: usize,   // Index into VM.modules
-    pub function_address: usize, // Index into Module.functions
+    pub func_idx: usize, // Index into Module.functions
     pub upvalues: Vec<usize>,
 }
-
+ 
 #[derive(Debug, Clone)]
 pub enum HeapObject {
     Free,
@@ -154,6 +205,176 @@ pub enum HeapObject {
     UpValue(UpValue),
     Module(Module),
 }
+
+// ── Coroutine types ──
+pub type CoroutineId = u64;
+
+#[derive(Debug, Clone)]
+pub struct Coroutine {
+    pub id: CoroutineId,
+    pub call_stack: Vec<CallFrame>,
+    pub operand_stack: Vec<Value>,
+    pub completed: bool,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CoroutineManager {
+    pub next_id: CoroutineId,
+    pub coroutines: HashMap<CoroutineId, Coroutine>,
+    pub run_queue: VecDeque<CoroutineId>,
+}
+
+impl CoroutineManager {
+    pub fn new() -> Self {
+        CoroutineManager { next_id: 1, coroutines: HashMap::new(), run_queue: VecDeque::new() }
+    }
+    pub fn spawn(&mut self, coroutine: Coroutine) -> CoroutineId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.coroutines.insert(id, coroutine);
+        self.run_queue.push_back(id);
+        id
+    }
+    pub fn enqueue(&mut self, id: CoroutineId) {
+        if self.coroutines.contains_key(&id) {
+            self.run_queue.push_back(id);
+        }
+    }
+    pub fn has_runnable(&self) -> bool {
+        self.run_queue.iter().any(|id| {
+            self.coroutines.get(id).map_or(false, |co| !co.completed)
+        })
+    }
+}
+
+pub struct Heap {
+    lock: RwLock<()>,
+    pub objects: UnsafeCell<Vec<HeapObject>>,
+    pub free_list: UnsafeCell<Vec<usize>>,
+    pub allocations_since_gc: AtomicU64,
+    pub gc_threshold: AtomicU64,
+}
+    
+unsafe impl Sync for Heap {}
+
+impl Heap {
+
+    pub fn new () -> Self {
+        Heap {
+            lock: RwLock::new(()),
+            objects: UnsafeCell::new(Vec::new()),
+            free_list: UnsafeCell::new(Vec::new()),
+            allocations_since_gc: AtomicU64::new(0),
+            gc_threshold: AtomicU64::new(10),
+        }
+    }
+
+    pub fn alloc_upvalue(&self, s: UpValue) -> usize {
+        self.alloc(HeapObject::UpValue(s))
+    }
+
+    pub fn alloc_string(&self, s: String) -> usize {
+        self.alloc(HeapObject::String(s))
+    }
+
+    pub fn alloc_object(&self) -> usize {
+        self.alloc(HeapObject::Object(HashMap::new()))
+    }
+
+    pub fn alloc_array(&self, array: Vec<Value>) -> usize {
+        self.alloc(HeapObject::Array(array))
+    }
+
+    pub fn alloc_byte_array(&self, bytes: Vec<u8>) -> usize {
+        self.alloc(HeapObject::ByteArray(bytes))
+    }
+
+    pub fn alloc_closure(&self, closure: Closure) -> usize {
+        self.alloc(HeapObject::Closure(closure))
+    }
+
+    pub fn alloc_module(&self, module: Module) -> usize {
+        self.alloc(HeapObject::Module(module))
+    }
+
+    fn alloc(&self, obj: HeapObject) -> usize {
+        let _lock = self.lock.write().unwrap();
+        let objects = unsafe { &mut *self.objects.get() };
+        let free_list = unsafe { &mut *self.free_list.get() };
+        self.allocations_since_gc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(idx) = free_list.pop() {
+            objects[idx] = obj;
+            idx
+        } else {
+            let idx = objects.len();
+            objects.push(obj);
+            idx
+        }
+    }
+
+    fn get_heap_object(&self, idx: usize) -> Result<&mut HeapObject, String> {
+        unsafe { &mut *self.objects.get() }.get_mut(idx).ok_or_else(|| format!("Heap index {} is out of bounds", idx))
+    }
+    
+
+    pub fn get_upvalue(&self, idx: usize) -> Result<&mut UpValue, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::UpValue(s) => Ok(s),
+            _ => Err(format!("Heap index {} is not an UpValue", idx)),
+        }
+    }
+
+    pub fn get_string(&self, idx: usize) -> Result<&mut String, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::String(s) => Ok(s),
+            _ => Err(format!("Heap index {} is not a String", idx)),
+        }
+    }
+
+    pub fn get_string_mut(&mut self, idx: usize) -> Result<&mut String, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::String(s) => Ok(s),
+            _ => Err(format!("Heap index {} is not a String", idx)),
+        }
+    }
+
+    pub fn get_object(&self, idx: usize) -> Result<&mut HashMap<String, Value>, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::Object(map) => Ok(map),
+            _ => Err(format!("Heap index {} is not an Object", idx)),
+        }
+    }
+
+    pub fn get_byte_array(&self, idx: usize) -> Result<&mut Vec<u8>, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::ByteArray(bytes) => Ok(bytes),
+            _ => Err(format!("Heap index {} is not a ByteArray", idx)),
+        }
+    }
+
+    pub fn get_array(&self, idx: usize) -> Result<&mut Vec<Value>, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::Array(array) => Ok(array),
+            _ => Err(format!("Heap index {} is not an Array", idx)),
+        }
+    }
+
+    pub fn get_closure(&self, idx: usize) -> Result<&mut Closure, String> {
+        match self.get_heap_object(idx)? {
+            HeapObject::Closure(closure) => Ok(closure),
+            _ => Err(format!("Heap index {} is not a Closure", idx)),
+        }
+    }
+
+    // pub fn get_module(&self, idx: usize) -> Result<&Module, String> {
+    //     match self.objects.get(idx) {
+    //         Some(HeapObject::Module(m)) => Ok(m),
+    //         _ => Err(format!("Heap index {} is not a Module", idx)),
+    //     }
+    // }
+}
+
 
 pub struct VMHeap {
     pub objects: Vec<HeapObject>,
@@ -334,6 +555,37 @@ impl Stack {
     }
 }
 
+pub struct CallStack {
+    pub frames: Vec<CallFrame>,
+}
+
+impl CallStack {
+
+    pub fn new() -> Self {
+        CallStack { frames: Vec::new() }
+    }
+
+    pub fn get_current_frame(&self) -> Option<&CallFrame> {
+        self.frames.last()
+    }
+
+    pub fn get_current_frame_mut(&mut self) -> Option<&mut CallFrame> {
+        self.frames.last_mut()
+    }
+
+    pub fn get_frame_local_var(&self, frame_idx: usize, slot_idx: usize) -> Option<Value> {
+        if frame_idx >= self.frames.len() {
+            return None;
+        }
+        let frame = &self.frames[frame_idx];
+        if slot_idx >= frame.local_variables.len() {
+            return None;
+        }
+        Some(frame.local_variables[slot_idx].0)
+    }
+
+}
+
 #[derive(Debug, Clone)]
 pub struct CallFrame {
     pub module_idx: usize,
@@ -426,6 +678,11 @@ pub enum OpCode {
 
     // ── Modules ──
     LOAD_MODULE = 0x2A,
+
+    // ── Async / Coroutine ──
+    YIELD = 0x2B,
+    ASYNC_CALL = 0x2C,
+    AWAIT = 0x2D,
 }
 
 impl TryFrom<u8> for OpCode {
@@ -489,10 +746,15 @@ impl TryFrom<u8> for OpCode {
             0x29 => Ok(OpCode::EXIT_FINALLY),
             // ── Modules ──
             0x2A => Ok(OpCode::LOAD_MODULE),
+            // ── Async / Coroutine ──
+            0x2B => Ok(OpCode::YIELD),
+            0x2C => Ok(OpCode::ASYNC_CALL),
+            0x2D => Ok(OpCode::AWAIT),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }
 }
+
 
 pub struct VM {
     /// All loaded modules. Index 0 is always the main (entry) module.
@@ -512,17 +774,20 @@ pub struct VM {
     /// the same module object.
     loaded_module_refs: std::collections::HashMap<String, usize>,
     pub native_functions: HashMap<String, fn(&mut Self, &[Value]) -> Result<Option<Value>, String>>,
+    /// Coroutine manager for yield/async.
+    pub coroutine_manager: CoroutineManager,
+    pub active_coroutine: u64,
 }
 
 impl VM {
-    pub fn make_closure(&mut self, module_idx: usize, function_address: usize, upvalues: Vec<usize>) -> Value {
-        Self::make_closure0(&mut self.heap, module_idx, function_address, upvalues)
+    pub fn make_closure(&mut self, module_idx: usize, func_idx: usize, upvalues: Vec<usize>) -> Value {
+        Self::make_closure0(&mut self.heap, module_idx, func_idx, upvalues)
     }
 
-    pub fn make_closure0(heap: &mut VMHeap, module_idx: usize, function_address: usize, upvalues: Vec<usize>) -> Value {
+    pub fn make_closure0(heap: &mut VMHeap, module_idx: usize, func_idx: usize, upvalues: Vec<usize>) -> Value {
         let closure_idx = heap.alloc_closure(Closure {
             module_idx,
-            function_address,
+            func_idx,
             upvalues,
         });
         Value::ClosureRef(closure_idx)
@@ -586,6 +851,8 @@ impl VM {
             loaded_modules: std::collections::HashMap::new(),
             loaded_module_refs: std::collections::HashMap::new(),
             native_functions: HashMap::new(),
+            coroutine_manager: CoroutineManager::new(),
+            active_coroutine: 0,
         };
         for (name, func) in crate::builtin::NATIVE_FUNCTIONS.iter() {
             vm.native_functions.insert(name.to_string(), *func);
@@ -598,25 +865,28 @@ impl VM {
     }
 
     pub fn run(&mut self) -> Result<i64, String> {
-        while !self.halted && !self.call_stack.is_empty() {
-            // Opportunistic tracing garbage collection between steps.
-            // Stack values and call-frame locals/closures are roots, so any
-            // object still referenced from them survives collection.
-            if self.heap.allocations_since_gc >= self.heap.gc_threshold {
-                self.collect_garbage();
-            }
-
-            if let Err(e) = self.step() {
-                self.capture_stack_trace();
-
-                // Check exception table for current function or parent functions
-                if !self.handle_exception(&e) {
-                    let error_with_trace = self.format_error_with_trace(&e);
-                    return Err(error_with_trace);
+        loop {
+            if !self.halted && !self.call_stack.is_empty() {
+                if self.heap.allocations_since_gc >= self.heap.gc_threshold {
+                    self.collect_garbage();
                 }
+                if let Err(e) = self.step() {
+                    self.capture_stack_trace();
+                    if !self.handle_exception(&e) {
+                        let error_with_trace = self.format_error_with_trace(&e);
+                        return Err(error_with_trace);
+                    }
+                }
+            } else if self.halted {
+                if self.coroutine_manager.has_runnable() {
+                    self.resume_next_coroutine(false);
+                    continue;
+                }
+                return Ok(self.exit_code);
+            } else {
+                return Ok(self.exit_code);
             }
         }
-        Ok(self.exit_code)
     }
 
     fn pop_frame(&mut self) {
@@ -919,7 +1189,7 @@ impl VM {
                 let func_idx = match closure_val {
                     Value::ClosureRef(idx) => {
                         let closure_obj = self.heap.get_closure(idx)?;
-                        (closure_obj.module_idx, closure_obj.function_address)
+                        (closure_obj.module_idx, closure_obj.func_idx)
                     }
                     Value::Integer(i) => (module_idx, i as usize),
                     _ => return Err(format!("CALL target must be closure or function index, got {:?}", closure_val)),
@@ -961,6 +1231,35 @@ impl VM {
                     }
                 }
 
+                // Async function: spawn as coroutine, push handle.
+                if fn_flags & crate::module::FUNC_ASYNC != 0 {
+                    let mut args = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        args.push((self.stack.pop()?, -1));
+                    }
+                    args.reverse();
+                    let co_id = self.coroutine_manager.next_id;
+                    self.coroutine_manager.next_id += 1;
+                    let co = Coroutine {
+                        id: co_id,
+                        call_stack: vec![CallFrame {
+                            module_idx: target_module_idx,
+                            func_index: target_func_idx,
+                            ip: 0,
+                            local_variables: args,
+                            closure: closure_val,
+                            function_name: fn_name,
+                        }],
+                        operand_stack: Vec::new(),
+                        completed: false,
+                        result: Value::Null,
+                    };
+                    self.coroutine_manager.coroutines.insert(co_id, co);
+                    self.coroutine_manager.run_queue.push_back(co_id);
+                    self.stack.push(Value::Integer(co_id as i64));
+                    return Ok(());
+                }
+
                 let mut args = Vec::with_capacity(num_args);
                 for _ in 0..num_args {
                     args.push((self.stack.pop()?, -1));
@@ -983,13 +1282,23 @@ impl VM {
                     self.stack.pop()?
                 };
                 if self.call_stack.len() <= 1 {
-                    // Returning from main: use the value as exit code.
-                    self.exit_code = match ret_val {
-                        Value::Integer(n) => n,
-                        Value::Bool(b) => if b { 1 } else { 0 },
-                        _ => 0,
-                    };
-                    self.halted = true;
+                    if self.active_coroutine == 0 {
+                        // Main coroutine: use the value as exit code.
+                        self.exit_code = match ret_val {
+                            Value::Integer(n) => n,
+                            Value::Bool(b) => if b { 1 } else { 0 },
+                            _ => 0,
+                        };
+                        self.halted = true;
+                    } else {
+                        // Sub-coroutine: save result and mark as completed.
+                        self.coroutine_manager.coroutines.entry(self.active_coroutine)
+                            .and_modify(|co| {
+                                co.completed = true;
+                                co.result = ret_val;
+                            });
+                        self.halted = true;
+                    }
                 } else {
                     self.pop_frame();
                     self.stack.push(ret_val);
@@ -1355,9 +1664,134 @@ impl VM {
                     _ => return Err(format!("OBJECT_KEYS target must be an object, got {:?}", obj)),
                 }
             }
+            OpCode::YIELD => {
+                // Save current state as a coroutine and re-enqueue.
+                self.save_yield_and_resume();
+            }
+            OpCode::ASYNC_CALL => {
+                self.exec_async_call()?;
+            }
+            OpCode::AWAIT => {
+                self.exec_await()?;
+            }
         }
 
         Ok(())
+    }
+
+    /// Save current state into a coroutine and resume next.
+    fn save_yield_and_resume(&mut self) {
+        let coroutine_id = self.active_coroutine;
+        // Take call_stack first so we can close upvalues on frames
+        // that will be moved into coroutine storage (HashMap may move entries).
+        let call_stack = std::mem::take(&mut self.call_stack);
+        let operand_stack = std::mem::take(&mut self.stack.data);
+        // Close all open upvalues — they point into the frames we just took.
+        for frame in &call_stack {
+            self.close_frame_upvalues(frame);
+        }
+        // Preserve completed/result from existing entry if any
+        let (completed, result) = self.coroutine_manager.coroutines.get(&coroutine_id)
+            .map(|co| (co.completed, co.result.clone()))
+            .unwrap_or((false, Value::Null));
+        let coroutine = Coroutine { id: coroutine_id, call_stack, operand_stack, completed, result };
+        self.coroutine_manager.coroutines.insert(coroutine_id, coroutine);
+        self.coroutine_manager.run_queue.push_back(coroutine_id);
+        self.resume_next_coroutine(false);
+    }
+
+    /// ASYNC_CALL: Like CALL but creates a new coroutine.
+    /// Stack: [args...] [func] -> [coroutine_id]
+    fn exec_async_call(&mut self) -> Result<(), String> {
+        let nargs = self.fetch_u32()? as usize;
+        let func_val = self.stack.pop()?;
+        // Collect args from stack in reverse
+        let mut args = Vec::new();
+        for _ in 0..nargs {
+            args.push((self.stack.pop()?, -1));
+        }
+        args.reverse();
+
+        let (target_module_idx, target_func_idx) = match func_val {
+            Value::ClosureRef(idx) => {
+                let closure_obj = self.heap.get_closure(idx)?;
+                (closure_obj.module_idx, closure_obj.func_idx)
+            }
+            _ => return Err("ASYNC_CALL target must be a closure".to_string()),
+        };
+
+        // Create new coroutine
+        let co_id = self.coroutine_manager.next_id;
+        self.coroutine_manager.next_id += 1;
+        let co = Coroutine {
+            id: co_id,
+            call_stack: vec![CallFrame {
+                module_idx: target_module_idx,
+                func_index: target_func_idx,
+                ip: 0,
+                local_variables: args,
+                closure: func_val,
+                function_name: String::new(),
+            }],
+            operand_stack: Vec::new(),
+            completed: false,
+            result: Value::Null,
+        };
+        self.coroutine_manager.coroutines.insert(co_id, co);
+        self.coroutine_manager.run_queue.push_back(co_id);
+        self.stack.push(Value::Integer(co_id as i64));
+        Ok(())
+    }
+
+    /// AWAIT: Wait for a coroutine to complete.
+    /// Stack: [coroutine_id] -> [result]
+    fn exec_await(&mut self) -> Result<(), String> {
+        let co_val = self.stack.pop()?;
+        let co_id = match co_val {
+            Value::Integer(id) if id > 0 => id as CoroutineId,
+            _ => return Err("AWAIT requires a coroutine handle (integer > 0)".to_string()),
+        };
+        if let Some(co) = self.coroutine_manager.coroutines.get(&co_id) {
+            if co.completed {
+                let result = co.result.clone();
+                self.coroutine_manager.coroutines.remove(&co_id);
+                self.stack.push(result);
+            } else {
+                // Still running — push handle back and yield.
+                // Rewind IP so AWAIT re-executes when resumed.
+                if let Some(frame) = self.call_stack.last_mut() {
+                    frame.ip -= 1; // step() already advanced past AWAIT opcode
+                }
+                self.stack.push(co_val);
+                self.save_yield_and_resume();
+            }
+        } else {
+            self.stack.push(Value::Null);
+        }
+        Ok(())
+    }
+
+    /// Resume the next coroutine in the run queue.
+    fn resume_next_coroutine(&mut self, halt_if_empty: bool) {
+        loop {
+            if let Some(next_id) = self.coroutine_manager.run_queue.pop_front() {
+                if let Some(coroutine) = self.coroutine_manager.coroutines.get_mut(&next_id) {
+                    if coroutine.completed {
+                        continue; // skip completed, try next
+                    }
+                    self.active_coroutine = next_id;
+                    self.call_stack = std::mem::take(&mut coroutine.call_stack);
+                    self.stack.data = std::mem::take(&mut coroutine.operand_stack);
+                    self.halted = false;
+                    return;
+                }
+            } else {
+                if halt_if_empty {
+                    self.halted = true;
+                }
+                return;
+            }
+        }
     }
 
     fn fetch_u32(&mut self) -> Result<u32, String> {

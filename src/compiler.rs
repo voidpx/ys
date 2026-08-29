@@ -17,7 +17,7 @@ pub enum Token {
     Ident(String),
     // Keywords
     Let, Const, If, Else, For, Continue, Break, Return, Fn, Try, Catch, Throw, Finally,
-    Import, Export, As,
+    Import, Export, As, Yield, Async, Await,
     // Operators
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq,
@@ -178,6 +178,8 @@ impl Lexer {
                         "fn" => Token::Fn, "null" => Token::Null,
                         "try" => Token::Try, "catch" => Token::Catch, "finally" => Token::Finally,
                         "import" => Token::Import, "export" => Token::Export, "throw" => Token::Throw,
+                        "yield" => Token::Yield,
+                        "async" => Token::Async, "await" => Token::Await,
                         "as" => Token::As,
                         "true" => Token::BoolLit(true), "false" => Token::BoolLit(false),
                         _ => Token::Ident(ident),
@@ -359,6 +361,7 @@ pub enum Expr {
     IndexAccess { object: Box<Expr>, index: Box<Expr> },
     ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>>, is_range: bool, end: Option<Box<Expr>> },
     ObjectComp { key: Box<Expr>, value: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
+    Await(Box<Expr>),
     // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
 }
 
@@ -389,7 +392,7 @@ pub enum Stmt {
     Break { line: usize },
     Continue { line: usize },
     ExprStmt { expr: Expr, line: usize },
-    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
+    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, is_async: bool },
     Import { names: Vec<String>, module: String, line: usize },
     ImportModule { path: String, alias: String, line: usize },
     Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
@@ -400,6 +403,7 @@ pub enum Stmt {
         line: usize,
     },
     Throw { expr: Expr, line: usize },
+    Yield { line: usize },
 }
 
 // ===== Parser =====
@@ -460,7 +464,17 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Vec<Stmt>, String> {
         match self.peek().clone() {
-            Token::Fn => Ok(vec![self.parse_fn_decl()?]),
+            Token::Fn => Ok(vec![self.parse_fn_decl(false)?]),
+            Token::Async => {
+                self.advance();
+                if *self.peek() == Token::Fn {
+                    Ok(vec![self.parse_fn_decl(true)?])
+                } else {
+                    let expr = self.parse_await_expr()?;
+                    self.skip_semi();
+                    Ok(vec![Stmt::ExprStmt { expr, line: self.line() }])
+                }
+            }
             Token::Export => Ok(vec![self.parse_export()?]),
             Token::Import => Ok(vec![self.parse_import()?]),
             Token::Let => self.parse_let(),
@@ -472,6 +486,12 @@ impl Parser {
             Token::Break => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break { line }]) }
             Token::Continue => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue { line }]) }
             Token::Throw => Ok(vec![self.parse_throw()?]),
+            Token::Yield => {
+                let line = self.line();
+                self.advance();
+                self.skip_semi();
+                Ok(vec![Stmt::Yield { line }])
+            }
             _ => Ok(vec![self.parse_assign_or_expr_stmt(true)?]),
         }
     }
@@ -484,7 +504,7 @@ impl Parser {
         Ok(Stmt::Throw { expr, line })
     }
 
-    fn parse_fn_decl(&mut self) -> Result<Stmt, String> {
+    fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, String> {
         let line = self.line();
         self.advance(); // consume fn
         let name = self.expect_ident()?;
@@ -499,7 +519,7 @@ impl Parser {
         }
         self.expect(&Token::RParen)?;
         let body = self.parse_block()?;
-        Ok(Stmt::FnDecl { name, params, body, line })
+        Ok(Stmt::FnDecl { name, params, body, line, is_async })
     }
 
     fn parse_export(&mut self) -> Result<Stmt, String> {
@@ -984,7 +1004,14 @@ impl Parser {
         Ok(left)
     }
 
+    fn parse_await_expr(&mut self) -> Result<Expr, String> {
+        self.advance(); // consume await
+        let expr = self.parse_unary()?;
+        Ok(Expr::Await(Box::new(expr)))
+    }
+
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        if *self.peek() == Token::Await { return self.parse_await_expr(); }
         match self.peek() {
             Token::Minus => {
                 self.advance();
@@ -1338,214 +1365,191 @@ struct FnCaptures {
     captures: Vec<String>,                  // ordered upvalue slots
 }
 
-/// Recursively collect all local variable/function declarations from statements.
-fn collect_locals(stmt: &Stmt, locals: &mut std::collections::HashSet<String>) {
+/// Scope-aware capture analysis.
+///
+/// The analyzer maintains a stack of lexical scopes (a set of names declared in
+/// each scope). A reference resolves to the innermost scope that declares it;
+/// if no scope declares it (and it isn't a builtin), it becomes a captured
+/// upvalue. This correctly handles shadowing — e.g. a `for i` loop variable does
+/// not shadow an outer `i` in code that appears after the loop.
+type ScopeSet = std::collections::HashSet<String>;
+
+/// Check whether `name` is declared in any active scope (innermost first).
+fn is_declared(scopes: &[ScopeSet], name: &str) -> bool {
+    scopes.iter().rev().any(|s| s.contains(name))
+}
+
+/// Record `name` as a captured free variable (unless it's a builtin or already recorded).
+fn record_capture(captures: &mut Vec<String>, name: &str) {
+    if !crate::builtin::NATIVE_FUNCTIONS.contains_key(name)
+        && !captures.iter().any(|c| c == name)
+    {
+        captures.push(name.to_string());
+    }
+}
+
+fn analyze_stmts(stmts: &[Stmt], scopes: &mut Vec<ScopeSet>, captures: &mut Vec<String>) {
+    for stmt in stmts {
+        analyze_stmt(stmt, scopes, captures);
+    }
+}
+
+fn analyze_stmt(stmt: &Stmt, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<String>) {
     match stmt {
         Stmt::Let { name, value, .. } | Stmt::Const { name, value, .. } => {
-            locals.insert(name.clone());
-            collect_locals_expr(value, locals);
+            // The initializer is evaluated before the binding exists.
+            analyze_expr(value, scopes, captures);
+            scopes.last_mut().unwrap().insert(name.clone());
         }
-        Stmt::FnDecl { name, .. } | Stmt::Export { name, .. } => {
-            locals.insert(name.clone());
-        }
-        Stmt::Try { catch_block, .. } => {
-            if let Some((var_name, _)) = catch_block {
-                locals.insert(var_name.clone());
-            }
-        }
-        Stmt::For { var, var2, .. } => {
-            if !var.is_empty() { locals.insert(var.clone()); }
-            if let Some(v2) = var2 { locals.insert(v2.clone()); }
-        }
-        _ => {}
-    }
-    // Recurse into child statements
-    match stmt {
-        Stmt::Let { value, .. } | Stmt::Const { value, .. } => {}
-        Stmt::If { condition, then_block, else_if_blocks, else_block, .. } => {
-            collect_locals_expr(condition, locals);
-            for s in then_block { collect_locals(s, locals); }
-            for (c, b) in else_if_blocks {
-                collect_locals_expr(c, locals);
-                for s in b { collect_locals(s, locals); }
-            }
-            if let Some(b) = else_block { for s in b { collect_locals(s, locals); } }
-        }
-        Stmt::For { start, end, body, .. } => {
-            collect_locals_expr(start, locals);
-            if let Some(e) = end { collect_locals_expr(e, locals); }
-            for s in body { collect_locals(s, locals); }
-        }
-        Stmt::Return { value: Some(e), .. } | Stmt::Throw { expr: e, .. } | Stmt::ExprStmt { expr: e, .. } => {
-            collect_locals_expr(e, locals);
-        }
-        Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
-            collect_locals_expr(value, locals);
-        }
-        Stmt::Try { try_block, catch_block, finally_block, .. } => {
-            for s in try_block { collect_locals(s, locals); }
-            if let Some((_, b)) = catch_block { for s in b { collect_locals(s, locals); } }
-            if let Some(b) = finally_block { for s in b { collect_locals(s, locals); } }
-        }
-        Stmt::FnDecl { body, .. } | Stmt::Export { body, .. } => {
-            // Don't recurse into nested functions — their locals are not ours.
-        }
-        _ => {}
-    }
-}
-
-fn collect_locals_expr(expr: &Expr, locals: &mut std::collections::HashSet<String>) {
-    match expr {
-        Expr::ListComp { var, var2, iterable, expr: inner, condition, .. } => {
-            locals.insert(var.clone());
-            if let Some(v2) = var2 { locals.insert(v2.clone()); }
-            collect_locals_expr(iterable, locals);
-            collect_locals_expr(inner, locals);
-            if let Some(cond) = condition {
-                collect_locals_expr(cond, locals);
-            }
-        }
-        Expr::ObjectComp { key, value, var, var2, iterable, condition } => {
-            locals.insert(var.clone());
-            if let Some(v2) = var2 { locals.insert(v2.clone()); }
-            collect_locals_expr(key, locals);
-            collect_locals_expr(value, locals);
-            collect_locals_expr(iterable, locals);
-            if let Some(cond) = condition {
-                collect_locals_expr(cond, locals);
-            }
-        }
-        Expr::Ternary { condition, then_branch, else_branch } => {
-            collect_locals_expr(condition, locals);
-            collect_locals_expr(then_branch, locals);
-            collect_locals_expr(else_branch, locals);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_locals_expr(left, locals);
-            collect_locals_expr(right, locals);
-        }
-        Expr::Unary { operand, .. } => collect_locals_expr(operand, locals),
-        Expr::Call { callee, args } => {
-            collect_locals_expr(callee, locals);
-            for a in args { collect_locals_expr(a, locals); }
-        }
-        Expr::ObjectLit(fields) => {
-            for (_, v) in fields { collect_locals_expr(v, locals); }
-        }
-        Expr::ArrayLit(elems) => {
-            for e in elems { collect_locals_expr(e, locals); }
-        }
-        Expr::Lambda { body, .. } => {
-            for s in body { collect_locals(s, locals); }
-        }
-        Expr::FieldAccess { object, .. } => collect_locals_expr(object, locals),
-        Expr::IndexAccess { object, index } => {
-            collect_locals_expr(object, locals);
-            collect_locals_expr(index, locals);
-        }
-        _ => {}
-    }
-}
-
-fn collect_refs_stmt(stmt: &Stmt, refs: &mut Vec<String>) {
-    match stmt {
-        Stmt::Let { value, .. } | Stmt::Const { value, .. } => collect_refs_expr(value, refs),
         Stmt::Assign { name, value, .. } => {
-            refs.push(name.clone());
-            collect_refs_expr(value, refs);
+            if !is_declared(scopes, name) {
+                record_capture(captures, name);
+            }
+            analyze_expr(value, scopes, captures);
         }
         Stmt::FieldAssign { object, value, .. } => {
-            collect_refs_expr(object, refs);
-            collect_refs_expr(value, refs);
+            analyze_expr(object, scopes, captures);
+            analyze_expr(value, scopes, captures);
         }
         Stmt::IndexAssign { object, index, value, .. } => {
-            collect_refs_expr(object, refs);
-            collect_refs_expr(index, refs);
-            collect_refs_expr(value, refs);
+            analyze_expr(object, scopes, captures);
+            analyze_expr(index, scopes, captures);
+            analyze_expr(value, scopes, captures);
         }
         Stmt::If { condition, then_block, else_if_blocks, else_block, .. } => {
-            collect_refs_expr(condition, refs);
-            for s in then_block { collect_refs_stmt(s, refs); }
+            analyze_expr(condition, scopes, captures);
+            scopes.push(ScopeSet::new());
+            analyze_stmts(then_block, scopes, captures);
+            scopes.pop();
             for (cond, block) in else_if_blocks {
-                collect_refs_expr(cond, refs);
-                for s in block { collect_refs_stmt(s, refs); }
+                analyze_expr(cond, scopes, captures);
+                scopes.push(ScopeSet::new());
+                analyze_stmts(block, scopes, captures);
+                scopes.pop();
             }
             if let Some(block) = else_block {
-                for s in block { collect_refs_stmt(s, refs); }
+                scopes.push(ScopeSet::new());
+                analyze_stmts(block, scopes, captures);
+                scopes.pop();
             }
         }
-        Stmt::For { var: _, var2: _, start, end, is_range: _, body, .. } => {
-            collect_refs_expr(start, refs);
-            if let Some(e) = end { collect_refs_expr(e, refs); }
-            for s in body { collect_refs_stmt(s, refs); }
+        Stmt::For { var, var2, start, end, body, .. } => {
+            analyze_expr(start, scopes, captures);
+            if let Some(e) = end { analyze_expr(e, scopes, captures); }
+            scopes.push(ScopeSet::new());
+            if !var.is_empty() { scopes.last_mut().unwrap().insert(var.clone()); }
+            if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
+            analyze_stmts(body, scopes, captures);
+            scopes.pop();
         }
-        Stmt::Return { value: Some(e), .. } => collect_refs_expr(e, refs),
-        Stmt::ExprStmt { expr: e, .. } | Stmt::Throw { expr: e, .. } => collect_refs_expr(e, refs),
+        Stmt::Return { value, .. } => {
+            if let Some(e) = value { analyze_expr(e, scopes, captures); }
+        }
+        Stmt::ExprStmt { expr, .. } => analyze_expr(expr, scopes, captures),
+        Stmt::FnDecl { name, params, body, .. } => {
+            scopes.last_mut().unwrap().insert(name.clone());
+            let child = analyze_fn(params, body);
+            for cap in &child.captures {
+                if !is_declared(scopes, cap) {
+                    record_capture(captures, cap);
+                }
+            }
+        }
+        Stmt::Import { names, .. } => {
+            for n in names { scopes.last_mut().unwrap().insert(n.clone()); }
+        }
+        Stmt::ImportModule { alias, .. } => {
+            if !alias.is_empty() { scopes.last_mut().unwrap().insert(alias.clone()); }
+        }
+        Stmt::Export { name, params, body, .. } => {
+            scopes.last_mut().unwrap().insert(name.clone());
+            let child = analyze_fn(params, body);
+            for cap in &child.captures {
+                if !is_declared(scopes, cap) {
+                    record_capture(captures, cap);
+                }
+            }
+        }
         Stmt::Try { try_block, catch_block, finally_block, .. } => {
-            for s in try_block { collect_refs_stmt(s, refs); }
-            if let Some((_, block)) = catch_block {
-                for s in block { collect_refs_stmt(s, refs); }
+            scopes.push(ScopeSet::new());
+            analyze_stmts(try_block, scopes, captures);
+            scopes.pop();
+            if let Some((var, block)) = catch_block {
+                scopes.push(ScopeSet::new());
+                scopes.last_mut().unwrap().insert(var.clone());
+                analyze_stmts(block, scopes, captures);
+                scopes.pop();
             }
             if let Some(block) = finally_block {
-                for s in block { collect_refs_stmt(s, refs); }
+                scopes.push(ScopeSet::new());
+                analyze_stmts(block, scopes, captures);
+                scopes.pop();
             }
         }
-        Stmt::Import { .. } => {} // import has no expressions to collect
-        Stmt::ImportModule { .. } => {}
-        Stmt::Export { params: _, body, .. } => {
-            for s in body { collect_refs_stmt(s, refs); }
-        }
-        Stmt::FnDecl { params: _, body, .. } => {
-            for s in body { collect_refs_stmt(s, refs); }
-        }
-        _ => {}
+        Stmt::Throw { expr, .. } => analyze_expr(expr, scopes, captures),
+        Stmt::Yield { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
 
-fn collect_refs_expr(expr: &Expr, refs: &mut Vec<String>) {
+fn analyze_expr(expr: &Expr, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<String>) {
     match expr {
-        Expr::Ident(name) => refs.push(name.clone()),
-        Expr::Binary { left, right, .. } => {
-            collect_refs_expr(left, refs);
-            collect_refs_expr(right, refs);
-        }
-        Expr::Unary { operand, .. } => collect_refs_expr(operand, refs),
-        Expr::Call { callee, args } => {
-            collect_refs_expr(callee, refs);
-            for a in args { collect_refs_expr(a, refs); }
-        }
-        Expr::ObjectLit(fields) => {
-            for (_, v) in fields { collect_refs_expr(v, refs); }
-        }
-        Expr::ArrayLit(elems) => {
-            for e in elems { collect_refs_expr(e, refs); }
-        }
-        Expr::Lambda { params: _, body } => {
-            for s in body { collect_refs_stmt(s, refs); }
-        }
-        Expr::FieldAccess { object, .. } => collect_refs_expr(object, refs),
-        Expr::IndexAccess { object, index } => {
-            collect_refs_expr(object, refs);
-            collect_refs_expr(index, refs);
-        }
-        Expr::Ternary { condition, then_branch, else_branch } => {
-            collect_refs_expr(condition, refs);
-            collect_refs_expr(then_branch, refs);
-            collect_refs_expr(else_branch, refs);
-        }
-        Expr::ListComp { expr: inner, var: _, var2: _, iterable, condition, .. } => {
-            collect_refs_expr(inner, refs);
-            collect_refs_expr(iterable, refs);
-            if let Some(cond) = condition {
-                collect_refs_expr(cond, refs);
+        Expr::Ident(name) => {
+            if !is_declared(scopes, name) {
+                record_capture(captures, name);
             }
         }
-        Expr::ObjectComp { key, value, var: _, var2: _, iterable, condition } => {
-            collect_refs_expr(key, refs);
-            collect_refs_expr(value, refs);
-            collect_refs_expr(iterable, refs);
-            if let Some(cond) = condition {
-                collect_refs_expr(cond, refs);
+        Expr::Binary { left, right, .. } => {
+            analyze_expr(left, scopes, captures);
+            analyze_expr(right, scopes, captures);
+        }
+        Expr::Unary { operand, .. } => analyze_expr(operand, scopes, captures),
+        Expr::Await(expr) => analyze_expr(expr, scopes, captures),
+        Expr::Call { callee, args } => {
+            analyze_expr(callee, scopes, captures);
+            for a in args { analyze_expr(a, scopes, captures); }
+        }
+        Expr::ObjectLit(fields) => {
+            for (_, v) in fields { analyze_expr(v, scopes, captures); }
+        }
+        Expr::ArrayLit(elems) => {
+            for e in elems { analyze_expr(e, scopes, captures); }
+        }
+        Expr::FieldAccess { object, .. } => analyze_expr(object, scopes, captures),
+        Expr::IndexAccess { object, index } => {
+            analyze_expr(object, scopes, captures);
+            analyze_expr(index, scopes, captures);
+        }
+        Expr::Ternary { condition, then_branch, else_branch } => {
+            analyze_expr(condition, scopes, captures);
+            analyze_expr(then_branch, scopes, captures);
+            analyze_expr(else_branch, scopes, captures);
+        }
+        Expr::ListComp { expr: inner, var, var2, iterable, condition, end, .. } => {
+            analyze_expr(iterable, scopes, captures);
+            if let Some(e) = end { analyze_expr(e, scopes, captures); }
+            if let Some(cond) = condition { analyze_expr(cond, scopes, captures); }
+            scopes.push(ScopeSet::new());
+            scopes.last_mut().unwrap().insert(var.clone());
+            if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
+            analyze_expr(inner, scopes, captures);
+            scopes.pop();
+        }
+        Expr::ObjectComp { key, value, var, var2, iterable, condition } => {
+            analyze_expr(iterable, scopes, captures);
+            if let Some(cond) = condition { analyze_expr(cond, scopes, captures); }
+            scopes.push(ScopeSet::new());
+            scopes.last_mut().unwrap().insert(var.clone());
+            if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
+            analyze_expr(key, scopes, captures);
+            analyze_expr(value, scopes, captures);
+            scopes.pop();
+        }
+        Expr::Lambda { params, body } => {
+            let child = analyze_fn(params, body);
+            for cap in &child.captures {
+                if !is_declared(scopes, cap) {
+                    record_capture(captures, cap);
+                }
             }
         }
         _ => {}
@@ -1555,52 +1559,9 @@ fn collect_refs_expr(expr: &Expr, refs: &mut Vec<String>) {
 /// Compute the ordered capture list for a function body.
 /// `params` are the formal parameters (already excluded).
 fn analyze_fn(params: &[String], body: &[Stmt]) -> FnCaptures {
-    let param_set: std::collections::HashSet<String> = params.iter().cloned().collect();
-    let mut local_set: std::collections::HashSet<String> = param_set.clone();
-
-    let mut nested: Vec<(String, FnCaptures)> = Vec::new();
-    let mut own_refs: Vec<String> = Vec::new();
-
-    // Collect ALL local declarations (including those in nested blocks).
-    for stmt in body {
-        collect_locals(stmt, &mut local_set);
-    }
-
-    // Now collect refs and handle nested functions.
-    for stmt in body {
-        if let Stmt::FnDecl { name: fn_name, params: fn_params, body: fn_body, .. }
-             | Stmt::Export { name: fn_name, params: fn_params, body: fn_body, .. } = stmt
-        {
-            let child = analyze_fn(fn_params, fn_body);
-            nested.push((fn_name.clone(), child));
-        } else {
-            collect_refs_stmt(stmt, &mut own_refs);
-        }
-    }
-
-    // Direct captures: own_refs that are NOT locals, params, or builtins.
+    let mut scopes: Vec<ScopeSet> = vec![params.iter().cloned().collect()];
     let mut captures: Vec<String> = Vec::new();
-    for r in &own_refs {
-        if !local_set.contains(r)
-            && !captures.contains(r)
-            && !crate::builtin::NATIVE_FUNCTIONS.contains_key(r.as_str())
-        {
-            captures.push(r.clone());
-        }
-    }
-
-    // Cascade: child captures that aren't our locals or builtins.
-    for (_, child) in &nested {
-        for cap in &child.captures {
-            if !local_set.contains(cap)
-                && !captures.contains(cap)
-                && !crate::builtin::NATIVE_FUNCTIONS.contains_key(cap.as_str())
-            {
-                captures.push(cap.clone());
-            }
-        }
-    }
-
+    analyze_stmts(body, &mut scopes, &mut captures);
     FnCaptures { captures }
 }
 
@@ -1618,6 +1579,8 @@ struct CodeGen<'a> {
     // per-function state
     bc: ByteCodeBuilder,
     in_main: bool,
+    /// Whether we are inside an async function body.
+    in_async_fn: bool,
     /// (position in bytecode where u32 offset lives, label name)
     patches: Vec<(usize, String)>,
     /// label name -> bytecode offset
@@ -1637,6 +1600,7 @@ impl<'a> CodeGen<'a> {
             scope_path: vec!["main".to_string()],
             bc: ByteCodeBuilder::new(),
             in_main: false,
+            in_async_fn: false,
             patches: Vec::new(),
             labels: std::collections::HashMap::new(),
             exn_entries: Vec::new(),
@@ -1703,6 +1667,7 @@ impl<'a> CodeGen<'a> {
     fn reset_for_function(&mut self, is_main: bool) {
         self.bc = ByteCodeBuilder::new();
         self.in_main = is_main;
+        self.in_async_fn = false;
         self.patches.clear();
         self.labels.clear();
         self.exn_entries.clear();
@@ -1734,17 +1699,26 @@ impl<'a> CodeGen<'a> {
     /// `scope_prefix`: path components joined with `_`, e.g. `"main"` or `"main_foo"`.
     fn collect_fns_scoped<'b>(
         stmts: &'b [Stmt], scope_prefix: &str,
-    ) -> Vec<(String, &'b [String], &'b [Stmt])> {
+    ) -> Vec<(String, &'b [String], &'b [Stmt], bool)> {
         let mut out = Vec::new();
         for stmt in stmts {
             match stmt {
-                Stmt::FnDecl { name, params, body, .. } | Stmt::Export { name, params, body, .. } => {
+                Stmt::FnDecl { name, params, body, is_async, .. } => {
                     let full_name = if scope_prefix.is_empty() {
                         name.clone()
                     } else {
                         format!("{}_{}", scope_prefix, name)
                     };
-                    out.push((full_name.clone(), params.as_slice(), body.as_slice()));
+                    out.push((full_name.clone(), params.as_slice(), body.as_slice(), *is_async));
+                    out.extend(Self::collect_fns_scoped(body, &full_name));
+                }
+                Stmt::Export { name, params, body, .. } => {
+                    let full_name = if scope_prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}_{}", scope_prefix, name)
+                    };
+                    out.push((full_name.clone(), params.as_slice(), body.as_slice(), false));
                     out.extend(Self::collect_fns_scoped(body, &full_name));
                 }
                 _ => {}
@@ -1760,7 +1734,7 @@ impl<'a> CodeGen<'a> {
         // 2. Compute capture analysis (keyed by scoped full name).
         let mut analyses: std::collections::HashMap<String, FnCaptures> = all_fns_scoped
             .iter()
-            .map(|(scoped_name, params, body)| {
+            .map(|(scoped_name, params, body, _is_async)| {
                 (scoped_name.clone(), analyze_fn(params, body))
             })
             .collect();
@@ -1768,12 +1742,15 @@ impl<'a> CodeGen<'a> {
 
         // 3. Pre-register main + all user functions in ModuleBuilder (use scoped names).
         self.mb.add_function("main", 0);
-        for (scoped_name, _params, _body) in &all_fns_scoped {
+        for (scoped_name, _params, _body, is_async) in &all_fns_scoped {
             let a = analyses
                 .get(scoped_name.as_str())
                 .map(|a| a.captures.len() as u32)
                 .unwrap_or(0);
-            self.mb.get_or_add_function(scoped_name, a);
+            let idx = self.mb.get_or_add_function(scoped_name, a);
+            if *is_async {
+                self.mb.set_function_flags(idx, crate::module::FUNC_ASYNC);
+            }
         }
 
         // 4. Compile main
@@ -1803,18 +1780,20 @@ impl<'a> CodeGen<'a> {
         );
 
         // 5. Compile each user function
-        for (scoped_name, params, body) in &all_fns_scoped {
+        for (scoped_name, params, body, is_async) in &all_fns_scoped {
             let a = analyses
                 .remove(scoped_name.as_str())
                 .unwrap_or_else(|| FnCaptures { captures: vec![] });
-            self.compile_fn_def(scoped_name, params, body, &a)?;
+            self.compile_fn_def(scoped_name, params, body, &a, *is_async)?;
         }
+        // in_async_fn already reset by next reset_for_function call
 
         Ok(())
     }
 
     fn compile_fn_def(
         &mut self, scoped_name: &str, params: &[String], body: &[Stmt], a: &FnCaptures,
+        is_async: bool,
     ) -> Result<(), String> {
         // Push the scoped name onto the scope path for nested function compilation.
         let saved_path = self.scope_path.clone();
@@ -1823,6 +1802,7 @@ impl<'a> CodeGen<'a> {
         self.scope_path = scoped_name.split('_').map(|s| s.to_string()).collect();
 
         self.reset_for_function(false);
+        self.in_async_fn = is_async;
 
         let mut fs = Scope::with_params(params);
         fs.captures = a.captures.clone();
@@ -1865,7 +1845,7 @@ impl<'a> CodeGen<'a> {
         Ok(())
     }
 
-    fn gen_stmt(&mut self, stmt: &Stmt, mut scope: &mut Scope) -> Result<(), String> {
+    fn gen_stmt(&mut self, stmt: &Stmt, scope: &mut Scope) -> Result<(), String> {
         // Extract source line for debugging
         let stmt_line = match stmt {
             Stmt::Let { line, .. } => *line,
@@ -1885,6 +1865,7 @@ impl<'a> CodeGen<'a> {
             Stmt::Export { line, .. } => *line,
             Stmt::Try { line, .. } => *line,
             Stmt::Throw { line, .. } => *line,
+            Stmt::Yield { line } => *line,
         };
         self.bc.mark_line(stmt_line as u32);
         match stmt {
@@ -2372,6 +2353,12 @@ impl<'a> CodeGen<'a> {
 
                 self.try_depth -= 1;
             }
+            Stmt::Yield { .. } => {
+                if !self.in_async_fn {
+                    return Err("'yield' can only be used inside an async function".to_string());
+                }
+                self.bc.yield_();
+            }
             Stmt::Throw { expr, .. } => {
                 self.gen_expr(expr, scope)?;
                 self.bc.throw();
@@ -2382,7 +2369,7 @@ impl<'a> CodeGen<'a> {
 
     // ---- Expression emission ----
 
-    fn gen_expr(&mut self, expr: &Expr, mut scope: &mut Scope) -> Result<(), String> {
+    fn gen_expr(&mut self, expr: &Expr, scope: &mut Scope) -> Result<(), String> {
         match expr {
             Expr::IntLit(n) => { self.emit_const(Constant::Integer(*n)); }
             Expr::FloatLit(f) => { self.emit_const(Constant::Float(*f)); }
@@ -2552,6 +2539,10 @@ impl<'a> CodeGen<'a> {
                     self.gen_expr(callee, scope)?;
                     self.bc.call(args.len() as u32);
                 }
+            }
+            Expr::Await(expr) => {
+                self.gen_expr(expr, scope)?;
+                self.bc.await_();
             }
             Expr::ObjectLit(fields) => {
                 self.bc.new_obj();
@@ -3062,33 +3053,33 @@ impl<'a> CodeGen<'a> {
 }
 
 
-fn escape_string(s: &str) -> String {
-    let mut r = String::new();
-    for c in s.chars() {
-        match c {
-            '\n' => r.push_str("\\n"),
-            '\r' => r.push_str("\\r"),
-            '\t' => r.push_str("\\t"),
-            '\\' => r.push_str("\\\\"),
-            '"' => r.push_str("\\\""),
-            '\'' => r.push_str("\\'"),
-            c => r.push(c),
-        }
-    }
-    r
-}
+// fn escape_string(s: &str) -> String {
+//     let mut r = String::new();
+//     for c in s.chars() {
+//         match c {
+//             '\n' => r.push_str("\\n"),
+//             '\r' => r.push_str("\\r"),
+//             '\t' => r.push_str("\\t"),
+//             '\\' => r.push_str("\\\\"),
+//             '"' => r.push_str("\\\""),
+//             '\'' => r.push_str("\\'"),
+//             c => r.push(c),
+//         }
+//     }
+//     r
+// }
 
-fn escape_char(c: char) -> String {
-    match c {
-        '\n' => "\\n".to_string(),
-        '\r' => "\\r".to_string(),
-        '\t' => "\\t".to_string(),
-        '\\' => "\\\\".to_string(),
-        '\'' => "\\'".to_string(),
-        '"' => "\\\"".to_string(),
-        c => c.to_string(),
-    }
-}
+// fn escape_char(c: char) -> String {
+//     match c {
+//         '\n' => "\\n".to_string(),
+//         '\r' => "\\r".to_string(),
+//         '\t' => "\\t".to_string(),
+//         '\\' => "\\\\".to_string(),
+//         '\'' => "\\'".to_string(),
+//         '"' => "\\\"".to_string(),
+//         c => c.to_string(),
+//     }
+// }
 
 // ===== Public API =====
 

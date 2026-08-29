@@ -70,6 +70,9 @@ impl ByteCodeBuilder {
     pub fn shl(&mut self)       { self.emit_u8(OpCode::SHL as u8); }
     pub fn shr(&mut self)       { self.emit_u8(OpCode::SHR as u8); }
     pub fn throw(&mut self)     { self.emit_u8(OpCode::THROW as u8); }
+    pub fn yield_(&mut self)    { self.emit_u8(OpCode::YIELD as u8); }
+    pub fn async_call(&mut self, nargs: u32) { self.emit_u8(OpCode::ASYNC_CALL as u8); self.emit_u32(nargs); }
+    pub fn await_(&mut self)   { self.emit_u8(OpCode::AWAIT as u8); }
 
     pub fn halt(&mut self, code: u8) {
         self.emit_u8(OpCode::HALT as u8);
@@ -218,6 +221,11 @@ impl ModuleBuilder {
         } else {
             self.add_function(name, num_upvalues)
         }
+    }
+
+    /// Set function flags (e.g. FUNC_ASYNC).
+    pub fn set_function_flags(&mut self, idx: usize, flags: u8) {
+        self.module.functions[idx].flags |= flags;
     }
 
     /// Finish a function with full metadata: bytecode + exception table.
@@ -745,7 +753,7 @@ fn linearize(
 fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<u32, String> {
     let size = match name {
         "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
-        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "throw" => {
+        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "throw" | "yield" => {
             if !args.is_empty() {
                 return Err(format!("'{}' expects no arguments, got {} on line {}", name, args.len(), line_num));
             }
@@ -845,6 +853,7 @@ fn assemble_instruction(
         "shl" => bytecode.push(OpCode::SHL as u8),
         "shr" => bytecode.push(OpCode::SHR as u8),
         "throw" => bytecode.push(OpCode::THROW as u8),
+        "yield" => bytecode.push(OpCode::YIELD as u8),
         "halt" => {
             bytecode.push(OpCode::HALT as u8);
             if args.is_empty() {

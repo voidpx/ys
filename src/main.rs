@@ -4,6 +4,7 @@ mod compiler;
 mod module;
 mod builtin;
 
+
 use std::env;
 use std::fs;
 use std::process;
@@ -338,6 +339,7 @@ fn run_repl(debug: bool) {
         "let", "const", "fn", "if", "else", "for", "return",
         "break", "continue", "try", "catch", "finally", "throw",
         "import", "export", "in", "true", "false", "null",
+        "async", "await", "yield", "as",
     ];
 
     struct YsHelper {
@@ -537,7 +539,8 @@ fn run_repl(debug: bool) {
                 // Classify the input.
                 let is_decl = input.starts_with("let ")
                     || input.starts_with("const ") || input.starts_with("fn ")
-                    || input.starts_with("import ") || input.starts_with("export ");
+                    || input.starts_with("async ") || input.starts_with("import ")
+                    || input.starts_with("export ");
 
                 // Detect if the input contains a top-level assignment `=` (not ==, !=, <=, etc.)
                 let is_assign = has_assign(&input);
@@ -546,7 +549,8 @@ fn run_repl(debug: bool) {
                     || is_assign
                     || input.starts_with("if ") || input.starts_with("for ")
                     || input.starts_with("return ") || input.starts_with("try ")
-                    || input.starts_with("throw ") || input.ends_with(';')
+                    || input.starts_with("throw ") || input.starts_with("await ")
+                    || input.ends_with(';')
                     || input.ends_with('}');
                 // Bare function calls like `foo(args)` and `print(...)` are
                 // compiled as statements — the function itself produces output.
@@ -743,7 +747,7 @@ fn print_vm_dump(vm: &vm::VM) {
                 active_count += 1;
             }
             vm::HeapObject::Closure(closure) => {
-                println!("  Heap[{}] Closure: func_addr=0x{:x}, captures={}", idx, closure.function_address, closure.upvalues.len());
+                println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
                 active_count += 1;
             }
             _ => {

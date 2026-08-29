@@ -74,6 +74,7 @@ impl ExceptionTable {
 pub const FUNC_NATIVE: u8   = 0x01; // Built-in native function (no bytecode)
 pub const FUNC_EXPORTED: u8 = 0x02; // Exported from this module
 pub const FUNC_IMPORTED: u8 = 0x04; // Imported from another module
+pub const FUNC_ASYNC: u8   = 0x08; // Async function (can use await/yield)
 
 /// Maps a bytecode offset to a source line number (1-based).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,6 +122,7 @@ impl Function {
     pub fn is_native(&self) -> bool   { self.flags & FUNC_NATIVE != 0 }
     pub fn is_exported(&self) -> bool { self.flags & FUNC_EXPORTED != 0 }
     pub fn is_imported(&self) -> bool { self.flags & FUNC_IMPORTED != 0 }
+    pub fn is_async(&self) -> bool    { self.flags & FUNC_ASYNC != 0 }
 }
 
 #[derive(Debug, Clone, PartialEq)]
