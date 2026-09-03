@@ -3,26 +3,81 @@ mod assembler;
 mod compiler;
 mod module;
 mod builtin;
+mod disassembler;
 
 
-use std::env;
-use std::fs;
-use std::process;
 use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+
+use clap::{Parser, Subcommand};
 
 use module::Module;
 
-fn print_usage() {
-    println!("Usage:");
-    println!("  ys <source-file> [--debug]                    Compile and run a YS source file");
-    println!("  ys repl [--debug]                              Start interactive REPL");
-    println!("  ys compile <src-file>                          Compile YS source to assembly");
-    println!("  ys assemble <src-file> <dest-file> [--debug]   Assemble into bytecode");
-    println!("  ys run <bin-file> [--debug]                    Run compiled bytecode");
-    println!("  ys run-asm <src-file> [--debug]                Assemble and run assembly");
-    println!("  ys run-ys <src-file> [--debug]                 Compile, assemble, and run YS source");
-    println!("\nFlags:");
-    println!("  --debug   Enable verbose instruction tracing and GC prints");
+/// YS scripting language interpreter and toolchain.
+#[derive(Parser)]
+#[command(
+    name = "ys",
+    version,
+    about = "YS scripting language interpreter and toolchain",
+    propagate_version = true
+)]
+struct Cli {
+    /// Enable verbose instruction tracing and GC prints.
+    #[arg(short, long, global = true)]
+    debug: bool,
+
+    /// YS source (.ys) or bytecode (.ybc) file to compile and run (default action).
+    #[arg(value_name = "FILE")]
+    file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the interactive REPL.
+    Repl,
+
+    /// Compile a YS source file to textual assembly.
+    Compile {
+        /// Path to the YS source file (.ys).
+        file: PathBuf,
+    },
+
+    /// Assemble a textual assembly file into bytecode (.ybc).
+    Assemble {
+        /// Path to the textual assembly file (.asm).
+        src: PathBuf,
+        /// Destination path for the compiled bytecode.
+        dest: PathBuf,
+    },
+
+    /// Run pre-compiled bytecode (.ybc).
+    Run {
+        /// Path to the bytecode file (.ybc).
+        file: PathBuf,
+    },
+
+    /// Assemble a textual assembly file and run it.
+    RunAsm {
+        /// Path to the textual assembly file (.asm).
+        file: PathBuf,
+    },
+
+    /// Compile, assemble, and run a YS source file.
+    RunYs {
+        /// Path to the YS source file (.ys).
+        file: PathBuf,
+    },
+
+    /// Disassemble a compiled bytecode file (.ybc) into readable assembly.
+    Disasm {
+        /// Path to the bytecode file (.ybc).
+        file: PathBuf,
+    },
 }
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
@@ -201,30 +256,23 @@ fn compile_module_file(
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        run_repl(false);
-        return;
-    }
+    let cli = Cli::parse();
+    let debug = cli.debug;
 
-    let cmd = &args[1];
-    let mut debug = false;
-    for arg in &args {
-        if arg == "--debug" {
-            debug = true;
+    match &cli.command {
+        None => {
+            // No subcommand given: a FILE positional means compile & run it,
+            // otherwise fall back to the interactive REPL.
+            match &cli.file {
+                Some(file) => run_ys_file(&file.to_string_lossy(), debug),
+                None => run_repl(debug),
+            }
         }
-    }
-
-    match cmd.as_str() {
-        "repl" => {
+        Some(Command::Repl) => {
             run_repl(debug);
         }
-        "compile" => {
-            if args.len() < 3 {
-                print_usage();
-                process::exit(1);
-            }
-            match compiler::compile_file(&args[2]) {
+        Some(Command::Compile { file }) => {
+            match compiler::compile_file(&file.to_string_lossy()) {
                 Ok(_) => {
                     //println!("{}", assembly);
                 }
@@ -234,16 +282,12 @@ fn main() {
                 }
             }
         }
-        "assemble" => {
-            if args.len() < 4 {
-                print_usage();
-                process::exit(1);
-            }
-            let src = &args[2];
-            let dest = &args[3];
-            
+        Some(Command::Assemble { src, dest }) => {
+            let src = src.to_string_lossy();
+            let dest = dest.to_string_lossy();
+
             println!("Reading assembly from: {}", src);
-            let source = match fs::read_to_string(src) {
+            let source = match fs::read_to_string(src.as_ref()) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("Error reading source file '{}': {}", src, e);
@@ -254,7 +298,7 @@ fn main() {
             println!("Assembling...");
             match assembler::assemble(&source) {
                 Ok(bytecode) => {
-                    if let Err(e) = fs::write(dest, &bytecode) {
+                    if let Err(e) = fs::write(dest.as_ref(), &bytecode) {
                         eprintln!("Error writing bytecode to '{}': {}", dest, e);
                         process::exit(1);
                     }
@@ -266,36 +310,28 @@ fn main() {
                 }
             }
         }
-        "run" => {
-            if args.len() < 3 {
-                print_usage();
-                process::exit(1);
-            }
-            let bin = &args[2];
-            println!("Loading bytecode from: {}", bin);
-            let bytecode = match fs::read(bin) {
+        Some(Command::Run { file }) => {
+            let file = file.to_string_lossy();
+            println!("Loading bytecode from: {}", file);
+            let bytecode = match fs::read(file.as_ref()) {
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!("Error reading binary file '{}': {}", bin, e);
+                    eprintln!("Error reading binary file '{}': {}", file, e);
                     process::exit(1);
                 }
             };
 
             execute_bytecode(bytecode, debug);
         }
-        "run-asm" => {
-            if args.len() < 3 {
-                print_usage();
-                process::exit(1);
-            }
-            let src = &args[2];
-            println!("Reading assembly from: {}", src);
-            let source = match fs::read_to_string(src) {
+        Some(Command::RunAsm { file }) => {
+            let file = file.to_string_lossy();
+            println!("Reading assembly from: {}", file);
+            let source = match fs::read_to_string(file.as_ref()) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("Error reading source file '{}': {}", src, e);
+                    eprintln!("Error reading source file '{}': {}", file, e);
                     process::exit(1);
-               } 
+                }
             };
 
             println!("Assembling...");
@@ -309,16 +345,25 @@ fn main() {
 
             execute_bytecode(bytecode, debug);
         }
-        "run-ys" => {
-            if args.len() < 3 {
-                print_usage();
-                process::exit(1);
-            }
-            run_ys_file(&args[2], debug);
+        Some(Command::RunYs { file }) => {
+            run_ys_file(&file.to_string_lossy(), debug);
         }
-        _ => {
-            // Default: treat as a YS source file to compile and run
-            run_ys_file(cmd, debug);
+        Some(Command::Disasm { file }) => {
+            let file = file.to_string_lossy();
+            let bytecode = match fs::read(file.as_ref()) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Error reading bytecode file '{}': {}", file, e);
+                    process::exit(1);
+                }
+            };
+            match disassembler::disassemble(&bytecode) {
+                Ok(text) => print!("{}", text),
+                Err(e) => {
+                    eprintln!("Disassembly Error: {}", e);
+                    process::exit(1);
+                }
+            }
         }
     }
 }

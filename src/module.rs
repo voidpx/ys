@@ -1,3 +1,5 @@
+
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     Null,
@@ -156,6 +158,14 @@ impl Module {
         self.functions.len() - 1
     }
 
+    pub fn get_constant(&self, idx: usize) -> Option<&Constant> {
+        self.constants.get(idx)
+    }
+
+    pub fn get_function(&self, idx: usize) -> Option<&Function> {
+        self.functions.get(idx)
+    }
+
     /// Serialize module to binary bytecode format
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -205,9 +215,9 @@ impl Module {
         buf.extend_from_slice(&num_funcs.to_le_bytes());
         for f in &self.functions {
             write_string(&mut buf, &f.name);
+            buf.push(f.flags);
             buf.extend_from_slice(&f.num_args.to_le_bytes());
             buf.extend_from_slice(&f.num_upvalues.to_le_bytes());
-            buf.push(f.flags);
 
             // Instructions
             let inst_len = f.instructions.len() as u32;
@@ -316,9 +326,9 @@ impl Module {
         let mut functions = Vec::with_capacity(num_funcs as usize);
         for _ in 0..num_funcs {
             let func_name = read_string(bytes, &mut cursor)?;
+            let flags = read_byte(bytes, &mut cursor)?;
             let num_args = read_u32(bytes, &mut cursor)?;
             let num_upvalues = read_u32(bytes, &mut cursor)?;
-            let flags = read_byte(bytes, &mut cursor)?;
 
             let inst_len = read_u32(bytes, &mut cursor)? as usize;
             if cursor + inst_len > bytes.len() {
