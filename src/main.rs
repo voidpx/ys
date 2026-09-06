@@ -20,7 +20,7 @@ use module::Module;
 #[command(
     name = "ys",
     version,
-    about = "YS scripting language interpreter and toolchain",
+    about = "Y scripting language interpreter and toolchain",
     propagate_version = true
 )]
 struct Cli {

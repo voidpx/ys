@@ -92,12 +92,14 @@ pub fn format_module(module: &Module) -> String {
         }
 
         // Exception table
-        if !func.exception_table.entries.is_empty() {
-            let _ = writeln!(
-                out,
-                "\n;   exception table ({} entries):",
-                func.exception_table.entries.len()
-            );
+        let _ = writeln!(
+            out,
+            "\n;   exception table ({} entries):",
+            func.exception_table.entries.len()
+        );
+        if func.exception_table.entries.is_empty() {
+            let _ = writeln!(out, ";     (none)");
+        } else {
             for (i, e) in func.exception_table.entries.iter().enumerate() {
                 let catch = e
                     .catch_ip
@@ -585,6 +587,56 @@ mod tests {
         assert!(text.contains("jmp 0x"), "missing jump");
         assert!(text.contains("halt"), "missing halt");
         assert!(text.contains("Integer 42"), "missing constant pool entry");
+        // Exception table is always printed, even when empty.
+        assert!(
+            text.contains("exception table (0 entries):"),
+            "empty exception table header missing"
+        );
+        assert!(
+            text.contains(";     (none)"),
+            "empty exception table placeholder missing"
+        );
+    }
+
+    /// Exception table entries must be rendered for functions that have them.
+    #[test]
+    fn test_disassemble_exception_table() {
+        let asm = "
+            .fn main
+                .try
+                    const 42
+                    throw
+                .endtry
+                .catch
+                    pop
+                    halt 1
+                .endcatch
+                .finally
+                    pop
+                .endfinally
+                halt 0
+            .endfn
+        ";
+        let bytes = crate::assembler::assemble(asm).unwrap();
+        let text = disassemble(&bytes).unwrap();
+
+        assert!(
+            text.contains("exception table (1 entries):"),
+            "exception table header missing"
+        );
+        assert!(
+            text.contains("try 0x0000"),
+            "try range not shown"
+        );
+        assert!(
+            text.contains("catch: 0x"),
+            "catch handler address not shown"
+        );
+        assert!(
+            text.contains("finally: 0x"),
+            "finally handler address not shown"
+        );
+        assert!(text.contains("depth: 0"), "exception depth not shown");
     }
 
     /// Disassemble a hand-built module containing a CLOSURE with local and
