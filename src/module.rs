@@ -127,12 +127,14 @@ impl Function {
     pub fn is_async(&self) -> bool    { self.flags & FUNC_ASYNC != 0 }
 }
 
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub name: String,
     pub version: u16,
     pub constants: ConstantPool,
     pub functions: Vec<Function>,
+    pub exports: Vec<u32>, // point to constant pool
 }
 
 impl Module {
@@ -142,6 +144,7 @@ impl Module {
             version,
             constants: ConstantPool::new(),
             functions: Vec::new(),
+            exports: Vec::new(),
         }
     }
 
@@ -210,7 +213,14 @@ impl Module {
             }
         }
 
-        // 5. Functions
+        // 5. exports
+        let num_exports = self.exports.len() as u32;
+        buf.extend_from_slice(&num_exports.to_le_bytes());
+        for i in 0..num_exports {
+            buf.extend_from_slice(&self.exports[i as usize].to_le_bytes());
+        }
+
+        // 6. Functions
         let num_funcs = self.functions.len() as u32;
         buf.extend_from_slice(&num_funcs.to_le_bytes());
         for f in &self.functions {
@@ -321,7 +331,21 @@ impl Module {
             }
         }
 
-        // 5. Functions
+        // 5. exports
+        let num_exports = read_u32(bytes, &mut cursor)?;
+        let mut exports = Vec::with_capacity(num_exports as usize);
+        for _ in 0..num_exports {
+            let i = read_u32(bytes, &mut cursor)?;
+            if i as usize >= constants.len() {
+                return Err(format!("Invalid export index: {}", i));
+            }
+            let Constant::String(_) = constants.get(i as usize).unwrap() else {
+                return Err(format!("Export at index: {} is not an identifier", i));
+            };
+            exports.push(i);
+        }
+
+        // 56. Functions
         let num_funcs = read_u32(bytes, &mut cursor)?;
         let mut functions = Vec::with_capacity(num_funcs as usize);
         for _ in 0..num_funcs {
@@ -390,6 +414,7 @@ impl Module {
             version,
             constants,
             functions,
+            exports,
         })
     }
 }

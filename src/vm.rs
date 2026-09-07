@@ -683,6 +683,10 @@ pub enum OpCode {
     YIELD = 0x2B,
     ASYNC_CALL = 0x2C,
     AWAIT = 0x2D,
+
+    // ── Logical shift ──
+    /// `>>>` logical (unsigned) shift right.
+    LSHR = 0x2E,
 }
 
 impl TryFrom<u8> for OpCode {
@@ -750,6 +754,8 @@ impl TryFrom<u8> for OpCode {
             0x2B => Ok(OpCode::YIELD),
             0x2C => Ok(OpCode::ASYNC_CALL),
             0x2D => Ok(OpCode::AWAIT),
+            // ── Logical shift ──
+            0x2E => Ok(OpCode::LSHR),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }
@@ -1205,18 +1211,12 @@ impl VM {
                     .map(|f| f.flags)
                     .unwrap_or(0);
 
-                // Native call: check flags first, then name-based fallback
+                // Native call: check flags first, then name-based fallback.
+                // Native stubs are registered under their plain name (no prefix).
                 if fn_flags & crate::module::FUNC_NATIVE != 0
                     || self.native_functions.contains_key(&fn_name)
                 {
-                    // For FUNC_NATIVE stubs, the actual function name may have __native_ prefix.
-                    // Strip it for lookup in native_functions.
-                    let lookup_name = if fn_name.starts_with("__native_") {
-                        &fn_name["__native_".len()..]
-                    } else {
-                        &fn_name
-                    };
-                    if let Some(&native_fn) = self.native_functions.get(lookup_name) {
+                    if let Some(&native_fn) = self.native_functions.get(&fn_name) {
                         let mut call_args = Vec::with_capacity(num_args);
                         for _ in 0..num_args {
                             call_args.push(self.stack.pop()?);
@@ -1409,6 +1409,19 @@ impl VM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => self.stack.push(Value::Integer(x >> y)),
                     _ => return Err(format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b)),
+                }
+            }
+            OpCode::LSHR => {
+                let b = self.stack.pop()?;
+                let a = self.stack.pop()?;
+                match (Self::as_int(&a), Self::as_int(&b)) {
+                    (Some(x), Some(y)) => {
+                        // Logical (unsigned) shift: shift bits as u64, so the
+                        // sign bit is not propagated. Guard against counts >= 64.
+                        let res = if y < 0 || y >= 64 { 0 } else { (x as u64) >> y };
+                        self.stack.push(Value::Integer(res as i64));
+                    }
+                    _ => return Err(format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b)),
                 }
             }
             OpCode::THROW => {
@@ -2138,6 +2151,23 @@ mod tests {
         let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
         assert_eq!(vm.stack.pop().unwrap(), Value::Integer(4));
+    }
+
+    #[test]
+    fn test_logical_shift_right_opcode() {
+        // lshr is the unsigned (no sign-extension) shift: -16 >>> 1 == 2^63-8
+        let asm = "
+            const -16
+            const 1
+            lshr
+            const 9223372036854775800
+            eq
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.pop().unwrap(), Value::Bool(true));
     }
 
     #[test]
@@ -3084,11 +3114,8 @@ mod tests {
         // CONST "hello"
         instrs.push(OpCode::CONST as u8);
         instrs.extend_from_slice(&str_idx.to_le_bytes());
-        // CALL print 1 (print is native, but we need the function to exist with FUNC_NATIVE)
-        // The native stub __native_print is created by the compiler,
-        // but in assembly we just push and call directly.
-        // Actually, let's test that native_functions dispatch works:
-        // We need a function with FUNC_NATIVE flag.
+        // The native stub is registered under its plain name ("print") with the
+        // FUNC_NATIVE flag; dispatch is by function index + flag.
         let native_fn_idx = module.add_constant(Constant::Function(1)) as u32; // function index 1
 
         instrs.push(OpCode::CONST as u8);
@@ -3099,9 +3126,9 @@ mod tests {
         instrs.push(0);
 
         module.add_function(Function::new("main".to_string(), 0, 0, instrs, ExceptionTable::new()));
-        // Add a native stub function with FUNC_NATIVE flag
+        // Add a native stub function with FUNC_NATIVE flag, plain name.
         module.add_function(Function::new(
-            "__native_print".to_string(), 0, 0, vec![OpCode::RET as u8], ExceptionTable::new(),
+            "print".to_string(), 0, 0, vec![OpCode::RET as u8], ExceptionTable::new(),
         ).with_flags(crate::module::FUNC_NATIVE));
 
         let bytes = module.to_bytes();

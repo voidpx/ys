@@ -23,7 +23,7 @@ pub enum Token {
     Eq, EqEq, BangEq,
     Lt, LtEq, Gt, GtEq,
     Amp, Pipe, Caret, Tilde,
-    LtLt, GtGt,
+    LtLt, GtGt, GtGtGt,
     And, Or, Not,
     PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
     AmpEq, PipeEq, CaretEq, LtLtEq, GtGtEq,
@@ -161,6 +161,7 @@ impl Lexer {
                     else if self.peek() == Some('>') {
                         self.advance();
                         if self.peek() == Some('=') { self.advance(); Token::GtGtEq }
+                        else if self.peek() == Some('>') { self.advance(); Token::GtGtGt }
                         else { Token::GtGt }
                     }
                     else { Token::Gt }
@@ -334,7 +335,7 @@ impl Lexer {
 pub enum BinOp {
     Add, Sub, Mul, Div, Mod,
     Eq, NotEq, Lt, LtEq, Gt, GtEq,
-    BitAnd, BitOr, BitXor, Shl, Shr,
+    BitAnd, BitOr, BitXor, Shl, Shr, LogShr,
     And, Or
 }
 
@@ -964,6 +965,7 @@ impl Parser {
             let op = match self.peek() {
                 Token::LtLt => BinOp::Shl,
                 Token::GtGt => BinOp::Shr,
+                Token::GtGtGt => BinOp::LogShr,
                 _ => break,
             };
             self.advance();
@@ -1569,13 +1571,22 @@ use crate::assembler::{ByteCodeBuilder, ModuleBuilder};
 use crate::module::{Constant, ExceptionEntry, ExceptionTable};
 use crate::vm::OpCode;
 
+/// Name of the synthesized module-level (top-level code) function.
+/// It always occupies function index 0 of the compiled module.
+const MODULE_INIT: &str = "__init__@0";
+
 struct CodeGen<'a> {
     mb: &'a mut ModuleBuilder,
     label_counter: usize,
     fn_captures: std::collections::HashMap<String, FnCaptures>,
-    /// Current scope name path (outermost first). E.g. ["main"] at top-level,
-    /// ["main","foo"] inside function `foo`, ["main","foo","bar"] inside nested `bar`.
+    /// Current enclosing-function path (outermost first), e.g. ["sqrt"] while
+    /// compiling module-level fn `sqrt`, ["sqrt","inner"] inside its nested
+    /// `inner`. Empty while generating the module-level (`__init__@0`) code.
     scope_path: Vec<String>,
+    /// True only while generating the module-level (top-level) statements of
+    /// `__init__@0`. Module-level `fn`/`export fn` declarations get plain names;
+    /// lambdas/nested fns inside module-level code get the `__init__@0$` prefix.
+    module_level: bool,
     // per-function state
     bc: ByteCodeBuilder,
     in_main: bool,
@@ -1597,7 +1608,8 @@ impl<'a> CodeGen<'a> {
             mb,
             label_counter: 0,
             fn_captures: std::collections::HashMap::new(),
-            scope_path: vec!["main".to_string()],
+            scope_path: Vec::new(),
+            module_level: false,
             bc: ByteCodeBuilder::new(),
             in_main: false,
             in_async_fn: false,
@@ -1608,12 +1620,18 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    /// Build the fully-qualified name of a function by joining the scope path
-    /// with the function's own name using `_`.
+    /// Fully-qualified name of a function nested in the *current* function body.
+    /// - inside module-level code: prefixed with the `__init__@0` container;
+    /// - inside a regular function: the enclosing chain joined with `$`, plus
+    ///   the function's own name.
     fn full_fn_name(&self, name: &str) -> String {
-        let mut parts = self.scope_path.clone();
-        parts.push(name.to_string());
-        parts.join("_")
+        if self.module_level {
+            format!("{}${}", MODULE_INIT, name)
+        } else {
+            let mut parts = self.scope_path.clone();
+            parts.push(name.to_string());
+            parts.join("$")
+        }
     }
 
     // ---- helpers ----
@@ -1695,43 +1713,45 @@ impl<'a> CodeGen<'a> {
         out
     }
 
-    /// Collect all nested `FnDecl` nodes with their fully-qualified scoped names.
-    /// `scope_prefix`: path components joined with `_`, e.g. `"main"` or `"main_foo"`.
+    /// Collect every `FnDecl` / `Export` with its fully-qualified name.
+    ///
+    /// A function declared directly at module level gets its plain name
+    /// (`sqrt`); a function nested inside a function body is named by joining
+    /// the enclosing chain with `$` (e.g. `sqrt$inner`, `a$b$c`).
     fn collect_fns_scoped<'b>(
-        stmts: &'b [Stmt], scope_prefix: &str,
+        stmts: &'b [Stmt],
     ) -> Vec<(String, &'b [String], &'b [Stmt], bool)> {
-        let mut out = Vec::new();
-        for stmt in stmts {
-            match stmt {
-                Stmt::FnDecl { name, params, body, is_async, .. } => {
-                    let full_name = if scope_prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{}_{}", scope_prefix, name)
-                    };
-                    out.push((full_name.clone(), params.as_slice(), body.as_slice(), *is_async));
-                    out.extend(Self::collect_fns_scoped(body, &full_name));
-                }
-                Stmt::Export { name, params, body, .. } => {
-                    let full_name = if scope_prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{}_{}", scope_prefix, name)
-                    };
-                    out.push((full_name.clone(), params.as_slice(), body.as_slice(), false));
-                    out.extend(Self::collect_fns_scoped(body, &full_name));
-                }
-                _ => {}
+        fn walk<'b>(
+            stmts: &'b [Stmt],
+            parent: Option<&str>,
+            out: &mut Vec<(String, &'b [String], &'b [Stmt], bool)>,
+        ) {
+            for stmt in stmts {
+                let (name, params, body, is_async) = match stmt {
+                    Stmt::FnDecl { name, params, body, is_async, .. } => {
+                        (name, params, body, *is_async)
+                    }
+                    Stmt::Export { name, params, body, .. } => (name, params, body, false),
+                    _ => continue,
+                };
+                let full_name = match parent {
+                    Some(p) => format!("{p}${name}"),
+                    None => name.clone(),
+                };
+                out.push((full_name.clone(), params, body, is_async));
+                walk(body, Some(&full_name), out);
             }
         }
+        let mut out = Vec::new();
+        walk(stmts, None, &mut out);
         out
     }
 
     fn generate(&mut self, program: &[Stmt]) -> Result<(), String> {
-        // 1. Collect ALL function declarations with scoped names.
-        let all_fns_scoped = Self::collect_fns_scoped(program, "main");
+        // 1. Collect ALL function declarations with their canonical names.
+        let all_fns_scoped = Self::collect_fns_scoped(program);
 
-        // 2. Compute capture analysis (keyed by scoped full name).
+        // 2. Compute capture analysis (keyed by full name).
         let mut analyses: std::collections::HashMap<String, FnCaptures> = all_fns_scoped
             .iter()
             .map(|(scoped_name, params, body, _is_async)| {
@@ -1740,8 +1760,9 @@ impl<'a> CodeGen<'a> {
             .collect();
         self.fn_captures = analyses.clone();
 
-        // 3. Pre-register main + all user functions in ModuleBuilder (use scoped names).
-        self.mb.add_function("main", 0);
+        // 3. Pre-register the module-level init function FIRST (it must always
+        //    live at index 0), then every user function.
+        self.mb.add_function(MODULE_INIT, 0);
         for (scoped_name, _params, _body, is_async) in &all_fns_scoped {
             let a = analyses
                 .get(scoped_name.as_str())
@@ -1753,13 +1774,14 @@ impl<'a> CodeGen<'a> {
             }
         }
 
-        // 4. Compile main
-        self.scope_path = vec!["main".to_string()];
+        // 4. Compile the module-level code into `__init__@0`.
+        self.scope_path = Vec::new();
+        self.module_level = true;
         self.reset_for_function(true);
-        let mut main_scope = Scope::new();
+        let mut init_scope = Scope::new();
 
         for stmt in program {
-            self.gen_stmt(stmt, &mut main_scope)?;
+            self.gen_stmt(stmt, &mut init_scope)?;
         }
 
         let halted = self.bc.code.last().map_or(false, |&b| {
@@ -1770,14 +1792,15 @@ impl<'a> CodeGen<'a> {
         }
 
         self.resolve_patches()?;
-        let main_idx = *self.mb.func_name_to_idx.get("main").unwrap();
+        let init_idx = *self.mb.func_name_to_idx.get(MODULE_INIT).unwrap();
         let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
         self.mb.finish_function_with_lines(
-            main_idx,
+            init_idx,
             std::mem::take(&mut self.bc.code),
             exn_table,
             std::mem::take(&mut self.bc.line_entries),
         );
+        self.module_level = false;
 
         // 5. Compile each user function
         for (scoped_name, params, body, is_async) in &all_fns_scoped {
@@ -1795,11 +1818,12 @@ impl<'a> CodeGen<'a> {
         &mut self, scoped_name: &str, params: &[String], body: &[Stmt], a: &FnCaptures,
         is_async: bool,
     ) -> Result<(), String> {
-        // Push the scoped name onto the scope path for nested function compilation.
+        // Set the scope path from the fully-qualified name so that nested
+        // functions compile with the right `$`-joined chain.
         let saved_path = self.scope_path.clone();
-        // The scoped_name is already the full path like "main_foo_bar".
-        // Set scope_path from its components.
-        self.scope_path = scoped_name.split('_').map(|s| s.to_string()).collect();
+        let saved_module_level = self.module_level;
+        self.scope_path = scoped_name.split('$').map(|s| s.to_string()).collect();
+        self.module_level = false;
 
         self.reset_for_function(false);
         self.in_async_fn = is_async;
@@ -1828,6 +1852,7 @@ impl<'a> CodeGen<'a> {
 
         // Restore scope path
         self.scope_path = saved_path;
+        self.module_level = saved_module_level;
         Ok(())
     }
 
@@ -2171,7 +2196,13 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::FnDecl { name, params: _, body: _, .. } => {
                 let slot = scope.declare(name, true)? as u32;
-                let scoped_fn = self.full_fn_name(name);
+                // Module-level declarations keep their plain name; nested
+                // functions get the enclosing `$`-chain prefix.
+                let scoped_fn = if self.module_level {
+                    name.clone()
+                } else {
+                    self.full_fn_name(name)
+                };
                 let child_a = self.fn_captures.get(&scoped_fn).cloned()
                     .unwrap_or_else(|| FnCaptures { captures: vec![] });
                 let fn_idx = self.mb.get_or_add_function(&scoped_fn, child_a.captures.len() as u32);
@@ -2193,7 +2224,12 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::Export { name, params: _, body: _, .. } => {
                 let slot = scope.declare(name, true)? as u32;
-                let scoped_fn = self.full_fn_name(name);
+                // Module-level exports keep their plain name.
+                let scoped_fn = if self.module_level {
+                    name.clone()
+                } else {
+                    self.full_fn_name(name)
+                };
                 let child_a = self.fn_captures.get(&scoped_fn).cloned()
                     .unwrap_or_else(|| FnCaptures { captures: vec![] });
                 let fn_idx = self.mb.get_or_add_function(&scoped_fn, child_a.captures.len() as u32);
@@ -2383,14 +2419,17 @@ impl<'a> CodeGen<'a> {
                     Some(VarRef::Local(slot)) => self.bc.load(slot as u32),
                     Some(VarRef::Upvalue(idx)) => self.bc.load_upvalue(idx as u32),
                     None => {
-                        // Native functions are first-class: create a closure stub.
+                        // Native functions are first-class: push a closure over
+                        // their stub via CONST (equivalent to CLOSURE with no
+                        // upvalues, but doesn't trip the VM's closure-over-native
+                        // guard). The stub keeps the native's plain name.
                         if crate::builtin::NATIVE_FUNCTIONS.contains_key(name.as_str()) {
-                            let native_name = format!("__native_{}", name);
+                            let native_name = name.clone();
                             let fn_idx = self.mb.get_or_add_function(&native_name, 0);
                             self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
                             let fn_pool_idx = self.mb.add_constant(
                                 Constant::Function(fn_idx as u32)) as u32;
-                            self.bc.closure(fn_pool_idx, &[]);
+                            self.bc.const_idx(fn_pool_idx);
                         } else {
                             return Err(format!("Undefined variable '{}'", name));
                         }
@@ -2424,6 +2463,7 @@ impl<'a> CodeGen<'a> {
                     BinOp::BitXor => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_xor(); }
                     BinOp::Shl   => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.shl(); }
                     BinOp::Shr   => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.shr(); }
+                    BinOp::LogShr => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.lshr(); }
                     BinOp::And   => {
                         // Short-circuit: left && right
                         // If left is falsy, skip right and return left.
@@ -2499,11 +2539,11 @@ impl<'a> CodeGen<'a> {
                         None => {
                             let mut found = false;
                             for depth in (0..=self.scope_path.len()).rev() {
-                                let prefix: String = self.scope_path[..depth].join("_");
+                                let prefix: String = self.scope_path[..depth].join("$");
                                 let candidate = if prefix.is_empty() {
                                     name.clone()
                                 } else {
-                                    format!("{}_{}", prefix, name)
+                                    format!("{}${}", prefix, name)
                                 };
                                 if let Some(&fn_idx) = self.mb.func_name_to_idx.get(&candidate) {
                                     let pool_idx = self.mb.add_constant(
@@ -2516,7 +2556,9 @@ impl<'a> CodeGen<'a> {
                             }
                             if !found {
                                 if crate::builtin::NATIVE_FUNCTIONS.contains_key(name.as_str()) {
-                                    let native_name = format!("__native_{}", name);
+                                    // Register the native stub under its plain name
+                                    // (no __native_ prefix).
+                                    let native_name = name.clone();
                                     let fn_idx = self.mb.get_or_add_function(&native_name, 0);
                                     self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
                                     let pool_idx = self.mb.add_constant(
@@ -2973,7 +3015,9 @@ impl<'a> CodeGen<'a> {
 
                 // Compile the lambda body
                 let saved_path = self.scope_path.clone();
-                self.scope_path = scoped.split('_').map(|s| s.to_string()).collect();
+                let saved_module_level = self.module_level;
+                self.scope_path = scoped.split('$').map(|s| s.to_string()).collect();
+                self.module_level = false;
                 let saved_bc = std::mem::replace(&mut self.bc, ByteCodeBuilder::new());
                 let saved_patches = std::mem::take(&mut self.patches);
                 let saved_labels = std::mem::take(&mut self.labels);
@@ -3005,6 +3049,7 @@ impl<'a> CodeGen<'a> {
                 self.try_depth = saved_depth;
                 self.in_main = saved_in_main;
                 self.scope_path = saved_path;
+                self.module_level = saved_module_level;
 
                 // Emit CLOSURE instruction
                 let fn_pool_idx = self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
@@ -3938,6 +3983,66 @@ mod tests {
             return 0;
         ";
         assert_eq!(run_script(source).unwrap(), 1);
+    }
+
+    // ---- Logical shift right (>>>) ----
+
+    #[test]
+    fn test_logical_shift_right_positive() {
+        // For non-negative values >>> behaves like >>.
+        let source = "
+            let a = 8 >>> 1
+            let b = 1024 >>> 3
+            if a == 4 { if b == 128 { return 1; } }
+            return 0;
+        ";
+        assert_eq!(run_script(source).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_logical_shift_right_negative() {
+        // >>> shifts as unsigned (no sign-extension), unlike arithmetic >>.
+        let source = "
+            let lsr = -16 >>> 1
+            let asr = -16 >> 1
+            if lsr == 9223372036854775800 { if asr == -8 { return 1; } }
+            return 0;
+        ";
+        assert_eq!(run_script(source).unwrap(), 1);
+    }
+
+    // ---- Module init & function naming ----
+
+    #[test]
+    fn test_module_init_function_naming() {
+        let source = "
+            fn a() { return 1; }
+            fn b() {
+                fn c() { return 2; }
+                let lam = (x) => x;
+                return c() + lam(0);
+            }
+            let top_lambda = (x) => x;
+            return 0;
+        ";
+        let module = compile_to_module(source).unwrap();
+
+        // Module-level code function is __init__@0 and sits at index 0.
+        assert_eq!(module.functions[0].name, "__init__@0");
+
+        // Module-level functions are NOT prefixed with __init__@0.
+        assert!(module.functions.iter().any(|f| f.name == "a"),
+            "module fn 'a' should be unprefixed");
+        assert!(module.functions.iter().any(|f| f.name == "b"),
+            "module fn 'b' should be unprefixed");
+
+        // Nested functions are joined with '$' from the module-level function.
+        assert!(module.functions.iter().any(|f| f.name == "b$c"),
+            "nested fn inside 'b' should be named 'b$c'");
+        assert!(module.functions.iter().any(|f| f.name.starts_with("b$__lambda_")),
+            "lambda inside 'b' should be prefixed 'b$__lambda_N'");
+        assert!(module.functions.iter().any(|f| f.name.starts_with("__init__@0$__lambda_")),
+            "module-level lambda should be prefixed with '__init__@0$'");
     }
 
     // ---- Regression: catch variable not treated as capture ----

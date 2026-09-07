@@ -69,6 +69,7 @@ impl ByteCodeBuilder {
     pub fn bit_not(&mut self)   { self.emit_u8(OpCode::NOT as u8); }
     pub fn shl(&mut self)       { self.emit_u8(OpCode::SHL as u8); }
     pub fn shr(&mut self)       { self.emit_u8(OpCode::SHR as u8); }
+    pub fn lshr(&mut self)      { self.emit_u8(OpCode::LSHR as u8); }
     pub fn throw(&mut self)     { self.emit_u8(OpCode::THROW as u8); }
     pub fn yield_(&mut self)    { self.emit_u8(OpCode::YIELD as u8); }
     pub fn async_call(&mut self, nargs: u32) { self.emit_u8(OpCode::ASYNC_CALL as u8); self.emit_u32(nargs); }
@@ -753,7 +754,7 @@ fn linearize(
 fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<u32, String> {
     let size = match name {
         "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
-        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "throw" | "yield" => {
+        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "lshr" | "throw" | "yield" => {
             if !args.is_empty() {
                 return Err(format!("'{}' expects no arguments, got {} on line {}", name, args.len(), line_num));
             }
@@ -852,6 +853,7 @@ fn assemble_instruction(
         "not" => bytecode.push(OpCode::NOT as u8),
         "shl" => bytecode.push(OpCode::SHL as u8),
         "shr" => bytecode.push(OpCode::SHR as u8),
+        "lshr" => bytecode.push(OpCode::LSHR as u8),
         "throw" => bytecode.push(OpCode::THROW as u8),
         "yield" => bytecode.push(OpCode::YIELD as u8),
         "halt" => {

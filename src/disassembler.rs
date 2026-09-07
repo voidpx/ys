@@ -213,6 +213,7 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             | OpCode::NOT
             | OpCode::SHL
             | OpCode::SHR
+            | OpCode::LSHR
             | OpCode::RET
             | OpCode::NEW_OBJ
             | OpCode::OBJECT_KEYS
@@ -428,6 +429,7 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::NOT => "not",
         OpCode::SHL => "shl",
         OpCode::SHR => "shr",
+        OpCode::LSHR => "lshr",
         OpCode::JMP => "jmp",
         OpCode::JZ => "jz",
         OpCode::CALL => "call",
@@ -688,13 +690,14 @@ mod tests {
             (OpCode::LOAD_MODULE, "load_module"),
             (OpCode::ASYNC_CALL, "async_call"),
             (OpCode::AWAIT, "await"),
+            (OpCode::LSHR, "lshr"),
             (OpCode::EXIT_FINALLY, "exit_finally"),
         ];
         for (op, want) in known {
             assert_eq!(mnemonic(op), want);
         }
         // Every defined opcode has a non-empty mnemonic.
-        for byte in 0x00..=0x2D {
+        for byte in 0x00..=0x2E {
             if let Ok(op) = OpCode::try_from(byte) {
                 assert!(!mnemonic(op).is_empty(), "mnemonic for 0x{byte:02x} missing");
             }
