@@ -72,6 +72,8 @@ pub enum Value {
     ByteArrayRef(usize), // Index into Heap
     ClosureRef(usize), // Index into Heap (Closure object)
     ModuleRef(usize), // Index into vm loaded modules
+    RangeRef(usize), // Index into Heap (Range object)
+    IteratorRef(usize), // Index into Heap (Iterator object)
 }
 
 impl Value {
@@ -164,6 +166,40 @@ impl Value {
             Value::ModuleRef(idx) => {
                 format!("<module at {}>", idx)
             }
+            Value::RangeRef(idx) => {
+                match heap.get_range(*idx) {
+                    Ok(r) => {
+                        if r.is_empty() {
+                            // Canonical empty renders as an empty exclusive range.
+                            "0..0".to_string()
+                        } else {
+                            // Render the element set canonically (ascending), using
+                            // `..=` when the range is inclusive so the trailing
+                            // number is never one past the last included value.
+                            let descending = r.step < 0;
+                            let (lo, hi) = if descending {
+                                (r.last, r.first) // set bounds, order-independent
+                            } else {
+                                (r.first, r.last)
+                            };
+                            let body = if r.inclusive {
+                                format!("{}..={}", lo, hi)
+                            } else {
+                                format!("{}..{}", lo, hi + 1)
+                            };
+                            if descending {
+                                format!("({}).rev()", body)
+                            } else {
+                                body
+                            }
+                        }
+                    }
+                    Err(_) => format!("RangeRef(<invalid index {}>)", idx),
+                }
+            }
+            Value::IteratorRef(idx) => {
+                format!("<iterator at {}>", idx)
+            }
         }
     }
 }
@@ -193,6 +229,74 @@ pub struct Closure {
     pub func_idx: usize, // Index into Module.functions
     pub upvalues: Vec<usize>,
 }
+
+/// A canonical integer range. It yields `first, first+step, ...` for as long as
+/// the current value is inside `first..=last` (inclusive of `last`). `step` is
+/// +1 (ascending) or -1 (descending). `inclusive` records whether the range was
+/// written with `..=` (true) or `..` (false) so values can be displayed
+/// faithfully. `RangeValue::EMPTY` has no elements.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeValue {
+    pub first: i64,
+    pub last: i64,
+    pub step: i64,
+    pub inclusive: bool,
+}
+
+impl RangeValue {
+    pub const EMPTY: RangeValue = RangeValue { first: 0, last: -1, step: 1, inclusive: false };
+
+    /// `start .. end` (exclusive upper bound).
+    pub fn new_exclusive(start: i64, end: i64) -> Self {
+        if start < end {
+            RangeValue { first: start, last: end - 1, step: 1, inclusive: false }
+        } else {
+            Self::EMPTY
+        }
+    }
+
+    /// `start ..= end` (inclusive upper bound).
+    pub fn new_inclusive(start: i64, end: i64) -> Self {
+        if start <= end {
+            RangeValue { first: start, last: end, step: 1, inclusive: true }
+        } else {
+            Self::EMPTY
+        }
+    }
+
+    /// Reversed copy (empty ranges stay empty).
+    pub fn reversed(&self) -> Self {
+        if self.is_empty() {
+            return Self::EMPTY;
+        }
+        RangeValue {
+            first: self.last,
+            last: self.first,
+            step: -self.step,
+            inclusive: self.inclusive,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        if self.step > 0 { self.last < self.first } else { self.last > self.first }
+    }
+
+    /// Is `pos` a value we should still yield?
+    pub fn in_range(&self, pos: i64) -> bool {
+        if self.step > 0 { pos <= self.last } else { pos >= self.last }
+    }
+}
+
+/// Runtime iterator over an iterable (array / string / range / object).
+/// The source is kept as a `Value`; `pos` is the next element index for
+/// arrays/strings/objects, or the next integer to yield for ranges.
+#[derive(Debug, Clone)]
+pub struct IteratorValue {
+    pub source: Value,
+    pub pos: i64,
+    /// Snapshot of keys when iterating an object (`for k, v in obj`).
+    pub keys: Vec<String>,
+}
  
 #[derive(Debug, Clone)]
 pub enum HeapObject {
@@ -204,6 +308,8 @@ pub enum HeapObject {
     Closure(Closure),
     UpValue(UpValue),
     Module(Module),
+    Range(RangeValue),
+    Iterator(IteratorValue),
 }
 
 // ── Coroutine types ──
@@ -421,6 +527,14 @@ impl VMHeap {
         self.alloc(HeapObject::Module(module))
     }
 
+    pub fn alloc_range(&mut self, range: RangeValue) -> usize {
+        self.alloc(HeapObject::Range(range))
+    }
+
+    pub fn alloc_iterator(&mut self, iter: IteratorValue) -> usize {
+        self.alloc(HeapObject::Iterator(iter))
+    }
+
     fn alloc(&mut self, obj: HeapObject) -> usize {
         self.allocations_since_gc += 1;
         if let Some(idx) = self.free_list.pop() {
@@ -521,6 +635,34 @@ impl VMHeap {
         match self.objects.get(idx) {
             Some(HeapObject::Module(m)) => Ok(m),
             _ => Err(format!("Heap index {} is not a Module", idx)),
+        }
+    }
+
+    pub fn get_range(&self, idx: usize) -> Result<&RangeValue, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::Range(r)) => Ok(r),
+            _ => Err(format!("Heap index {} is not a Range", idx)),
+        }
+    }
+
+    pub fn get_range_mut(&mut self, idx: usize) -> Result<&mut RangeValue, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::Range(r)) => Ok(r),
+            _ => Err(format!("Heap index {} is not a Range", idx)),
+        }
+    }
+
+    pub fn get_iterator(&self, idx: usize) -> Result<&IteratorValue, String> {
+        match self.objects.get(idx) {
+            Some(HeapObject::Iterator(it)) => Ok(it),
+            _ => Err(format!("Heap index {} is not an Iterator", idx)),
+        }
+    }
+
+    pub fn get_iterator_mut(&mut self, idx: usize) -> Result<&mut IteratorValue, String> {
+        match self.objects.get_mut(idx) {
+            Some(HeapObject::Iterator(it)) => Ok(it),
+            _ => Err(format!("Heap index {} is not an Iterator", idx)),
         }
     }
 }
@@ -687,6 +829,18 @@ pub enum OpCode {
     // ── Logical shift ──
     /// `>>>` logical (unsigned) shift right.
     LSHR = 0x2E,
+
+    // ── Ranges & Iterators ──
+    /// `a .. b` (exclusive): pop end, pop start, push RangeRef.
+    RANGE = 0x2F,
+    /// `a ..= b` (inclusive): pop end, pop start, push RangeRef.
+    RANGE_INC = 0x30,
+    /// Reverse an iterable (range/array): pop value, push reversed value.
+    REVERSE = 0x31,
+    /// Pop an iterable, push a fresh IteratorRef over it.
+    ITER_NEW = 0x32,
+    /// Pop an IteratorRef, push next element + Bool(true), or just Bool(false) when exhausted.
+    ITER_NEXT = 0x33,
 }
 
 impl TryFrom<u8> for OpCode {
@@ -756,6 +910,12 @@ impl TryFrom<u8> for OpCode {
             0x2D => Ok(OpCode::AWAIT),
             // ── Logical shift ──
             0x2E => Ok(OpCode::LSHR),
+            // ── Ranges & Iterators ──
+            0x2F => Ok(OpCode::RANGE),
+            0x30 => Ok(OpCode::RANGE_INC),
+            0x31 => Ok(OpCode::REVERSE),
+            0x32 => Ok(OpCode::ITER_NEW),
+            0x33 => Ok(OpCode::ITER_NEXT),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }
@@ -1424,6 +1584,128 @@ impl VM {
                     _ => return Err(format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b)),
                 }
             }
+            OpCode::RANGE => {
+                let end = Self::as_int(&self.stack.pop()?)
+                    .ok_or_else(|| format!("Range bounds must be integers, got end: {:?}", self.stack.peek().ok()))?;
+                let start = Self::as_int(&self.stack.pop()?)
+                    .ok_or_else(|| "Range bounds must be integers, got non-integer start".to_string())?;
+                let idx = self.heap.alloc_range(RangeValue::new_exclusive(start, end));
+                self.stack.push(Value::RangeRef(idx));
+            }
+            OpCode::RANGE_INC => {
+                let end = Self::as_int(&self.stack.pop()?)
+                    .ok_or_else(|| "Range bounds must be integers, got non-integer end".to_string())?;
+                let start = Self::as_int(&self.stack.pop()?)
+                    .ok_or_else(|| "Range bounds must be integers, got non-integer start".to_string())?;
+                let idx = self.heap.alloc_range(RangeValue::new_inclusive(start, end));
+                self.stack.push(Value::RangeRef(idx));
+            }
+            OpCode::REVERSE => {
+                let val = self.stack.pop()?;
+                match val {
+                    Value::RangeRef(idx) => {
+                        let range = self.heap.get_range(idx)?.reversed();
+                        let new_idx = self.heap.alloc_range(range);
+                        self.stack.push(Value::RangeRef(new_idx));
+                    }
+                    Value::ArrayRef(idx) => {
+                        let arr = self.heap.get_array(idx)?.clone();
+                        let mut rev = arr;
+                        rev.reverse();
+                        let new_idx = self.heap.alloc_array(rev);
+                        self.stack.push(Value::ArrayRef(new_idx));
+                    }
+                    _ => return Err(format!("'.rev()' requires a range or an array, got {:?}", val)),
+                }
+            }
+            OpCode::ITER_NEW => {
+                let val = self.stack.pop()?;
+                // Objects need a key snapshot taken now.
+                let keys = match val {
+                    Value::ObjectRef(idx) => {
+                        let obj = self.heap.get_object(idx)?;
+                        let mut ks: Vec<String> = obj.keys().cloned().collect();
+                        ks.sort();
+                        ks
+                    }
+                    _ => Vec::new(),
+                };
+                // Validate iterable type up-front.
+                match val {
+                    Value::ArrayRef(_) | Value::StringRef(_) | Value::RangeRef(_) | Value::ObjectRef(_) => {}
+                    _ => return Err(format!("Cannot iterate over {:?}: not an array, string, range, or object", val)),
+                }
+                // Ranges advance from their `first` value; everything else from 0.
+                let pos = match val {
+                    Value::RangeRef(idx) => self.heap.get_range(idx)?.first,
+                    _ => 0,
+                };
+                let iter = IteratorValue { source: val, pos, keys };
+                let idx = self.heap.alloc_iterator(iter);
+                self.stack.push(Value::IteratorRef(idx));
+            }
+            OpCode::ITER_NEXT => {
+                let it = self.stack.pop()?;
+                let it_idx = match it {
+                    Value::IteratorRef(idx) => idx,
+                    _ => return Err(format!("ITER_NEXT requires an iterator, got {:?}", it)),
+                };
+                // Snapshot the iterator state so we never hold both an
+                // immutable and a mutable borrow of `self.heap`.
+                let snapshot = self.heap.get_iterator(it_idx)?.clone();
+                let finished = match snapshot.source {
+                    Value::ArrayRef(src) => {
+                        let len = self.heap.get_array(src).map(|a| a.len())? as i64;
+                        snapshot.pos >= len
+                    }
+                    Value::StringRef(src) => {
+                        let s = self.heap.get_string(src)?;
+                        (s.chars().count() as i64) <= snapshot.pos
+                    }
+                    Value::RangeRef(src) => {
+                        let r = self.heap.get_range(src)?;
+                        !r.in_range(snapshot.pos)
+                    }
+                    Value::ObjectRef(_) => snapshot.pos as usize >= snapshot.keys.len(),
+                    _ => true,
+                };
+                if finished {
+                    self.stack.push(Value::Bool(false));
+                } else {
+                    // Step is +1 for arrays/strings/objects, +/-1 for ranges.
+                    let step = match snapshot.source {
+                        Value::RangeRef(src) => self.heap.get_range(src)?.step,
+                        _ => 1,
+                    };
+                    let value = match snapshot.source {
+                        Value::ArrayRef(src) => {
+                            let arr = self.heap.get_array(src)?;
+                            arr[snapshot.pos as usize].clone()
+                        }
+                        Value::StringRef(src) => {
+                            let s = self.heap.get_string(src)?;
+                            let ch = s.chars().nth(snapshot.pos as usize).unwrap();
+                            Value::Integer(ch as i64)
+                        }
+                        Value::RangeRef(src) => {
+                            let _r = self.heap.get_range(src)?;
+                            Value::Integer(snapshot.pos)
+                        }
+                        Value::ObjectRef(_) => {
+                            // Iterating an object yields its keys (as strings).
+                            let key = snapshot.keys[snapshot.pos as usize].clone();
+                            let key_idx = self.heap.alloc_string(key);
+                            Value::StringRef(key_idx)
+                        }
+                        _ => Value::Null,
+                    };
+                    // Advance the iterator position.
+                    let it2 = self.heap.get_iterator_mut(it_idx)?;
+                    it2.pos = snapshot.pos + step;
+                    self.stack.push(value);
+                    self.stack.push(Value::Bool(true));
+                }
+            }
             OpCode::THROW => {
                 let msg_val = self.stack.pop()?;
                 let msg = match msg_val {
@@ -1851,6 +2133,8 @@ impl VM {
             }
             (Value::ObjectRef(x), Value::ObjectRef(y)) => x == y,
             (Value::ArrayRef(x), Value::ArrayRef(y)) => x == y,
+            (Value::RangeRef(x), Value::RangeRef(y)) => x == y,
+            (Value::IteratorRef(x), Value::IteratorRef(y)) => x == y,
             _ => false,
         }
     }
@@ -1920,6 +2204,11 @@ impl VM {
                                 worklist.push(ref_idx);
                             }
                         }
+                        HeapObject::Iterator(it) => {
+                            if let Some(ref_idx) = self.get_heap_ref(&it.source) {
+                                worklist.push(ref_idx);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1944,7 +2233,8 @@ impl VM {
     fn get_heap_ref(&self, val: &Value) -> Option<usize> {
         match val {
             Value::StringRef(idx) | Value::ObjectRef(idx) | Value::ArrayRef(idx)
-            | Value::ByteArrayRef(idx) | Value::ClosureRef(idx) | Value::ModuleRef(idx) => Some(*idx),
+            | Value::ByteArrayRef(idx) | Value::ClosureRef(idx) | Value::ModuleRef(idx)
+            | Value::RangeRef(idx) | Value::IteratorRef(idx) => Some(*idx),
             _ => None,
         }
     }
@@ -2026,6 +2316,24 @@ mod tests {
         let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
         assert_eq!(vm.stack.pop().unwrap(), Value::Integer(30));
+    }
+
+    #[test]
+    fn test_range_display_faithful() {
+        // Regression: an inclusive `0..=3` must display as `0..=3`, not `0..4`
+        // (which is one past the last value and reads as the wrong range).
+        let mut heap = VMHeap::new();
+        let ex = heap.alloc_range(RangeValue::new_exclusive(0, 3));
+        let inc = heap.alloc_range(RangeValue::new_inclusive(0, 3));
+        let rev_ex = heap.alloc_range(RangeValue::new_exclusive(0, 3).reversed());
+        let rev_inc = heap.alloc_range(RangeValue::new_inclusive(0, 3).reversed());
+        let empty = heap.alloc_range(RangeValue::EMPTY);
+
+        assert_eq!(Value::RangeRef(ex).format(&heap), "0..3");
+        assert_eq!(Value::RangeRef(inc).format(&heap), "0..=3");
+        assert_eq!(Value::RangeRef(rev_ex).format(&heap), "(0..3).rev()");
+        assert_eq!(Value::RangeRef(rev_inc).format(&heap), "(0..=3).rev()");
+        assert_eq!(Value::RangeRef(empty).format(&heap), "0..0");
     }
 
     #[test]

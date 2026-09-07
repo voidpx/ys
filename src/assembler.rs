@@ -175,6 +175,22 @@ impl ByteCodeBuilder {
     pub fn object_keys(&mut self) {
         self.emit_u8(OpCode::OBJECT_KEYS as u8);
     }
+
+    /// Emit RANGE (exclusive `a .. b`) — pops end then start, pushes a RangeRef.
+    pub fn range(&mut self) { self.emit_u8(OpCode::RANGE as u8); }
+
+    /// Emit RANGE_INC (inclusive `a ..= b`) — pops end then start, pushes a RangeRef.
+    pub fn range_inc(&mut self) { self.emit_u8(OpCode::RANGE_INC as u8); }
+
+    /// Emit REVERSE — pops a range/array, pushes its reversed copy.
+    pub fn reverse(&mut self) { self.emit_u8(OpCode::REVERSE as u8); }
+
+    /// Emit ITER_NEW — pops an iterable, pushes a fresh iterator over it.
+    pub fn iter_new(&mut self) { self.emit_u8(OpCode::ITER_NEW as u8); }
+
+    /// Emit ITER_NEXT — pops an iterator, pushes next value + Bool(true),
+    /// or just Bool(false) when exhausted.
+    pub fn iter_next(&mut self) { self.emit_u8(OpCode::ITER_NEXT as u8); }
 }
 
 
@@ -754,7 +770,8 @@ fn linearize(
 fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<u32, String> {
     let size = match name {
         "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
-        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "lshr" | "throw" | "yield" => {
+        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "lshr" | "throw" | "yield" |
+        "range" | "range_inc" | "reverse" | "iter_new" | "iter_next" => {
             if !args.is_empty() {
                 return Err(format!("'{}' expects no arguments, got {} on line {}", name, args.len(), line_num));
             }
@@ -856,6 +873,11 @@ fn assemble_instruction(
         "lshr" => bytecode.push(OpCode::LSHR as u8),
         "throw" => bytecode.push(OpCode::THROW as u8),
         "yield" => bytecode.push(OpCode::YIELD as u8),
+        "range" => bytecode.push(OpCode::RANGE as u8),
+        "range_inc" => bytecode.push(OpCode::RANGE_INC as u8),
+        "reverse" => bytecode.push(OpCode::REVERSE as u8),
+        "iter_new" => bytecode.push(OpCode::ITER_NEW as u8),
+        "iter_next" => bytecode.push(OpCode::ITER_NEXT as u8),
         "halt" => {
             bytecode.push(OpCode::HALT as u8);
             if args.is_empty() {

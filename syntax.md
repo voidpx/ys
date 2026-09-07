@@ -28,10 +28,18 @@ false                       // boolean false
 0x1F                        // hex integer
 "hello"                     // string
 'a'                         // char → stored as integer
+0..10                       // range (exclusive upper bound), first-class value
+0..=10                      // range (inclusive upper bound), first-class value
+(0..10).rev()               // reversed range
 [1, 2, 3]                   // array literal
 ["a", 1, true]              // mixed-type array
 []                          // empty array
 ```
+
+**Ranges** (`a..b`, `a..=b`) are ordinary values: you can store them in
+variables, pass them to functions, put them in arrays, and iterate them
+multiple times.  `.rev()` returns a reversed copy.  Iterating a range yields
+its integers.
 
 Equality (`==`) and comparison (`<`) return `Bool`, not `Integer`.
 `Bool` coerces to `Integer` in arithmetic: `true` → 1, `false` → 0.
@@ -46,9 +54,9 @@ let a = 1, b = 2, c = 3;   // multi-declaration
 const PI = 3.14;            // immutable (assignment error)
 ```
 
-Variables are function-scoped.  Top-level variables are locals of the `main`
-function.  Semicolons are **optional** — newlines serve as statement
-terminators.
+Variables are function-scoped.  Top-level variables are locals of the
+`__init__@0` function.  Semicolons are **optional** — newlines serve as
+statement terminators.
 
 ### 1.3 Operators
 
@@ -58,7 +66,7 @@ terminators.
 | string concat | `+` | only string + string |
 | comparison | `==` `!=` `<` `>` `<=` `>=` | return `Bool` |
 | logical | `&&` `\|\|` | bitwise AND / OR (no short-circuit) |
-| bitwise | `&` `\|` `^` `<<` `>>` | integer/bool only |
+| bitwise | `&` `\|` `^` `<<` `>>` `>>>` | integer/bool only; `>>>` = logical (unsigned) shift right, `>>` = arithmetic |
 | unary | `-x` `!x` `~x` | negate, boolean-not, bitwise-not |
 | assignment | `=` `+=` `-=` `*=` `/=` `&=` `\|=` `^=` `<<=` `>>=` | desugars to `x = x op v` |
 
@@ -84,13 +92,21 @@ if cond {
 
 #### For — range-based
 
+Ranges are first-class iterable objects; `for` loops drive them through the
+runtime iterator protocol (`iter_new` / `iter_next`).
+
 ```js
 for i in 0..5 {             // i = 0, 1, 2, 3, 4 (exclusive end)
     print(i)
 }
-for i in 0.. {              // infinite range (omit end)
-    if i == 10 { break }
+for i in 0..=5 {            // inclusive end: i = 0..5
+    print(i)
 }
+for i in (0..5).rev() {     // reversed: 4, 3, 2, 1, 0
+    print(i)
+}
+let r = 3..8;               // store a range, iterate it more than once
+for x in r { ... }
 for {                       // infinite loop
     ...
 }
@@ -98,11 +114,22 @@ for {                       // infinite loop
 
 #### For — collection iteration
 
+Arrays, strings, and objects are iterable through the same protocol.
+
 ```js
 for e in [1, 2, 3] {        // iterate array elements
     print(e)
 }
-for k, v in {a:1, b:2} {    // iterate object key-value pairs
+for e in [1, 2, 3].rev() {  // reversed array
+    print(e)
+}
+for ch in "hi" {            // iterate string → integer char codes
+    print(ch)               // 104, 105
+}
+for k in {a:1, b:2} {      // iterate object → keys (sorted)
+    print(k)                // "a", "b"
+}
+for k, v in {a:1, b:2} {   // iterate object key-value pairs
     print(k, v)
 }
 ```

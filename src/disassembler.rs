@@ -226,7 +226,12 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             | OpCode::THROW
             | OpCode::CATCH_POP
             | OpCode::YIELD
-            | OpCode::AWAIT => (1, mnemonic(opcode).to_string(), None),
+            | OpCode::AWAIT
+            | OpCode::RANGE
+            | OpCode::RANGE_INC
+            | OpCode::REVERSE
+            | OpCode::ITER_NEW
+            | OpCode::ITER_NEXT => (1, mnemonic(opcode).to_string(), None),
 
             // ---- HALT: opcode + exit code byte ----
             OpCode::HALT => {
@@ -454,6 +459,11 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::YIELD => "yield",
         OpCode::ASYNC_CALL => "async_call",
         OpCode::AWAIT => "await",
+        OpCode::RANGE => "range",
+        OpCode::RANGE_INC => "range_inc",
+        OpCode::REVERSE => "reverse",
+        OpCode::ITER_NEW => "iter_new",
+        OpCode::ITER_NEXT => "iter_next",
     }
 }
 
@@ -692,12 +702,17 @@ mod tests {
             (OpCode::AWAIT, "await"),
             (OpCode::LSHR, "lshr"),
             (OpCode::EXIT_FINALLY, "exit_finally"),
+            (OpCode::RANGE, "range"),
+            (OpCode::RANGE_INC, "range_inc"),
+            (OpCode::REVERSE, "reverse"),
+            (OpCode::ITER_NEW, "iter_new"),
+            (OpCode::ITER_NEXT, "iter_next"),
         ];
         for (op, want) in known {
             assert_eq!(mnemonic(op), want);
         }
         // Every defined opcode has a non-empty mnemonic.
-        for byte in 0x00..=0x2E {
+        for byte in 0x00..=0x33 {
             if let Ok(op) = OpCode::try_from(byte) {
                 assert!(!mnemonic(op).is_empty(), "mnemonic for 0x{byte:02x} missing");
             }

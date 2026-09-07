@@ -27,7 +27,7 @@ pub enum Token {
     And, Or, Not,
     PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
     AmpEq, PipeEq, CaretEq, LtLtEq, GtGtEq,
-    DotDot, Arrow, Question,
+    DotDot, DotDotEq, Arrow, Question,
     // Delimiters
     LParen, RParen, LBrace, RBrace,
     LBracket, RBracket,
@@ -86,8 +86,17 @@ impl Lexer {
                 ';' => { self.advance(); Token::Semicolon }
                 '.' => {
                     self.advance();
-                    if self.peek() == Some('.') { self.advance(); Token::DotDot }
-                    else { Token::Dot }
+                    if self.peek() == Some('.') {
+                        self.advance();
+                        if self.peek() == Some('=') {
+                            self.advance();
+                            Token::DotDotEq
+                        } else {
+                            Token::DotDot
+                        }
+                    } else {
+                        Token::Dot
+                    }
                 }
                 '?' => { self.advance(); Token::Question }
                 ':' => { self.advance(); Token::Colon }
@@ -360,7 +369,9 @@ pub enum Expr {
     FieldAccess { object: Box<Expr>, field: String },
     Ternary { condition: Box<Expr>, then_branch: Box<Expr>, else_branch: Box<Expr> },
     IndexAccess { object: Box<Expr>, index: Box<Expr> },
-    ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>>, is_range: bool, end: Option<Box<Expr>> },
+    /// `a .. b` / `a ..= b` — a first-class, lazily evaluated range object.
+    Range { start: Box<Expr>, end: Box<Expr>, inclusive: bool },
+    ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
     ObjectComp { key: Box<Expr>, value: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
     Await(Box<Expr>),
     // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
@@ -383,9 +394,7 @@ pub enum Stmt {
     For {
         var: String,
         var2: Option<String>, // second variable (for k,v in object)
-        start: Expr,          // start for range, or collection for iteration
-        end: Option<Expr>,    // end for range, or None for iteration/infinite
-        is_range: bool,       // true if range loop, false if iterating collection
+        iterable: Expr,       // any iterable expression (range, array, string, object)
         body: Vec<Stmt>,
         line: usize,
     },
@@ -668,9 +677,7 @@ impl Parser {
             return Ok(Stmt::For {
                 var: String::new(),
                 var2: None,
-                start: Expr::IntLit(0),
-                end: None,
-                is_range: false,
+                iterable: Expr::NullLit,
                 body,
                 line: for_line,
             });
@@ -678,7 +685,7 @@ impl Parser {
 
         let var = self.expect_ident()?;
 
-        // Check for `k, v in` (object iteration)
+        // Check for `k, v in` (two loop variables)
         let var2 = if *self.peek() == Token::Comma {
             self.advance(); // consume comma
             Some(self.expect_ident()?)
@@ -692,37 +699,18 @@ impl Parser {
             return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
         }
 
-        let start = self.parse_expr()?;
+        // The iterable is any expression producing a first-class iterable:
+        // a range (`0..10`, `0..=10`, possibly `.rev()`ed), an array, a
+        // string, or an object (`for k, v in obj`).
+        let iterable = self.parse_expr()?;
 
-        // Check if it's a range (`..`) or collection iteration (`{`)
-        if *self.peek() == Token::DotDot {
-            self.advance(); // consume ..
-            let end = if *self.peek() == Token::LBrace {
-                None // infinite range: `for i in 0.. { ... }`
-            } else {
-                Some(self.parse_expr()?)
-            };
-            let body = if *self.peek() == Token::LBrace {
-                self.parse_block()?
-            } else {
-                // single statement loop body
-                self.parse_stmt()?
-            };
-            Ok(Stmt::For { var, var2: None, start, end, is_range: true, body, line: for_line })
+        let body = if *self.peek() == Token::LBrace {
+            self.parse_block()?
         } else {
-            // Collection iteration: `for e in expr { ... }` or `for k, v in expr { ... }`
-            let body = if *self.peek() == Token::LBrace {
-                self.parse_block()?
-            } else {
-                // single statement loop body
-                self.parse_stmt()?
-            };
-            if var2.is_some() {
-                Ok(Stmt::For { var, var2, start, end: None, is_range: false, body, line: for_line })
-            } else {
-                Ok(Stmt::For { var, var2: None, start, end: None, is_range: false, body, line: for_line })
-            }
-        }
+            // single statement loop body
+            self.parse_stmt()?
+        };
+        Ok(Stmt::For { var, var2, iterable, body, line: for_line })
     }
 
     fn parse_return(&mut self) -> Result<Stmt, String> {
@@ -857,7 +845,25 @@ impl Parser {
 
     // ---- Expression Parsing (Precedence Climbing) ----
 
-    fn parse_expr(&mut self) -> Result<Expr, String> { self.parse_ternary() }
+    fn parse_expr(&mut self) -> Result<Expr, String> { self.parse_range() }
+
+    /// Range: `a .. b` (exclusive) or `a ..= b` (inclusive). Left-associative
+    /// and binds looser than `||`, so `.rev()` requires parentheses:
+    /// `(0..10).rev()`.
+    fn parse_range(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_ternary()?;
+        while matches!(self.peek(), Token::DotDot | Token::DotDotEq) {
+            let inclusive = *self.peek() == Token::DotDotEq;
+            self.advance(); // consume .. or ..=
+            let right = self.parse_ternary()?;
+            left = Expr::Range {
+                start: Box::new(left),
+                end: Box::new(right),
+                inclusive,
+            };
+        }
+        Ok(left)
+    }
 
     /// Ternary: `condition ? then_branch : else_branch`
     fn parse_ternary(&mut self) -> Result<Expr, String> {
@@ -1232,20 +1238,10 @@ impl Parser {
             if in_name != "in" {
                 return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
             }
+            // The iterable is any expression that evaluates to an iterable:
+            // a range (`0..10`, `0..=10`, possibly `.rev()`ed), an array, a
+            // string, or an object.
             let iterable = self.parse_expr()?;
-            // Check for range comprehension: [expr for var in start..end]
-            let (is_range, end) = if *self.peek() == Token::DotDot {
-                self.advance(); // consume ..
-                let end = if *self.peek() == Token::RBracket || *self.peek() == Token::If {
-                    // don't allow infinite range comprehension without an end expression
-                    return Err(format!("Expected expression after '..' in range comprehension, got '{:?}' on line {}", self.peek(), self.line()));
-                } else {
-                    Some(Box::new(self.parse_expr()?))
-                };
-                (true, end)
-            } else {
-                (false, None)
-            };
             let condition = if *self.peek() == Token::If {
                 self.advance(); // consume if
                 Some(Box::new(self.parse_expr()?))
@@ -1259,8 +1255,6 @@ impl Parser {
                 var2,
                 iterable: Box::new(iterable),
                 condition,
-                is_range,
-                end,
             })
         } else {
             // Regular array literal
@@ -1435,9 +1429,9 @@ fn analyze_stmt(stmt: &Stmt, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<Stri
                 scopes.pop();
             }
         }
-        Stmt::For { var, var2, start, end, body, .. } => {
-            analyze_expr(start, scopes, captures);
-            if let Some(e) = end { analyze_expr(e, scopes, captures); }
+        Stmt::For { var, var2, iterable, body, .. } => {
+            // The iterable is evaluated before the loop bindings exist.
+            analyze_expr(iterable, scopes, captures);
             scopes.push(ScopeSet::new());
             if !var.is_empty() { scopes.last_mut().unwrap().insert(var.clone()); }
             if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
@@ -1526,9 +1520,12 @@ fn analyze_expr(expr: &Expr, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<Stri
             analyze_expr(then_branch, scopes, captures);
             analyze_expr(else_branch, scopes, captures);
         }
-        Expr::ListComp { expr: inner, var, var2, iterable, condition, end, .. } => {
+        Expr::Range { start, end, .. } => {
+            analyze_expr(start, scopes, captures);
+            analyze_expr(end, scopes, captures);
+        }
+        Expr::ListComp { expr: inner, var, var2, iterable, condition, .. } => {
             analyze_expr(iterable, scopes, captures);
-            if let Some(e) = end { analyze_expr(e, scopes, captures); }
             if let Some(cond) = condition { analyze_expr(cond, scopes, captures); }
             scopes.push(ScopeSet::new());
             scopes.last_mut().unwrap().insert(var.clone());
@@ -1975,7 +1972,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.emit_label(&end_label);
             }
-            Stmt::For { var, var2, start, end, is_range, body, .. } => {
+            Stmt::For { var, var2, iterable, body, .. } => {
                 let start_label = self.new_label("loop_start_");
                 let cont_label = self.new_label("loop_cont_");
                 let end_label = self.new_label("loop_end_");
@@ -1989,56 +1986,30 @@ impl<'a> CodeGen<'a> {
                     self.gen_stmts_slice(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
-                } else if *is_range {
-                    // Range loop: `for VAR in START..END { ... }`
-                    let slot = scope.declare(&var, false)? as u32;
-                    self.gen_expr(start, scope)?;
-                    self.bc.store(slot);
-
-                    self.emit_label(&start_label);
-                    if let Some(end_expr) = end {
-                        self.bc.load(slot);
-                        self.gen_expr(end_expr, scope)?;
-                        self.bc.lt();
-                        self.emit_jz(&end_label);
-                    }
-                    self.gen_stmts_slice(body, scope)?;
-                    self.emit_label(&cont_label);
-                    self.bc.load(slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(slot);
-                    self.emit_jmp(&start_label);
                 } else if let Some(val_var) = var2 {
-                    // Object iteration: `for k, v in expr { ... }`
-                    let obj_slot = scope.declare("__obj", false)? as u32;
-                    let keys_slot = scope.declare("__keys", false)? as u32;
-                    let len_slot = scope.declare("__len", false)? as u32;
-                    let i_slot = scope.declare("__i", false)? as u32;
+                    // Two-variable loop: `for k, v in expr { ... }`.
+                    // The iterator yields object keys (or range/array elements);
+                    // we keep a copy of the iterable so `v` can be fetched with
+                    // get_attr when iterating an object.
+                    let obj_slot = scope.declare_temp()? as u32;
+                    let it_slot = scope.declare_temp()? as u32;
                     let key_slot = scope.declare(&var, false)? as u32;
                     let val_slot = scope.declare(&val_var, false)? as u32;
 
-                    self.gen_expr(start, scope)?;
+                    self.gen_expr(iterable, scope)?;
+                    self.bc.dup();
                     self.bc.store(obj_slot);
-                    self.bc.load(obj_slot);
-                    self.bc.object_keys();
-                    self.bc.store(keys_slot);
-                    self.bc.load(keys_slot);
-                    self.bc.array_len();
-                    self.bc.store(len_slot);
-                    self.emit_const(Constant::Integer(0));
-                    self.bc.store(i_slot);
+                    self.bc.iter_new();
+                    self.bc.store(it_slot);
 
                     self.emit_label(&start_label);
-                    self.bc.load(i_slot);
-                    self.bc.load(len_slot);
-                    self.bc.lt();
+                    self.bc.load(it_slot);
+                    self.bc.iter_next();
                     self.emit_jz(&end_label);
 
-                    self.bc.load(keys_slot);
-                    self.bc.load(i_slot);
-                    self.bc.array_get();
+                    // key from iterator (leaves the key on the stack).
                     self.bc.store(key_slot);
+                    // value = obj[key]
                     self.bc.load(obj_slot);
                     self.bc.load(key_slot);
                     self.bc.get_attr();
@@ -2046,108 +2017,26 @@ impl<'a> CodeGen<'a> {
 
                     self.gen_stmts_slice(body, scope)?;
                     self.emit_label(&cont_label);
-                    self.bc.load(i_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot);
                     self.emit_jmp(&start_label);
                 } else {
-                    // Single-var iteration: for e in expr { ... }
-                    // Runtime dispatch: array or object?
-                    // Declare loop variable once for both paths.
-                    let elem_slot = scope.declare(&var, false)? as u32;
+                    // Single-variable iteration: for e in expr { ... }
+                    // Any iterable expression: range, array, string, object.
+                    let it_slot = scope.declare_temp()? as u32;
+                    let var_slot = scope.declare(&var, false)? as u32;
 
-                    self.gen_expr(start, scope)?;
-                    self.bc.dup();
-                    self.bc.is_obj();
-                    let arr_path = self.new_label("for_arr_");
-                    let merge_label = self.new_label("for_merge_");
-                    self.emit_jz(&arr_path);
+                    self.gen_expr(iterable, scope)?;
+                    self.bc.iter_new();
+                    self.bc.store(it_slot);
 
-                    // == Object path: iterate keys ==
-                    let obj_slot = scope.declare_temp()? as u32;
-                    self.bc.store(obj_slot);
-                    let keys_slot = scope.declare_temp()? as u32;
-                    self.bc.load(obj_slot);
-                    self.bc.object_keys();
-                    self.bc.store(keys_slot);
-                    self.bc.load(keys_slot);
-                    self.bc.array_len();
-                    let len_slot = scope.declare_temp()? as u32;
-                    self.bc.store(len_slot);
-                    self.emit_const(Constant::Integer(0));
-                    let i_slot = scope.declare_temp()? as u32;
-                    self.bc.store(i_slot);
-
-                    let obj_start = self.new_label("for_obj_start_");
-                    let obj_cont = self.new_label("for_obj_cont_");
-                    let obj_end = self.new_label("for_obj_end_");
-
-                    scope.loop_stack.push((obj_cont.clone(), obj_end.clone()));
-
-                    self.emit_label(&obj_start);
-                    self.bc.load(i_slot);
-                    self.bc.load(len_slot);
-                    self.bc.lt();
-                    self.emit_jz(&obj_end);
-
-                    self.bc.load(keys_slot);
-                    self.bc.load(i_slot);
-                    self.bc.array_get();
-                    self.bc.store(elem_slot);
+                    self.emit_label(&start_label);
+                    self.bc.load(it_slot);
+                    self.bc.iter_next();
+                    self.emit_jz(&end_label);
+                    self.bc.store(var_slot);
 
                     self.gen_stmts_slice(body, scope)?;
-                    self.emit_label(&obj_cont);
-                    self.bc.load(i_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot);
-                    self.emit_jmp(&obj_start);
-
-                    self.emit_label(&obj_end);
-                    scope.loop_stack.pop();
-                    self.emit_jmp(&merge_label);
-
-                    // == Array path ==
-                    self.emit_label(&arr_path);
-                    let arr_slot = scope.declare_temp()? as u32;
-                    self.bc.store(arr_slot);
-                    self.bc.load(arr_slot);
-                    self.bc.array_len();
-                    let len_slot2 = scope.declare_temp()? as u32;
-                    self.bc.store(len_slot2);
-                    self.emit_const(Constant::Integer(0));
-                    let i_slot2 = scope.declare_temp()? as u32;
-                    self.bc.store(i_slot2);
-
-                    let arr_start = self.new_label("for_arr_start_");
-                    let arr_cont = self.new_label("for_arr_cont_");
-                    let arr_end = self.new_label("for_arr_end_");
-
-                    scope.loop_stack.push((arr_cont.clone(), arr_end.clone()));
-
-                    self.emit_label(&arr_start);
-                    self.bc.load(i_slot2);
-                    self.bc.load(len_slot2);
-                    self.bc.lt();
-                    self.emit_jz(&arr_end);
-
-                    self.bc.load(arr_slot);
-                    self.bc.load(i_slot2);
-                    self.bc.array_get();
-                    self.bc.store(elem_slot);
-
-                    self.gen_stmts_slice(body, scope)?;
-                    self.emit_label(&arr_cont);
-                    self.bc.load(i_slot2);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot2);
-                    self.emit_jmp(&arr_start);
-
-                    self.emit_label(&arr_end);
-                    scope.loop_stack.pop();
-                    self.emit_label(&merge_label);
+                    self.emit_label(&cont_label);
+                    self.emit_jmp(&start_label);
                 }
                 self.emit_label(&end_label);
 
@@ -2522,6 +2411,15 @@ impl<'a> CodeGen<'a> {
                 self.emit_label(&end_label);
             }
             Expr::Call { callee, args } => {
+                // `.rev()` on a range/array compiles to the dedicated REVERSE
+                // opcode instead of a bound-method call, e.g. `(0..10).rev()`.
+                if let Expr::FieldAccess { object, field } = callee.as_ref() {
+                    if field == "rev" && args.is_empty() {
+                        self.gen_expr(object, scope)?;
+                        self.bc.reverse();
+                        return Ok(());
+                    }
+                }
                 // If callee is a simple Ident, use the existing name-resolution path.
                 if let Expr::Ident(name) = callee.as_ref() {
                     for arg in args {
@@ -2601,266 +2499,35 @@ impl<'a> CodeGen<'a> {
                 }
                 self.bc.new_array(elems.len() as u32);
             }
-            Expr::ListComp { expr, var, var2, iterable, condition, is_range, end } => {
+            Expr::ListComp { expr, var, var2, iterable, condition } => {
                 scope.push();
                 self.bc.new_array(0);
                 let result_slot = scope.declare_temp()? as u32;
                 self.bc.store(result_slot);
 
-                if *is_range {
-                    // --- Range: [expr for var in start..end] ---
-                    let slot = scope.declare(&var, false)? as u32;
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.store(slot);
-
-                    let loop_label = self.new_label("lc_range_loop_");
-                    let end_label = self.new_label("lc_range_end_");
-                    let skip_label = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
-
-                    self.emit_label(&loop_label);
-                    if let Some(end_expr) = end {
-                        self.bc.load(slot);
-                        self.gen_expr(end_expr, scope)?;
-                        self.bc.lt();
-                        self.emit_jz(&end_label);
-                    }
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
-
-                    self.bc.load(result_slot);
-                    self.gen_expr(expr, scope)?;
-                    self.bc.array_push();
-                    self.bc.store(result_slot);
-
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-
-                    self.bc.load(slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(slot);
-                    self.emit_jmp(&loop_label);
-
-                    self.emit_label(&end_label);
-                } else if let Some(val_var) = var2 {
-                    // --- Object iteration: [expr for k, v in obj] ---
-                    let obj_slot = scope.declare_temp()? as u32;
-                    let keys_slot = scope.declare_temp()? as u32;
-                    let len_slot = scope.declare_temp()? as u32;
-                    let i_slot = scope.declare_temp()? as u32;
-                    let key_slot = scope.declare(&var, false)? as u32;
-                    let val_slot = scope.declare(&val_var, false)? as u32;
-
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.store(obj_slot);
-                    self.bc.load(obj_slot);
-                    self.bc.object_keys();
-                    self.bc.store(keys_slot);
-                    self.bc.load(keys_slot);
-                    self.bc.array_len();
-                    self.bc.store(len_slot);
-                    self.emit_const(Constant::Integer(0));
-                    self.bc.store(i_slot);
-
-                    let loop_label = self.new_label("lc_loop_");
-                    let end_label = self.new_label("lc_end_");
-                    let skip_label = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
-
-                    self.emit_label(&loop_label);
-                    self.bc.load(i_slot);
-                    self.bc.load(len_slot);
-                    self.bc.lt();
-                    self.emit_jz(&end_label);
-
-                    // key = keys[i]; value = obj[key]
-                    self.bc.load(keys_slot);
-                    self.bc.load(i_slot);
-                    self.bc.array_get();
-                    self.bc.store(key_slot);
-                    self.bc.load(obj_slot);
-                    self.bc.load(key_slot);
-                    self.bc.get_attr();
-                    self.bc.store(val_slot);
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
-
-                    self.bc.load(result_slot);
-                    self.gen_expr(expr, scope)?;
-                    self.bc.array_push();
-                    self.bc.store(result_slot);
-
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-
-                    self.bc.load(i_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot);
-                    self.emit_jmp(&loop_label);
-
-                    self.emit_label(&end_label);
-                } else {
-                    // --- Single-var iteration: array or object ---
-                    // Runtime dispatch: DUP, IS_OBJ to decide path
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.dup();
-                    self.bc.is_obj();
-                    let arr_label = self.new_label("lc_arr_");
-                    let merge_label = self.new_label("lc_merge_");
-
-                    self.emit_jz(&arr_label);
-
-                    // Declare loop var once for both paths
-                    let var_slot = scope.declare(var, false)? as u32;
-
-                    // == Object path: iterate keys ==
-                    let obj_slot = scope.declare_temp()? as u32;
-                    self.bc.store(obj_slot);
-                    let keys_slot = scope.declare_temp()? as u32;
-                    self.bc.load(obj_slot);
-                    self.bc.object_keys();
-                    self.bc.store(keys_slot);
-                    self.bc.load(keys_slot);
-                    self.bc.array_len();
-                    let len_slot = scope.declare_temp()? as u32;
-                    self.bc.store(len_slot);
-                    self.emit_const(Constant::Integer(0));
-                    let i_slot = scope.declare_temp()? as u32;
-                    self.bc.store(i_slot);
-
-                    let loop_label = self.new_label("lc_loop_");
-                    let end_label = self.new_label("lc_end_");
-                    let skip_label = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
-
-                    self.emit_label(&loop_label);
-                    self.bc.load(i_slot);
-                    self.bc.load(len_slot);
-                    self.bc.lt();
-                    self.emit_jz(&end_label);
-                    self.bc.load(keys_slot);
-                    self.bc.load(i_slot);
-                    self.bc.array_get();
-                    self.bc.store(var_slot);
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
-                    self.bc.load(result_slot);
-                    self.gen_expr(expr, scope)?;
-                    self.bc.array_push();
-                    self.bc.store(result_slot);
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-                    self.bc.load(i_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot);
-                    self.emit_jmp(&loop_label);
-                    self.emit_label(&end_label);
-                    self.emit_jmp(&merge_label);
-
-                    // == Array path ==
-                    self.emit_label(&arr_label);
-                    let arr_slot = scope.declare_temp()? as u32;
-                    self.bc.store(arr_slot);
-                    self.bc.load(arr_slot);
-                    self.bc.array_len();
-                    let len_slot2 = scope.declare_temp()? as u32;
-                    self.bc.store(len_slot2);
-                    self.emit_const(Constant::Integer(0));
-                    let i_slot2 = scope.declare_temp()? as u32;
-                    self.bc.store(i_slot2);
-
-                    let loop_label2 = self.new_label("lc_loop_");
-                    let end_label2 = self.new_label("lc_end_");
-                    let skip_label2 = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
-
-                    self.emit_label(&loop_label2);
-                    self.bc.load(i_slot2);
-                    self.bc.load(len_slot2);
-                    self.bc.lt();
-                    self.emit_jz(&end_label2);
-                    self.bc.load(arr_slot);
-                    self.bc.load(i_slot2);
-                    self.bc.array_get();
-                    self.bc.store(var_slot);
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label2.clone().unwrap());
-                    }
-                    self.bc.load(result_slot);
-                    self.gen_expr(expr, scope)?;
-                    self.bc.array_push();
-                    self.bc.store(result_slot);
-                    if let Some(ref label) = skip_label2 {
-                        self.emit_label(label);
-                    }
-                    self.bc.load(i_slot2);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot2);
-                    self.emit_jmp(&loop_label2);
-                    self.emit_label(&end_label2);
-
-                    // Merge
-                    self.emit_label(&merge_label);
-                }
-                // LOAD result
-                self.bc.load(result_slot);
-                scope.pop();
-            }
-            Expr::ObjectComp { key, value, var, var2, iterable, condition } => {
-                scope.push();
-                // Create empty object
-                self.bc.new_obj();
-                let result_slot = scope.declare_temp()? as u32;
-                self.bc.store(result_slot);
+                let loop_label = self.new_label("lc_loop_");
+                let end_label = self.new_label("lc_end_");
+                let skip_label = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
 
                 if let Some(val_var) = var2 {
-                    // --- Object iteration: {key: val for k, v in obj} ---
+                    // --- Two-var: [expr for k, v in obj] ---
                     let obj_slot = scope.declare_temp()? as u32;
-                    let keys_slot = scope.declare_temp()? as u32;
-                    let len_slot = scope.declare_temp()? as u32;
-                    let i_slot = scope.declare_temp()? as u32;
-                    let key_slot = scope.declare(&var, false)? as u32;
+                    let it_slot = scope.declare_temp()? as u32;
+                    let key_slot = scope.declare(var, false)? as u32;
                     let val_slot = scope.declare(&val_var, false)? as u32;
 
+                    // Evaluate the iterable first so a loop variable shadowing an
+                    // outer name can't leak into the iterable expression.
                     self.gen_expr(iterable, scope)?;
+                    self.bc.dup();
                     self.bc.store(obj_slot);
-                    self.bc.load(obj_slot);
-                    self.bc.object_keys();
-                    self.bc.store(keys_slot);
-                    self.bc.load(keys_slot);
-                    self.bc.array_len();
-                    self.bc.store(len_slot);
-                    self.emit_const(Constant::Integer(0));
-                    self.bc.store(i_slot);
-
-                    let loop_label = self.new_label("oc_loop_");
-                    let end_label = self.new_label("oc_end_");
-                    let skip_label = if condition.is_some() { Some(self.new_label("oc_skip_")) } else { None };
+                    self.bc.iter_new();
+                    self.bc.store(it_slot);
 
                     self.emit_label(&loop_label);
-                    self.bc.load(i_slot);
-                    self.bc.load(len_slot);
-                    self.bc.lt();
+                    self.bc.load(it_slot);
+                    self.bc.iter_next();
                     self.emit_jz(&end_label);
-
-                    // key = keys[i]
-                    self.bc.load(keys_slot);
-                    self.bc.load(i_slot);
-                    self.bc.array_get();
                     self.bc.store(key_slot);
                     // value = obj[key]
                     self.bc.load(obj_slot);
@@ -2873,137 +2540,147 @@ impl<'a> CodeGen<'a> {
                         self.emit_jz(&skip_label.clone().unwrap());
                     }
 
-                    // LOAD result, gen key, TOSTR, gen value, SET_ATTR (modifies in-place)
                     self.bc.load(result_slot);
-                    self.gen_expr(key, scope)?;
-                    self.bc.tostr();
-                    self.gen_expr(value, scope)?;
-                    self.bc.set_attr();
+                    self.gen_expr(expr, scope)?;
+                    self.bc.array_push();
+                    self.bc.store(result_slot);
 
                     if let Some(ref label) = skip_label {
                         self.emit_label(label);
                     }
-
-                    self.bc.load(i_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot);
                     self.emit_jmp(&loop_label);
-
                     self.emit_label(&end_label);
                 } else {
-                    // --- Single-var iteration over array or object ---
+                    // --- Single-var: [expr for e in iterable] ---
+                    let it_slot = scope.declare_temp()? as u32;
                     self.gen_expr(iterable, scope)?;
-                    self.bc.dup();
-                    self.bc.is_obj();
-                    let arr_label = self.new_label("oc_arr_");
-                    let merge_label = self.new_label("oc_merge_");
-
-                    self.emit_jz(&arr_label);
-
-                    // Declare loop var once for both paths
+                    self.bc.iter_new();
+                    self.bc.store(it_slot);
                     let var_slot = scope.declare(var, false)? as u32;
 
-                    // == Object path: iterate keys ==
-                    let obj_slot = scope.declare_temp()? as u32;
-                    self.bc.store(obj_slot);
-                    let keys_slot = scope.declare_temp()? as u32;
-                    self.bc.load(obj_slot);
-                    self.bc.object_keys();
-                    self.bc.store(keys_slot);
-                    self.bc.load(keys_slot);
-                    self.bc.array_len();
-                    let len_slot = scope.declare_temp()? as u32;
-                    self.bc.store(len_slot);
-                    self.emit_const(Constant::Integer(0));
-                    let i_slot = scope.declare_temp()? as u32;
-                    self.bc.store(i_slot);
-
-                    let loop_label = self.new_label("oc_loop_");
-                    let end_label = self.new_label("oc_end_");
-                    let skip_label = if condition.is_some() { Some(self.new_label("oc_skip_")) } else { None };
-
                     self.emit_label(&loop_label);
-                    self.bc.load(i_slot);
-                    self.bc.load(len_slot);
-                    self.bc.lt();
+                    self.bc.load(it_slot);
+                    self.bc.iter_next();
                     self.emit_jz(&end_label);
-                    self.bc.load(keys_slot);
-                    self.bc.load(i_slot);
-                    self.bc.array_get();
                     self.bc.store(var_slot);
 
                     if let Some(cond) = condition {
                         self.gen_expr(cond, scope)?;
                         self.emit_jz(&skip_label.clone().unwrap());
                     }
+
                     self.bc.load(result_slot);
-                    self.gen_expr(key, scope)?;
-                    self.bc.tostr();
-                    self.gen_expr(value, scope)?;
-                    self.bc.set_attr();
+                    self.gen_expr(expr, scope)?;
+                    self.bc.array_push();
+                    self.bc.store(result_slot);
+
                     if let Some(ref label) = skip_label {
                         self.emit_label(label);
                     }
-                    self.bc.load(i_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot);
                     self.emit_jmp(&loop_label);
                     self.emit_label(&end_label);
-                    self.emit_jmp(&merge_label);
-
-                    // == Array path ==
-                    self.emit_label(&arr_label);
-                    let arr_slot = scope.declare_temp()? as u32;
-                    self.bc.store(arr_slot);
-                    self.bc.load(arr_slot);
-                    self.bc.array_len();
-                    let len_slot2 = scope.declare_temp()? as u32;
-                    self.bc.store(len_slot2);
-                    self.emit_const(Constant::Integer(0));
-                    let i_slot2 = scope.declare_temp()? as u32;
-                    self.bc.store(i_slot2);
-
-                    let loop_label2 = self.new_label("oc_loop_");
-                    let end_label2 = self.new_label("oc_end_");
-                    let skip_label2 = if condition.is_some() { Some(self.new_label("oc_skip_")) } else { None };
-
-                    self.emit_label(&loop_label2);
-                    self.bc.load(i_slot2);
-                    self.bc.load(len_slot2);
-                    self.bc.lt();
-                    self.emit_jz(&end_label2);
-                    self.bc.load(arr_slot);
-                    self.bc.load(i_slot2);
-                    self.bc.array_get();
-                    self.bc.store(var_slot);
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label2.clone().unwrap());
-                    }
-                    self.bc.load(result_slot);
-                    self.gen_expr(key, scope)?;
-                    self.bc.tostr();
-                    self.gen_expr(value, scope)?;
-                    self.bc.set_attr();
-                    if let Some(ref label) = skip_label2 {
-                        self.emit_label(label);
-                    }
-                    self.bc.load(i_slot2);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.add();
-                    self.bc.store(i_slot2);
-                    self.emit_jmp(&loop_label2);
-                    self.emit_label(&end_label2);
-
-                    // Merge
-                    self.emit_label(&merge_label);
                 }
                 // LOAD result
                 self.bc.load(result_slot);
                 scope.pop();
+            }
+            Expr::ObjectComp { key, value, var, var2, iterable, condition } => {
+                scope.push();
+                // Create empty object
+                self.bc.new_obj();
+                let result_slot = scope.declare_temp()? as u32;
+                self.bc.store(result_slot);
+
+                let loop_label = self.new_label("oc_loop_");
+                let end_label = self.new_label("oc_end_");
+                let skip_label = if condition.is_some() { Some(self.new_label("oc_skip_")) } else { None };
+
+                if let Some(val_var) = var2 {
+                    // --- Two-var: {key: val for k, v in obj} ---
+                    let obj_slot = scope.declare_temp()? as u32;
+                    let it_slot = scope.declare_temp()? as u32;
+                    let key_slot = scope.declare(var, false)? as u32;
+                    let val_slot = scope.declare(&val_var, false)? as u32;
+
+                    self.gen_expr(iterable, scope)?;
+                    self.bc.dup();
+                    self.bc.store(obj_slot);
+                    self.bc.iter_new();
+                    self.bc.store(it_slot);
+
+                    self.emit_label(&loop_label);
+                    self.bc.load(it_slot);
+                    self.bc.iter_next();
+                    self.emit_jz(&end_label);
+                    // key from iterator
+                    self.bc.store(key_slot);
+                    // value = obj[key]
+                    self.bc.load(obj_slot);
+                    self.bc.load(key_slot);
+                    self.bc.get_attr();
+                    self.bc.store(val_slot);
+
+                    if let Some(cond) = condition {
+                        self.gen_expr(cond, scope)?;
+                        self.emit_jz(&skip_label.clone().unwrap());
+                    }
+
+                    self.bc.load(result_slot);
+                    self.gen_expr(key, scope)?;
+                    self.bc.tostr();
+                    self.gen_expr(value, scope)?;
+                    self.bc.set_attr();
+
+                    if let Some(ref label) = skip_label {
+                        self.emit_label(label);
+                    }
+                    self.emit_jmp(&loop_label);
+                    self.emit_label(&end_label);
+                } else {
+                    // --- Single-var: {key: val for e in iterable} ---
+                    let it_slot = scope.declare_temp()? as u32;
+                    self.gen_expr(iterable, scope)?;
+                    self.bc.iter_new();
+                    self.bc.store(it_slot);
+                    let var_slot = scope.declare(var, false)? as u32;
+
+                    self.emit_label(&loop_label);
+                    self.bc.load(it_slot);
+                    self.bc.iter_next();
+                    self.emit_jz(&end_label);
+                    self.bc.store(var_slot);
+
+                    if let Some(cond) = condition {
+                        self.gen_expr(cond, scope)?;
+                        self.emit_jz(&skip_label.clone().unwrap());
+                    }
+
+                    self.bc.load(result_slot);
+                    self.gen_expr(key, scope)?;
+                    self.bc.tostr();
+                    self.gen_expr(value, scope)?;
+                    self.bc.set_attr();
+
+                    if let Some(ref label) = skip_label {
+                        self.emit_label(label);
+                    }
+                    self.emit_jmp(&loop_label);
+                    self.emit_label(&end_label);
+                }
+                // LOAD result
+                self.bc.load(result_slot);
+                scope.pop();
+            }
+            Expr::Range { start, end, inclusive } => {
+                // Evaluate `start`, then `end`, then build the first-class range.
+                // RANGE pops end then start; RANGE_INC is the `..=` form.
+                self.gen_expr(start, scope)?;
+                self.gen_expr(end, scope)?;
+                if *inclusive {
+                    self.bc.range_inc();
+                } else {
+                    self.bc.range();
+                }
             }
             Expr::Lambda { params, body } => {
                 // Compile as an anonymous function and emit a CLOSURE.
@@ -4199,6 +3876,103 @@ mod tests {
                 count = count + 1;
             }
             if count == 5 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- First-class ranges & iterator protocol ----
+
+    #[test]
+    fn test_range_rev_descending() {
+        // `(0..5).rev()` iterates 4, 3, 2, 1, 0.
+        let code = "
+            let s = 0;
+            for i in (0..5).rev() {
+                s = s * 10 + i;
+            }
+            if s == 43210 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_range_inclusive() {
+        let code = "
+            let sum = 0;
+            for i in 0..=5 {
+                sum = sum + i;
+            }
+            if sum == 15 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_range_is_first_class_and_reusable() {
+        // A range can be stored, passed around, and iterated multiple times.
+        let code = "
+            fn sum(r) {
+                let t = 0;
+                for x in r { t = t + x; }
+                return t;
+            }
+            let r = 1..5;
+            if sum(r) == 10 { if sum(r) == 10 { return 1; } }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_for_each_string_chars() {
+        // Strings iterate as integer character codes.
+        let code = "
+            let n = 0;
+            let total = 0;
+            for ch in \"abc\" {
+                n = n + 1;
+                total = total + ch;
+            }
+            if n == 3 { if total == 97 + 98 + 99 { return 1; } }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_array_rev() {
+        let code = "
+            let a = [1, 2, 3];
+            let s = 0;
+            for e in a.rev() {
+                s = s * 10 + e;
+            }
+            if s == 321 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_listcomp_range_rev_inclusive() {
+        // Array equality compares identity, so encode each list as an integer.
+        let code = "
+            fn toint(a) {
+                let v = 0;
+                for x in a { v = v * 10 + x; }
+                return v;
+            }
+            let fwd = [x for x in 0..5];
+            if toint(fwd) == 1234 {
+                let rev = [x for x in (0..5).rev()];
+                if toint(rev) == 43210 {
+                    let inc = [x for x in 0..=3];
+                    if toint(inc) == 123 { return 1; }
+                }
+            }
             return 0;
         ";
         assert_eq!(run_script(code).unwrap(), 1);

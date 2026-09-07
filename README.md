@@ -100,7 +100,8 @@ if x > 0 { print("positive") }
 else if x < 0 { print("negative") }
 else { print("zero") }
 
-for i in 0..10 { print(i) }          // range
+for i in 0..10 { print(i) }          // range (exclusive)
+for i in (0..10).rev() { print(i) }  // reversed range
 for e in [1, 2, 3] { print(e) }      // collection
 for k, v in {a: 1, b: 2} { }         // object iteration
 ```
@@ -110,6 +111,7 @@ for k, v in {a: 1, b: 2} { }         // object iteration
 ```js
 let squares = [x * x for x in [1, 2, 3, 4]]      // → [1, 4, 9, 16]
 let evens = [x for x in 0..10 if x % 2 == 0]      // → [0, 2, 4, 6, 8]
+let down = [x for x in (0..5).rev()]              // → [4, 3, 2, 1, 0]
 let keys = [k for k, v in {a: 1, b: 2}]           // → ["a", "b"]
 ```
 
