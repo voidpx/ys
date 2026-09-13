@@ -1,4 +1,71 @@
+use std::collections::HashMap;
 
+/// Higher-level builder that manages a `Module` and a current `ByteCodeBuilder`
+/// for the function being compiled.  The compiler uses this directly instead of
+/// emitting text assembly.
+#[derive(Debug, Clone)]
+pub struct ModuleBuilder {
+    pub module: Module,
+    pub func_name_to_idx: HashMap<String, usize>,
+}
+
+impl ModuleBuilder {
+    pub fn new(name: &str) -> Self {
+        ModuleBuilder {
+            module: Module::new(name.to_string(), 1),
+            func_name_to_idx: HashMap::new(),
+        }
+    }
+
+    /// Add a constant to the pool and return its index.
+    pub fn add_constant(&mut self, c: Constant) -> usize {
+        self.module.add_constant(c)
+    }
+
+    /// Reserve a new function slot and return its index.
+    pub fn add_function(&mut self, name: &str, num_upvalues: u32) -> usize {
+        let idx = self.module.add_function(Function::new(
+            name.to_string(),
+            0,
+            num_upvalues,
+            vec![],
+            ExceptionTable::new(),
+        ));
+        self.func_name_to_idx.insert(name.to_string(), idx);
+        idx
+    }
+
+    /// Get the function index for a name.  If it doesn't exist yet, add it
+    /// (with 0 upvalues as default — callers should use `add_function` with
+    /// the real upvalue count before finalising).
+    pub fn get_or_add_function(&mut self, name: &str, num_upvalues: u32) -> usize {
+        if let Some(&idx) = self.func_name_to_idx.get(name) {
+            idx
+        } else {
+            self.add_function(name, num_upvalues)
+        }
+    }
+
+    /// Set function flags (e.g. FUNC_ASYNC).
+    pub fn set_function_flags(&mut self, idx: usize, flags: u8) {
+        self.module.functions[idx].flags |= flags;
+    }
+
+    /// Finish a function with instructions, exception table, and line table.
+    pub fn finish_function_with_lines(
+        &mut self, idx: usize, bytecode: Vec<u8>, exception_table: ExceptionTable,
+        line_entries: Vec<LineEntry>,
+    ) {
+        self.module.functions[idx].instructions = bytecode;
+        self.module.functions[idx].exception_table = exception_table;
+        self.module.functions[idx].line_table = line_entries;
+    }
+
+    /// build it
+    pub fn build(self) -> Module {
+        self.module
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
@@ -623,5 +690,5 @@ mod tests {
         assert_eq!(f.num_upvalues, 2);
     }
 
-    use crate::vm::OpCode;
+    use crate::opcodes::OpCode;
 }

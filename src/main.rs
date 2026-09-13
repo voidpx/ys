@@ -1,9 +1,13 @@
+mod lexer;
+mod parser;
+mod codegen;
+mod compiler;
 mod vm;
 mod assembler;
-mod compiler;
 mod module;
 mod builtin;
 mod disassembler;
+mod opcodes;
 
 
 use std::collections::HashMap;
@@ -15,12 +19,12 @@ use clap::{Parser, Subcommand};
 
 use module::Module;
 
-/// YS scripting language interpreter and toolchain.
+/// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
 #[command(
     name = "ys",
     version,
-    about = "Y scripting language interpreter and toolchain",
+    about = "The Y scripting language interpreter and toolchain",
     propagate_version = true
 )]
 struct Cli {

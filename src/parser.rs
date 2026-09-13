@@ -1,0 +1,908 @@
+use crate::lexer::Token;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Mod,
+    Eq, NotEq, Lt, LtEq, Gt, GtEq,
+    BitAnd, BitOr, BitXor, Shl, Shr, LogShr,
+    And, Or
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnOp { Neg, BitNot, Not }
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    IntLit(i64),
+    FloatLit(f64),
+    StringLit(String),
+    CharLit(char),
+    NullLit,
+    BoolLit(bool),
+    Ident(String),
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
+    Unary { op: UnOp, operand: Box<Expr> },
+    Call { callee: Box<Expr>, args: Vec<Expr> },
+    ObjectLit(Vec<(String, Expr)>),
+    ArrayLit(Vec<Expr>),
+    Lambda { params: Vec<String>, body: Vec<Stmt> },
+    FieldAccess { object: Box<Expr>, field: String },
+    Ternary { condition: Box<Expr>, then_branch: Box<Expr>, else_branch: Box<Expr> },
+    IndexAccess { object: Box<Expr>, index: Box<Expr> },
+    /// `a .. b` / `a ..= b` — a first-class, lazily evaluated range object.
+    Range { start: Box<Expr>, end: Box<Expr>, inclusive: bool },
+    ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
+    ObjectComp { key: Box<Expr>, value: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
+    // Await(Box<Expr>),
+    // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let { name: String, value: Expr, line: usize },
+    Const { name: String, value: Expr, line: usize },
+    Assign { name: String, value: Expr, line: usize },
+    FieldAssign { object: Expr, field: String, value: Expr, line: usize },
+    IndexAssign { object: Expr, index: Expr, value: Expr, line: usize },
+    If {
+        condition: Expr,
+        then_block: Vec<Stmt>,
+        else_if_blocks: Vec<(Expr, Vec<Stmt>)>,
+        else_block: Option<Vec<Stmt>>,
+        line: usize,
+    },
+    For {
+        var: String,
+        var2: Option<String>, // second variable (for k,v in object)
+        iterable: Expr,       // any iterable expression (range, array, string, object)
+        body: Vec<Stmt>,
+        line: usize,
+    },
+    Return { value: Option<Expr>, line: usize },
+    Break { line: usize },
+    Continue { line: usize },
+    ExprStmt { expr: Expr, line: usize },
+    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, is_async: bool },
+    Import { names: Vec<String>, module: String, line: usize },
+    ImportModule { path: String, alias: String, line: usize },
+    Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
+    Try {
+        try_block: Vec<Stmt>,
+        catch_block: Option<(String, Vec<Stmt>)>, // variable name and block
+        finally_block: Option<Vec<Stmt>>,
+        line: usize,
+    },
+    Throw { expr: Expr, line: usize },
+    // Yield { line: usize },
+}
+
+// ===== Parser =====
+
+pub struct Parser {
+    tokens: Vec<(Token, usize)>,
+    pos: usize,
+}
+
+impl Parser {
+    pub fn new(tokens: Vec<(Token, usize)>) -> Self {
+        Parser { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token { &self.tokens[self.pos].0 }
+    fn line(&self) -> usize { self.tokens[self.pos].1 }
+
+    fn advance(&mut self) -> (Token, usize) {
+        let t = self.tokens[self.pos].clone();
+        if self.pos + 1 < self.tokens.len() { self.pos += 1; }
+        t
+    }
+
+    fn expect(&mut self, expected: &Token) -> Result<usize, String> {
+        let line = self.line();
+        if self.peek() == expected {
+            self.advance();
+            Ok(line)
+        } else {
+            Err(format!("Expected {:?}, got {:?} on line {}", expected, self.peek(), line))
+        }
+    }
+
+    /// Optionally consume a semicolon if present.
+    fn skip_semi(&mut self) {
+        if *self.peek() == Token::Semicolon {
+            self.advance();
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, String> {
+        let line = self.line();
+        if let Token::Ident(_) = self.peek() {
+            if let (Token::Ident(name), _) = self.advance() { Ok(name) }
+            else { unreachable!() }
+        } else {
+            Err(format!("Expected identifier, got {:?} on line {}", self.peek(), line))
+        }
+    }
+
+    pub fn parse(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut stmts = Vec::new();
+        while *self.peek() != Token::Eof {
+            stmts.extend(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Vec<Stmt>, String> {
+        match self.peek().clone() {
+            Token::Fn => Ok(vec![self.parse_fn_decl(false)?]),
+            Token::Export => Ok(vec![self.parse_export()?]),
+            Token::Import => Ok(vec![self.parse_import()?]),
+            Token::Let => self.parse_let(),
+            Token::Const => self.parse_const(),
+            Token::If => Ok(vec![self.parse_if()?]),
+            Token::For => Ok(vec![self.parse_for()?]),
+            Token::Return => Ok(vec![self.parse_return()?]),
+            Token::Try => Ok(vec![self.parse_try()?]),
+            Token::Break => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break { line }]) }
+            Token::Continue => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue { line }]) }
+            Token::Throw => Ok(vec![self.parse_throw()?]),
+            _ => Ok(vec![self.parse_assign_or_expr_stmt(true)?]),
+        }
+    }
+
+    fn parse_throw(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume throw
+        let expr = self.parse_expr()?;
+        self.skip_semi();
+        Ok(Stmt::Throw { expr, line })
+    }
+
+    fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume fn
+        let name = self.expect_ident()?;
+        self.expect(&Token::LParen)?;
+        let mut params = Vec::new();
+        if *self.peek() != Token::RParen {
+            params.push(self.expect_ident()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                params.push(self.expect_ident()?);
+            }
+        }
+        self.expect(&Token::RParen)?;
+        let body = self.parse_block()?;
+        Ok(Stmt::FnDecl { name, params, body, line, is_async })
+    }
+
+    fn parse_export(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume export
+        self.expect(&Token::Fn)?;
+        let name = self.expect_ident()?;
+        self.expect(&Token::LParen)?;
+        let mut params = Vec::new();
+        if *self.peek() != Token::RParen {
+            params.push(self.expect_ident()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                params.push(self.expect_ident()?);
+            }
+        }
+        self.expect(&Token::RParen)?;
+        let body = self.parse_block()?;
+        Ok(Stmt::Export { name, params, body, line })
+    }
+
+    fn parse_import(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume `import`
+
+        // Check for module-as syntax: import "path" as alias
+        // or: import ident as alias
+        if matches!(self.peek(), Token::StringLit(_)) || *self.peek() == Token::As {
+            // If `as` appears first, it must be an ident-as syntax.
+            // Actually, only string-lit-as makes sense.
+        }
+        if matches!(self.peek(), Token::StringLit(_)) {
+            // Peek ahead: if followed by `as`, it's module-as import.
+            let path = if let (Token::StringLit(s), _) = self.advance() { s } else { unreachable!() };
+            if *self.peek() == Token::As {
+                self.advance(); // consume `as`
+                let alias = self.expect_ident()?;
+                self.skip_semi();
+                return Ok(Stmt::ImportModule { path, alias, line });
+            }
+            // Fell through — string alone isn't valid; fall back to error below.
+            return Err(format!("Expected 'as' after module path on line {}", self.line()));
+        }
+
+        // Original named-import syntax: import { names } from module
+        self.expect(&Token::LBrace)?;
+        let mut names = Vec::new();
+        if *self.peek() != Token::RBrace {
+            names.push(self.expect_ident()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                names.push(self.expect_ident()?);
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        // expect "from" keyword, then module name
+        let from_name = self.expect_ident()?;
+        if from_name != "from" {
+            return Err(format!("Expected 'from' after import names, got '{}' on line {}", from_name, self.line()));
+        }
+        let module = match self.peek() {
+            Token::Ident(_) => {
+                if let (Token::Ident(m), _) = self.advance() { m } else { unreachable!() }
+            }
+            Token::StringLit(_) => {
+                if let (Token::StringLit(m), _) = self.advance() { m } else { unreachable!() }
+            }
+            _ => {
+                return Err(format!("Expected module name after 'from', got {:?} on line {}", self.peek(), self.line()));
+            }
+        };
+        self.skip_semi();
+        Ok(Stmt::Import { names, module, line })
+    }
+
+    fn parse_let(&mut self) -> Result<Vec<Stmt>, String> {
+        let let_line = self.line();
+        self.advance(); // consume let
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            let value = self.parse_expr()?;
+            stmts.push(Stmt::Let { name, value, line: let_line });
+            if *self.peek() != Token::Comma { break; }
+            self.advance(); // consume comma
+        }
+        self.skip_semi();
+        Ok(stmts)
+    }
+
+    fn parse_const(&mut self) -> Result<Vec<Stmt>, String> {
+        let const_line = self.line();
+        self.advance(); // consume const
+        let mut stmts = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            let value = self.parse_expr()?;
+            stmts.push(Stmt::Const { name, value, line: const_line });
+            if *self.peek() != Token::Comma { break; }
+            self.advance(); // consume comma
+        }
+        self.skip_semi();
+        Ok(stmts)
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume if
+        let condition = self.parse_expr()?;
+        let then_block = self.parse_stmt_or_block()?;
+        let mut else_if_blocks = Vec::new();
+        let mut else_block = None;
+        while *self.peek() == Token::Else {
+            self.advance(); // consume else
+            if *self.peek() == Token::If {
+                self.advance(); // consume if
+                let cond = self.parse_expr()?;
+                let block = self.parse_stmt_or_block()?;
+                else_if_blocks.push((cond, block));
+            } else {
+                else_block = Some(self.parse_stmt_or_block()?);
+                break;
+            }
+        }
+        Ok(Stmt::If { condition, then_block, else_if_blocks, else_block, line })
+    }
+
+    /// Parse either a `{ ... }` block or a single statement (for if/else branches).
+    fn parse_stmt_or_block(&mut self) -> Result<Vec<Stmt>, String> {
+        if *self.peek() == Token::LBrace {
+            self.parse_block()
+        } else {
+            self.parse_stmt()
+        }
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, String> {
+        let for_line = self.line();
+        self.advance(); // consume for
+        // Infinite loop: `for { ... }`
+        if *self.peek() == Token::LBrace {
+            let body = self.parse_block()?;
+            return Ok(Stmt::For {
+                var: String::new(),
+                var2: None,
+                iterable: Expr::NullLit,
+                body,
+                line: for_line,
+            });
+        }
+
+        let var = self.expect_ident()?;
+
+        // Check for `k, v in` (two loop variables)
+        let var2 = if *self.peek() == Token::Comma {
+            self.advance(); // consume comma
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+
+        // expect "in"
+        let in_name = self.expect_ident()?;
+        if in_name != "in" {
+            return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
+        }
+
+        // The iterable is any expression producing a first-class iterable:
+        // a range (`0..10`, `0..=10`, possibly `.rev()`ed), an array, a
+        // string, or an object (`for k, v in obj`).
+        let iterable = self.parse_expr()?;
+
+        let body = if *self.peek() == Token::LBrace {
+            self.parse_block()?
+        } else {
+            // single statement loop body
+            self.parse_stmt()?
+        };
+        Ok(Stmt::For { var, var2, iterable, body, line: for_line })
+    }
+
+    fn parse_return(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume return
+        if *self.peek() == Token::Semicolon {
+            self.advance();
+            Ok(Stmt::Return { value: None, line })
+        } else {
+            let expr = self.parse_expr()?;
+            self.skip_semi();
+            Ok(Stmt::Return { value: Some(expr), line })
+        }
+    }
+
+    fn parse_try(&mut self) -> Result<Stmt, String> {
+        let try_line = self.line();
+        self.advance(); // consume try
+        let try_block = self.parse_block()?;
+        
+        let mut catch_block = None;
+        let mut finally_block = None;
+        
+        // Parse optional catch block
+        if *self.peek() == Token::Catch {
+            self.advance(); // consume catch
+            self.expect(&Token::LParen)?;
+            let var_name = self.expect_ident()?;
+            self.expect(&Token::RParen)?;
+            let block = self.parse_block()?;
+            catch_block = Some((var_name, block));
+        }
+        
+        // Parse optional finally block
+        if *self.peek() == Token::Finally {
+            self.advance(); // consume finally
+            finally_block = Some(self.parse_block()?);
+        }
+        
+        if catch_block.is_none() && finally_block.is_none() {
+            return Err(format!("try block must have catch or finally on line {}", self.line()));
+        }
+        
+        Ok(Stmt::Try {
+            try_block,
+            catch_block,
+            finally_block,
+            line: try_line,
+        })
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.expect(&Token::LBrace)?;
+        let mut stmts = Vec::new();
+        while *self.peek() != Token::RBrace {
+            if *self.peek() == Token::Eof {
+                return Err(format!("Unterminated block, expected '}}' on line {}", self.line()));
+            }
+            stmts.extend(self.parse_stmt()?);
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(stmts)
+    }
+
+    fn parse_assign_or_expr_stmt(&mut self, expect_semi: bool) -> Result<Stmt, String> {
+        let line = self.line();
+        let expr = self.parse_expr()?;
+
+        // Check for assignment or compound assignment.
+        let assign_op: Option<Option<BinOp>> = match self.peek() {
+            Token::Eq => { self.advance(); Some(None) }
+            Token::PlusEq => { self.advance(); Some(Some(BinOp::Add)) }
+            Token::MinusEq => { self.advance(); Some(Some(BinOp::Sub)) }
+            Token::StarEq => { self.advance(); Some(Some(BinOp::Mul)) }
+            Token::SlashEq => { self.advance(); Some(Some(BinOp::Div)) }
+            Token::AmpEq => { self.advance(); Some(Some(BinOp::BitAnd)) }
+            Token::PipeEq => { self.advance(); Some(Some(BinOp::BitOr)) }
+            Token::CaretEq => { self.advance(); Some(Some(BinOp::BitXor)) }
+            Token::LtLtEq => { self.advance(); Some(Some(BinOp::Shl)) }
+            Token::GtGtEq => { self.advance(); Some(Some(BinOp::Shr)) }
+            Token::PercentEq => { self.advance(); Some(Some(BinOp::Mod)) }
+            _ => None,
+        };
+
+        match assign_op {
+            Some(None) => {
+                // plain `=`
+                let value = self.parse_expr()?;
+                if expect_semi { self.skip_semi(); }
+                match expr {
+                    Expr::Ident(name) => Ok(Stmt::Assign { name, value, line }),
+                    Expr::FieldAccess { object, field } => {
+                        Ok(Stmt::FieldAssign { object: *object, field, value, line })
+                    }
+                    Expr::IndexAccess { object, index } => {
+                        Ok(Stmt::IndexAssign { object: *object, index: *index, value, line })
+                    }
+                    _ => Err(format!("Invalid assignment target on line {}", self.line())),
+                }
+            }
+            Some(Some(binop)) => {
+                // compound like `+=` — desugar: x += v  →  x = x + v
+                let value = self.parse_expr()?;
+                if expect_semi { self.skip_semi(); }
+                match expr {
+                    Expr::Ident(name) => {
+                        let desugared = Expr::Binary {
+                            op: binop,
+                            left: Box::new(Expr::Ident(name.clone())),
+                            right: Box::new(value),
+                        };
+                        Ok(Stmt::Assign { name, value: desugared, line })
+                    }
+                    Expr::FieldAccess { object, field } => {
+                        let desugared = Expr::Binary {
+                            op: binop,
+                            left: Box::new(Expr::FieldAccess { object: object.clone(), field: field.clone() }),
+                            right: Box::new(value),
+                        };
+                        Ok(Stmt::FieldAssign { object: *object, field, value: desugared, line })
+                    }
+                    _ => Err(format!("Invalid assignment target on line {}", self.line())),
+                }
+            }
+            None => {
+                // no assignment — it's an expression statement
+                if expect_semi { self.skip_semi(); }
+                Ok(Stmt::ExprStmt { expr, line })
+            }
+        }
+    }
+
+    // ---- Expression Parsing (Precedence Climbing) ----
+
+    fn parse_expr(&mut self) -> Result<Expr, String> { self.parse_range() }
+
+    /// Range: `a .. b` (exclusive) or `a ..= b` (inclusive). Left-associative
+    /// and binds looser than `||`, so `.rev()` requires parentheses:
+    /// `(0..10).rev()`.
+    fn parse_range(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_ternary()?;
+        while matches!(self.peek(), Token::DotDot | Token::DotDotEq) {
+            let inclusive = *self.peek() == Token::DotDotEq;
+            self.advance(); // consume .. or ..=
+            let right = self.parse_ternary()?;
+            left = Expr::Range {
+                start: Box::new(left),
+                end: Box::new(right),
+                inclusive,
+            };
+        }
+        Ok(left)
+    }
+
+    /// Ternary: `condition ? then_branch : else_branch`
+    fn parse_ternary(&mut self) -> Result<Expr, String> {
+        let condition = self.parse_or()?;
+        if *self.peek() == Token::Question {
+            self.advance(); // consume ?
+            let then_branch = self.parse_ternary()?;
+            self.expect(&Token::Colon)?;
+            let else_branch = self.parse_ternary()?;
+            Ok(Expr::Ternary {
+                condition: Box::new(condition),
+                then_branch: Box::new(then_branch),
+                else_branch: Box::new(else_branch),
+            })
+        } else {
+            Ok(condition)
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_and()?;
+        while *self.peek() == Token::Or {
+            self.advance();
+            let right = self.parse_and()?;
+            left = Expr::Binary { op: BinOp::Or, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_bitor()?;
+        while *self.peek() == Token::And {
+            self.advance();
+            let right = self.parse_bitor()?;
+            left = Expr::Binary { op: BinOp::And, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+    
+    fn parse_bitor(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_bitxor()?;
+        while *self.peek() == Token::Pipe {
+            self.advance();
+            let right = self.parse_bitxor()?;
+            left = Expr::Binary { op: BinOp::BitOr, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_bitand()?;
+        while *self.peek() == Token::Caret {
+            self.advance();
+            let right = self.parse_bitand()?;
+            left = Expr::Binary { op: BinOp::BitXor, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_equality()?;
+        while *self.peek() == Token::Amp {
+            self.advance();
+            let right = self.parse_equality()?;
+            left = Expr::Binary { op: BinOp::BitAnd, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_equality(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_comparison()?;
+        loop {
+            let op = match self.peek() {
+                Token::EqEq => BinOp::Eq,
+                Token::BangEq => BinOp::NotEq,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_comparison()?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_shift()?;
+        loop {
+            let op = match self.peek() {
+                Token::Lt => BinOp::Lt,
+                Token::LtEq => BinOp::LtEq,
+                Token::Gt => BinOp::Gt,
+                Token::GtEq => BinOp::GtEq,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_shift()?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_additive()?;
+        loop {
+            let op = match self.peek() {
+                Token::LtLt => BinOp::Shl,
+                Token::GtGt => BinOp::Shr,
+                Token::GtGtGt => BinOp::LogShr,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_additive()?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Token::Plus => BinOp::Add,
+                Token::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Token::Star => BinOp::Mul,
+                Token::Slash => BinOp::Div,
+                Token::Percent => BinOp::Mod,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_unary()?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            Token::Minus => {
+                self.advance();
+                let operand = self.parse_unary()?;
+                // Constant fold negative literals
+                match operand {
+                    Expr::IntLit(n) => Ok(Expr::IntLit(-n)),
+                    Expr::FloatLit(f) => Ok(Expr::FloatLit(-f)),
+                    _ => Ok(Expr::Unary { op: UnOp::Neg, operand: Box::new(operand) }),
+                }
+            }
+            Token::Tilde => {
+                self.advance();
+                let operand = self.parse_unary()?;
+                Ok(Expr::Unary { op: UnOp::BitNot, operand: Box::new(operand) })
+            }
+            Token::Not => {
+                self.advance();
+                let operand = self.parse_unary()?;
+                Ok(Expr::Unary { op: UnOp::Not, operand: Box::new(operand) })
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Token::Dot => {
+                    self.advance();
+                    let field = self.expect_ident()?;
+                    expr = Expr::FieldAccess { object: Box::new(expr), field };
+                }
+                Token::LParen => {
+                    self.advance(); // consume (
+                    let mut args = Vec::new();
+                    if *self.peek() != Token::RParen {
+                        args.push(self.parse_expr()?);
+                        while *self.peek() == Token::Comma {
+                            self.advance();
+                            args.push(self.parse_expr()?);
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    expr = Expr::Call { callee: Box::new(expr), args };
+                }
+                Token::LBracket => {
+                    self.advance(); // consume [
+                    let index = self.parse_expr()?;
+                    self.expect(&Token::RBracket)?;
+                    expr = Expr::IndexAccess { object: Box::new(expr), index: Box::new(index) };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        let line = self.line();
+        match self.peek().clone() {
+            Token::Integer(n) => { self.advance(); Ok(Expr::IntLit(n)) }
+            Token::Float(f) => { self.advance(); Ok(Expr::FloatLit(f)) }
+            Token::StringLit(s) => { self.advance(); Ok(Expr::StringLit(s)) }
+            Token::CharLit(c) => { self.advance(); Ok(Expr::CharLit(c)) }
+            Token::Null => { self.advance(); Ok(Expr::NullLit) }
+            Token::BoolLit(b) => { self.advance(); Ok(Expr::BoolLit(b)) }
+            Token::Ident(name) => { self.advance(); Ok(Expr::Ident(name)) }
+            Token::Fn => {
+                self.advance(); // consume fn
+                self.expect(&Token::LParen)?;
+                let mut params = Vec::new();
+                if *self.peek() != Token::RParen {
+                    params.push(self.expect_ident()?);
+                    while *self.peek() == Token::Comma {
+                        self.advance();
+                        params.push(self.expect_ident()?);
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                let body = if *self.peek() == Token::LBrace {
+                    self.parse_block()?
+                } else {
+                    let expr = self.parse_expr()?;
+                    vec![Stmt::Return { value: Some(expr), line }]
+                };
+                Ok(Expr::Lambda { params, body })
+            }
+            Token::LParen => {
+                self.advance(); // consume (
+                // Only try lambda if content looks like params: starts with ident or is `)`.
+                if matches!(self.peek(), Token::Ident(_)) || *self.peek() == Token::RParen {
+                    let saved_pos = self.pos;
+                    let mut params = Vec::new();
+                    let mut ok = true;
+                    if *self.peek() != Token::RParen {
+                        // Try to parse comma-separated idents.
+                        loop {
+                            match self.peek() {
+                                Token::Ident(_) => {
+                                    if let Token::Ident(p) = self.advance().0 { params.push(p); }
+                                    else { ok = false; break; }
+                                    if *self.peek() == Token::Comma { self.advance(); continue; }
+                                    break;
+                                }
+                                _ => { ok = false; break; }
+                            }
+                        }
+                    }
+                    if ok && *self.peek() == Token::RParen {
+                        self.advance(); // consume )
+                        if *self.peek() == Token::Arrow {
+                            self.advance(); // consume =>
+                            let body = if *self.peek() == Token::LBrace {
+                                self.parse_block()?
+                            } else {
+                                let expr = self.parse_expr()?;
+                                let line = self.line();
+                                vec![Stmt::Return { value: Some(expr), line }]
+                            };
+                            return Ok(Expr::Lambda { params, body });
+                        }
+                    }
+                    // Not a lambda — rewind.
+                    self.pos = saved_pos;
+                }
+                // Parse as parenthesized expression.
+                let expr = self.parse_expr()?;
+                self.expect(&Token::RParen)?;
+                Ok(expr)
+            }
+            Token::LBrace => self.parse_object_lit(),
+            Token::LBracket => self.parse_array_lit(),
+            _ => Err(format!("Unexpected token {:?} on line {}", self.peek(), line)),
+        }
+    }
+
+    fn parse_object_lit(&mut self) -> Result<Expr, String> {
+        self.advance(); // consume {
+        if *self.peek() == Token::RBrace {
+            self.advance();
+            return Ok(Expr::ObjectLit(Vec::new()));
+        }
+        // Parse first key: key can be an ident (for regular object) or an expression (for comprehension).
+        // Try parsing as ident first; if followed by ':', we have a key:value pair.
+        let first_key = self.expect_ident()?;
+        self.expect(&Token::Colon)?;
+        let first_value = self.parse_expr()?;
+        // Object comprehension: {key_expr: value_expr for var in iterable} or with if guard
+        if *self.peek() == Token::For {
+            self.advance(); // consume for
+            let var = self.expect_ident()?;
+            // Check for `k, v in` (object iteration with two vars)
+            let var2 = if *self.peek() == Token::Comma {
+                self.advance();
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            let in_name = self.expect_ident()?;
+            if in_name != "in" {
+                return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
+            }
+            let iterable = self.parse_expr()?;
+            let condition = if *self.peek() == Token::If {
+                self.advance();
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect(&Token::RBrace)?;
+            Ok(Expr::ObjectComp {
+                key: Box::new(Expr::Ident(first_key)),
+                value: Box::new(first_value),
+                var,
+                var2,
+                iterable: Box::new(iterable),
+                condition,
+            })
+        } else {
+            // Regular object literal
+            let mut fields = vec![(first_key, first_value)];
+            while *self.peek() == Token::Comma {
+                self.advance();
+                if *self.peek() == Token::RBrace { break; } // trailing comma
+                let key = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                let value = self.parse_expr()?;
+                fields.push((key, value));
+            }
+            self.expect(&Token::RBrace)?;
+            Ok(Expr::ObjectLit(fields))
+        }
+    }
+
+    fn parse_array_lit(&mut self) -> Result<Expr, String> {
+        self.advance(); // consume [
+        if *self.peek() == Token::RBracket {
+            self.advance();
+            return Ok(Expr::ArrayLit(Vec::new()));
+        }
+        let first = self.parse_expr()?;
+        // List comprehension: [expr for var in iterable] or [expr for var in iterable if cond]
+        if *self.peek() == Token::For {
+            self.advance(); // consume for
+            let var = self.expect_ident()?;
+            // Check for `k, v in` (object iteration with two vars)
+            let var2 = if *self.peek() == Token::Comma {
+                self.advance();
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            let in_name = self.expect_ident()?;
+            if in_name != "in" {
+                return Err(format!("Expected 'in' after loop variable, got '{}' on line {}", in_name, self.line()));
+            }
+            // The iterable is any expression that evaluates to an iterable:
+            // a range (`0..10`, `0..=10`, possibly `.rev()`ed), an array, a
+            // string, or an object.
+            let iterable = self.parse_expr()?;
+            let condition = if *self.peek() == Token::If {
+                self.advance(); // consume if
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect(&Token::RBracket)?;
+            Ok(Expr::ListComp {
+                expr: Box::new(first),
+                var,
+                var2,
+                iterable: Box::new(iterable),
+                condition,
+            })
+        } else {
+            // Regular array literal
+            let mut elems = vec![first];
+            while *self.peek() == Token::Comma {
+                self.advance();
+                if *self.peek() == Token::RBracket { break; } // trailing comma
+                elems.push(self.parse_expr()?);
+            }
+            self.expect(&Token::RBracket)?;
+            Ok(Expr::ArrayLit(elems))
+        }
+    }
+}

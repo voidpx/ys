@@ -1,0 +1,199 @@
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OpCode {
+    // ── Misc / Control ──
+    NOP = 0x00,
+    HALT = 0x01,
+
+    // ── Stack ──
+    POP = 0x02,
+    DUP = 0x03,
+
+    // ── Constants & Variables ──
+    CONST = 0x04,
+    CONST_0 = 0x05,
+    CONST_1 = 0x06,
+    CONST_2 = 0x07,
+    CONST_3 = 0x08,
+    CONST_4 = 0x09,
+    CONST_5 = 0x0A,
+    CONST_6 = 0x0B,
+    CONST_7 = 0x0C,
+    CONST_8 = 0x0D,
+    CONST_9 = 0x0E,
+
+    CONST_TRUE = 0x0F,
+    CONST_FALSE = 0x10,
+
+    LOAD = 0x11,
+    STORE = 0x12,
+    LOAD_UPVALUE = 0x13,
+    STORE_UPVALUE = 0x14,
+
+    // ── Arithmetic ──
+    ADD = 0x15,
+    SUB = 0x16,
+    MUL = 0x17,
+    DIV = 0x18,
+    MOD = 0x19,
+
+    // ── Comparison ──
+    EQ = 0x1A,
+    LT = 0x1B,
+
+    // ── Bitwise / Logical ──
+    AND = 0x1C,
+    OR = 0x1D,
+    XOR = 0x1E,
+    NOT = 0x1F,
+    SHL = 0x20,
+    SHR = 0x21,
+
+    // ── Logical shift ──
+    /// `>>>` logical (unsigned) shift right.
+    LSHR = 0x22,
+
+    // ── Control Flow ──
+    JMP = 0x23,
+    JZ = 0x24,
+    CALL = 0x25,
+    RET = 0x26,
+
+    // ── Closures ──
+    CLOSURE = 0x27,
+
+    // ── Objects ──
+    NEW_OBJ = 0x28,
+    GET_ATTR = 0x29,
+    SET_ATTR = 0x2A,
+    OBJECT_KEYS = 0x2B,
+
+    // ── Arrays ──
+    NEW_ARRAY = 0x2C,
+    ARRAY_LEN = 0x2D,
+    ARRAY_GET = 0x2E,
+    ARRAY_SET = 0x2F,
+    ARRAY_PUSH = 0x30,
+
+    // ── Type / Conversion ──
+    TOSTR = 0x31,
+    IS_OBJ = 0x32,
+
+    // ── Exceptions ──
+    THROW = 0x33,
+    // TRY = 0x34,
+    // CATCH_POP = 0x35,
+    EXIT_FINALLY = 0x34,
+
+    // ── Modules ──
+    LOAD_MODULE = 0x35,
+
+
+    // ── Ranges & Iterators ──
+    /// `a .. b` (exclusive): pop end, pop start, push RangeRef.
+    RANGE = 0x36,
+    /// `a ..= b` (inclusive): pop end, pop start, push RangeRef.
+    RANGE_INC = 0x37,
+    /// Reverse an iterable (range/array): pop value, push reversed value.
+    REVERSE = 0x38,
+    /// Pop an iterable, push a fresh IteratorRef over it.
+    ITER_NEW = 0x39,
+    /// Pop an IteratorRef, push next element + Bool(true), or just Bool(false) when exhausted.
+    ITER_NEXT = 0x3A,
+
+    // Y routine
+    YR = 0x3B,
+
+
+}
+
+impl TryFrom<u8> for OpCode {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            // ── Misc / Control ──
+            0x00 => Ok(OpCode::NOP),
+            0x01 => Ok(OpCode::HALT),
+            // ── Stack ──
+            0x02 => Ok(OpCode::POP),
+            0x03 => Ok(OpCode::DUP),
+            // ── Constants & Variables ──
+            0x04 => Ok(OpCode::CONST),
+            0x05 => Ok(OpCode::CONST_0),
+            0x06 => Ok(OpCode::CONST_1),
+            0x07 => Ok(OpCode::CONST_2),
+            0x08 => Ok(OpCode::CONST_3),
+            0x09 => Ok(OpCode::CONST_4),
+            0x0A => Ok(OpCode::CONST_5),
+            0x0B => Ok(OpCode::CONST_6),
+            0x0C => Ok(OpCode::CONST_7),
+            0x0D => Ok(OpCode::CONST_8),
+            0x0E => Ok(OpCode::CONST_9),
+            0x0F => Ok(OpCode::CONST_TRUE),
+            0x10 => Ok(OpCode::CONST_FALSE),
+
+            0x11 => Ok(OpCode::LOAD),
+            0x12 => Ok(OpCode::STORE),
+            0x13 => Ok(OpCode::LOAD_UPVALUE),
+            0x14 => Ok(OpCode::STORE_UPVALUE),
+            // ── Arithmetic ──
+            0x15 => Ok(OpCode::ADD),
+            0x16 => Ok(OpCode::SUB),
+            0x17 => Ok(OpCode::MUL),
+            0x18 => Ok(OpCode::DIV),
+            0x19 => Ok(OpCode::MOD),
+            // ── Comparison ──
+            0x1A => Ok(OpCode::EQ),
+            0x1B => Ok(OpCode::LT),
+            // ── Bitwise / Logical ──
+            0x1C => Ok(OpCode::AND),
+            0x1D => Ok(OpCode::OR),
+            0x1E => Ok(OpCode::XOR),
+            0x1F => Ok(OpCode::NOT),
+            0x20 => Ok(OpCode::SHL),
+            0x21 => Ok(OpCode::SHR),
+            0x22 => Ok(OpCode::LSHR),
+
+            // ── Control Flow ──
+            0x23 => Ok(OpCode::JMP),
+            0x24 => Ok(OpCode::JZ),
+            0x25 => Ok(OpCode::CALL),
+            0x26 => Ok(OpCode::RET),
+            // ── Closures ──
+            0x27 => Ok(OpCode::CLOSURE),
+            // ── Objects ──
+            0x28 => Ok(OpCode::NEW_OBJ),
+            0x29 => Ok(OpCode::GET_ATTR),
+            0x2A => Ok(OpCode::SET_ATTR),
+            0x2B => Ok(OpCode::OBJECT_KEYS),
+            // ── Arrays ──
+            0x2C => Ok(OpCode::NEW_ARRAY),
+            0x2D => Ok(OpCode::ARRAY_LEN),
+            0x2E => Ok(OpCode::ARRAY_GET),
+            0x2F => Ok(OpCode::ARRAY_SET),
+            0x30 => Ok(OpCode::ARRAY_PUSH),
+            // ── Type / Conversion ──
+            0x31 => Ok(OpCode::TOSTR),
+            0x32 => Ok(OpCode::IS_OBJ),
+            // ── Exceptions ──
+            0x33 => Ok(OpCode::THROW),
+            // 0x27 => Ok(OpCode::TRY),
+            // 0x28 => Ok(OpCode::CATCH_POP),
+            0x34 => Ok(OpCode::EXIT_FINALLY),
+            // ── Modules ──
+            0x35 => Ok(OpCode::LOAD_MODULE),
+            // ── Ranges & Iterators ──
+            0x36 => Ok(OpCode::RANGE),
+            0x37 => Ok(OpCode::RANGE_INC),
+            0x38 => Ok(OpCode::REVERSE),
+            0x39 => Ok(OpCode::ITER_NEW),
+            0x3A => Ok(OpCode::ITER_NEXT),
+            
+            // YR
+            0x3B => Ok(OpCode::YR),
+            _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
+        }
+    }
+}

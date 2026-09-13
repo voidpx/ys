@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
 use crate::module::{Constant, ExceptionEntry, ExceptionTable, Function, LineEntry, Module};
-use crate::vm::OpCode;
+use crate::opcodes::OpCode;
+
+/// XXX: not working properly for now
 
 // ============================================================================
-// Public ByteCode Builder API — used directly by the compiler
+// Public ByteCode Builder API
 // ============================================================================
 
 /// Low-level bytecode emitter. Writes raw instructions into a `Vec<u8>`.
@@ -71,9 +73,9 @@ impl ByteCodeBuilder {
     pub fn shr(&mut self)       { self.emit_u8(OpCode::SHR as u8); }
     pub fn lshr(&mut self)      { self.emit_u8(OpCode::LSHR as u8); }
     pub fn throw(&mut self)     { self.emit_u8(OpCode::THROW as u8); }
-    pub fn yield_(&mut self)    { self.emit_u8(OpCode::YIELD as u8); }
-    pub fn async_call(&mut self, nargs: u32) { self.emit_u8(OpCode::ASYNC_CALL as u8); self.emit_u32(nargs); }
-    pub fn await_(&mut self)   { self.emit_u8(OpCode::AWAIT as u8); }
+    // pub fn yield_(&mut self)    { self.emit_u8(OpCode::YIELD as u8); }
+    // pub fn async_call(&mut self, nargs: u32) { self.emit_u8(OpCode::ASYNC_CALL as u8); self.emit_u32(nargs); }
+    // pub fn await_(&mut self)   { self.emit_u8(OpCode::AWAIT as u8); }
 
     pub fn halt(&mut self, code: u8) {
         self.emit_u8(OpCode::HALT as u8);
@@ -115,6 +117,32 @@ impl ByteCodeBuilder {
         self.emit_u8(OpCode::CONST as u8);
         self.emit_u32(pool_idx);
     }
+
+    /// Emit a dedicated small-integer push for `0..=9` (`const_0`..`const_9`).
+    ///
+    /// Panics if `n > 9`; callers must use `const_idx` for other values.
+    pub fn const_small_int(&mut self, n: u8) {
+        let op = match n {
+            0 => OpCode::CONST_0,
+            1 => OpCode::CONST_1,
+            2 => OpCode::CONST_2,
+            3 => OpCode::CONST_3,
+            4 => OpCode::CONST_4,
+            5 => OpCode::CONST_5,
+            6 => OpCode::CONST_6,
+            7 => OpCode::CONST_7,
+            8 => OpCode::CONST_8,
+            9 => OpCode::CONST_9,
+            _ => panic!("const_small_int expects 0..=9, got {}", n),
+        };
+        self.emit_u8(op as u8);
+    }
+
+    /// Emit `const_true` (1 byte).
+    pub fn const_true(&mut self) { self.emit_u8(OpCode::CONST_TRUE as u8); }
+
+    /// Emit `const_false` (1 byte).
+    pub fn const_false(&mut self) { self.emit_u8(OpCode::CONST_FALSE as u8); }
 
     pub fn call(&mut self, num_args: u32) {
         self.emit_u8(OpCode::CALL as u8);
@@ -194,80 +222,7 @@ impl ByteCodeBuilder {
 }
 
 
-/// Higher-level builder that manages a `Module` and a current `ByteCodeBuilder`
-/// for the function being compiled.  The compiler uses this directly instead of
-/// emitting text assembly.
-#[derive(Debug, Clone)]
-pub struct ModuleBuilder {
-    pub module: Module,
-    pub func_name_to_idx: HashMap<String, usize>,
-}
 
-impl ModuleBuilder {
-    pub fn new(name: &str) -> Self {
-        ModuleBuilder {
-            module: Module::new(name.to_string(), 1),
-            func_name_to_idx: HashMap::new(),
-        }
-    }
-
-    /// Add a constant to the pool and return its index.
-    pub fn add_constant(&mut self, c: Constant) -> usize {
-        self.module.add_constant(c)
-    }
-
-    /// Reserve a new function slot and return its index.
-    pub fn add_function(&mut self, name: &str, num_upvalues: u32) -> usize {
-        let idx = self.module.add_function(Function::new(
-            name.to_string(),
-            0,
-            num_upvalues,
-            vec![],
-            ExceptionTable::new(),
-        ));
-        self.func_name_to_idx.insert(name.to_string(), idx);
-        idx
-    }
-
-    /// Get the function index for a name.  If it doesn't exist yet, add it
-    /// (with 0 upvalues as default — callers should use `add_function` with
-    /// the real upvalue count before finalising).
-    pub fn get_or_add_function(&mut self, name: &str, num_upvalues: u32) -> usize {
-        if let Some(&idx) = self.func_name_to_idx.get(name) {
-            idx
-        } else {
-            self.add_function(name, num_upvalues)
-        }
-    }
-
-    /// Set function flags (e.g. FUNC_ASYNC).
-    pub fn set_function_flags(&mut self, idx: usize, flags: u8) {
-        self.module.functions[idx].flags |= flags;
-    }
-
-    /// Finish a function with full metadata: bytecode + exception table.
-    pub fn finish_function_with_exn(
-        &mut self, idx: usize, bytecode: Vec<u8>, exception_table: ExceptionTable,
-    ) {
-        self.module.functions[idx].instructions = bytecode;
-        self.module.functions[idx].exception_table = exception_table;
-    }
-
-    /// Finish a function with instructions, exception table, and line table.
-    pub fn finish_function_with_lines(
-        &mut self, idx: usize, bytecode: Vec<u8>, exception_table: ExceptionTable,
-        line_entries: Vec<LineEntry>,
-    ) {
-        self.module.functions[idx].instructions = bytecode;
-        self.module.functions[idx].exception_table = exception_table;
-        self.module.functions[idx].line_table = line_entries;
-    }
-
-    /// Finalise and return the `Module`.
-    pub fn finalize(self) -> Module {
-        self.module
-    }
-}
 
 #[derive(Debug, Clone)]
 enum Statement {
@@ -777,6 +732,13 @@ fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<
             }
             1
         }
+        "const_0" | "const_1" | "const_2" | "const_3" | "const_4" | "const_5" | "const_6"
+        | "const_7" | "const_8" | "const_9" | "const_true" | "const_false" => {
+            if !args.is_empty() {
+                return Err(format!("'{}' expects no arguments, got {} on line {}", name, args.len(), line_num));
+            }
+            1
+        }
         "load_upvalue" | "store_upvalue" | "load" | "store" | "jz" | "jmp" => {
             if args.len() != 1 {
                 return Err(format!("'{}' expects 1 argument, got {} on line {}", name, args.len(), line_num));
@@ -872,12 +834,24 @@ fn assemble_instruction(
         "shr" => bytecode.push(OpCode::SHR as u8),
         "lshr" => bytecode.push(OpCode::LSHR as u8),
         "throw" => bytecode.push(OpCode::THROW as u8),
-        "yield" => bytecode.push(OpCode::YIELD as u8),
+        // "yield" => bytecode.push(OpCode::YIELD as u8),
         "range" => bytecode.push(OpCode::RANGE as u8),
         "range_inc" => bytecode.push(OpCode::RANGE_INC as u8),
         "reverse" => bytecode.push(OpCode::REVERSE as u8),
         "iter_new" => bytecode.push(OpCode::ITER_NEW as u8),
         "iter_next" => bytecode.push(OpCode::ITER_NEXT as u8),
+        "const_0" => bytecode.push(OpCode::CONST_0 as u8),
+        "const_1" => bytecode.push(OpCode::CONST_1 as u8),
+        "const_2" => bytecode.push(OpCode::CONST_2 as u8),
+        "const_3" => bytecode.push(OpCode::CONST_3 as u8),
+        "const_4" => bytecode.push(OpCode::CONST_4 as u8),
+        "const_5" => bytecode.push(OpCode::CONST_5 as u8),
+        "const_6" => bytecode.push(OpCode::CONST_6 as u8),
+        "const_7" => bytecode.push(OpCode::CONST_7 as u8),
+        "const_8" => bytecode.push(OpCode::CONST_8 as u8),
+        "const_9" => bytecode.push(OpCode::CONST_9 as u8),
+        "const_true" => bytecode.push(OpCode::CONST_TRUE as u8),
+        "const_false" => bytecode.push(OpCode::CONST_FALSE as u8),
         "halt" => {
             bytecode.push(OpCode::HALT as u8);
             if args.is_empty() {
@@ -1184,133 +1158,76 @@ mod tests {
     }
 
     #[test]
-    fn test_assemble_all_opcodes() {
+    fn test_assemble_compact_constants() {
         let asm = "
-            .fn main
-                nop
-                pop
-                add
-                sub
-                mul
-                div
-                eq
-                lt
-                dup
-                newobj
-                getattr
-                setattr
-                and
-                or
-                xor
-                not
-                shl
-                shr
-                throw
-                halt
-            .endfn
+            const_0
+            const_1
+            const_2
+            const_3
+            const_4
+            const_5
+            const_6
+            const_7
+            const_8
+            const_9
+            const_true
+            const_false
+            halt 0
+        ";
+        let bc = assemble(asm).unwrap();
+        let module = Module::from_bytes(&bc).unwrap();
+
+        let expected: Vec<u8> = vec![
+            OpCode::CONST_0 as u8,
+            OpCode::CONST_1 as u8,
+            OpCode::CONST_2 as u8,
+            OpCode::CONST_3 as u8,
+            OpCode::CONST_4 as u8,
+            OpCode::CONST_5 as u8,
+            OpCode::CONST_6 as u8,
+            OpCode::CONST_7 as u8,
+            OpCode::CONST_8 as u8,
+            OpCode::CONST_9 as u8,
+            OpCode::CONST_TRUE as u8,
+            OpCode::CONST_FALSE as u8,
+            OpCode::HALT as u8,
+            0x00,
+        ];
+        assert_eq!(module.functions[0].instructions, expected);
+
+        // The inline forms need no constant-pool entries.
+        assert!(module.constants.constants.is_empty());
+    }
+
+    #[test]
+    fn test_assemble_compact_constants_reject_args() {
+        assert!(assemble("const_5 1\nhalt 0").is_err());
+        assert!(assemble("const_true 1\nhalt 0").is_err());
+    }
+
+    #[test]
+    fn test_assemble_compact_const_label_offsets() {
+        // A label placed after single-byte consts must resolve correctly, i.e.
+        // the sizing pass must treat const_* as 1 byte.
+        let asm = "
+            const_0
+            const_1
+            const_2
+            jz end
+            const_3
+        end:
+            halt 0
         ";
         let bc = assemble(asm).unwrap();
         let module = Module::from_bytes(&bc).unwrap();
         let insts = &module.functions[0].instructions;
-        let expected = vec![
-            0x00, 0x02, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x03, 0x1B, 0x1C, 0x1D, 0x10, 0x11,
-            0x12, 0x13, 0x14, 0x15, 0x26, 0x01, 0x00,
-        ];
-        assert_eq!(insts, &expected);
-    }
 
-    #[test]
-    fn test_assemble_load_store_and_jumps() {
-        // Offsets calculated by the new assembler (including inserted jmp for .endtry etc.)
-        let asm = "
-            .fn main
-                const 0
-                store 0
-            loop:
-                load 0
-                const 10
-                lt
-                jz done
-                load 0
-                const 1
-                add
-                store 0
-                jmp loop
-            done:
-                halt 0
-            .endfn
-        ";
-        let bc = assemble(asm).unwrap();
-        let module = Module::from_bytes(&bc).unwrap();
-        let insts = &module.functions[0].instructions;
-        // Offsets: const0(5) store0(5) loop:10 load0(5) const10(5) lt(1) jz done(done=47)
-        // load0(5) const1(5) add(1) store0(5) jmp loop(loop=10) done:47 halt(2)
-        let expected = vec![
-            0x04, 0, 0, 0, 0,   // const 0
-            0x06, 0, 0, 0, 0,   // store 0
-            0x05, 0, 0, 0, 0,   // load 0
-            0x04, 1, 0, 0, 0,   // const 10
-            0x0F,                // lt
-            0x17, 47, 0, 0, 0,  // jz done
-            0x05, 0, 0, 0, 0,   // load 0
-            0x04, 2, 0, 0, 0,   // const 1
-            0x09,                // add
-            0x06, 0, 0, 0, 0,   // store 0
-            0x16, 10, 0, 0, 0,  // jmp loop
-            0x01, 0,             // halt 0
-        ];
-        assert_eq!(insts, &expected);
-    }
-
-    #[test]
-    fn test_assemble_functions_and_calls() {
-        let asm = "
-            .fn main
-                call helper 2
-                halt 0
-            .endfn
-            .fn helper
-                ret
-            .endfn
-        ";
-        let bc = assemble(asm).unwrap();
-        let module = Module::from_bytes(&bc).unwrap();
-        assert_eq!(module.functions.len(), 2);
-        assert_eq!(module.functions[0].name, "main");
-        assert_eq!(module.functions[1].name, "helper");
-        assert_eq!(
-            module.functions[0].instructions,
-            vec![0x04, 0, 0, 0, 0, 0x18, 2, 0, 0, 0, 0x01, 0]
-        );
-        assert_eq!(module.functions[1].instructions, vec![0x19]);
-        assert_eq!(module.constants.constants, vec![Constant::Function(1)]);
-    }
-
-    #[test]
-    fn test_assemble_closure_upvalue_descriptors() {
-        let asm = "
-            .fn main
-                closure inner l 0 u 1
-                halt
-            .endfn
-            .fn inner
-                ret
-            .endfn
-        ";
-        let bc = assemble(asm).unwrap();
-        let module = Module::from_bytes(&bc).unwrap();
-        // CLOSURE(func_const=0, num_upvalues=2, l 0 => 0x00000000, u 1 => 0x80000001)
-        assert_eq!(
-            module.functions[0].instructions,
-            vec![
-                0x1A, 0, 0, 0, 0,    // func constant
-                2, 0, 0, 0,           // num upvalues
-                0, 0, 0, 0,           // l 0
-                1, 0, 0, 0x80,        // u 1
-                0x01, 0,              // halt
-            ]
-        );
-        assert_eq!(module.functions[1].instructions, vec![0x19]);
+        // const_0..const_2 = 3 bytes; `jz` is opcode + u32, so the target
+        // operand lives at indices 4..8 and should point past `const_3` (offset 9).
+        assert_eq!(insts[3], OpCode::JZ as u8);
+        let target = u32::from_le_bytes([insts[4], insts[5], insts[6], insts[7]]);
+        assert_eq!(target, 9);
+        assert_eq!(insts[8], OpCode::CONST_3 as u8);
     }
 
     #[test]

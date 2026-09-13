@@ -1,5 +1,5 @@
 use std::{cell::UnsafeCell, collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicI64, AtomicU64}}, thread::{self, JoinHandle}};
-use crate::{module::*, vm};
+use crate::{module::*, opcodes::OpCode, vm};
 
 /// Exception types for the VM
 #[derive(Debug, Clone, PartialEq)]
@@ -748,180 +748,6 @@ impl CallFrame {
     }
 }
 
-#[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OpCode {
-    // ── Misc / Control ──
-    NOP = 0x00,
-    HALT = 0x01,
-
-    // ── Stack ──
-    POP = 0x02,
-    DUP = 0x03,
-
-    // ── Constants & Variables ──
-    CONST = 0x04,
-    LOAD = 0x05,
-    STORE = 0x06,
-    LOAD_UPVALUE = 0x07,
-    STORE_UPVALUE = 0x08,
-
-    // ── Arithmetic ──
-    ADD = 0x09,
-    SUB = 0x0A,
-    MUL = 0x0B,
-    DIV = 0x0C,
-    MOD = 0x0D,
-
-    // ── Comparison ──
-    EQ = 0x0E,
-    LT = 0x0F,
-
-    // ── Bitwise / Logical ──
-    AND = 0x10,
-    OR = 0x11,
-    XOR = 0x12,
-    NOT = 0x13,
-    SHL = 0x14,
-    SHR = 0x15,
-
-    // ── Control Flow ──
-    JMP = 0x16,
-    JZ = 0x17,
-    CALL = 0x18,
-    RET = 0x19,
-
-    // ── Closures ──
-    CLOSURE = 0x1A,
-
-    // ── Objects ──
-    NEW_OBJ = 0x1B,
-    GET_ATTR = 0x1C,
-    SET_ATTR = 0x1D,
-    OBJECT_KEYS = 0x1E,
-
-    // ── Arrays ──
-    NEW_ARRAY = 0x1F,
-    ARRAY_LEN = 0x20,
-    ARRAY_GET = 0x21,
-    ARRAY_SET = 0x22,
-    ARRAY_PUSH = 0x23,
-
-    // ── Type / Conversion ──
-    TOSTR = 0x24,
-    IS_OBJ = 0x25,
-
-    // ── Exceptions ──
-    THROW = 0x26,
-    TRY = 0x27,
-    CATCH_POP = 0x28,
-    EXIT_FINALLY = 0x29,
-
-    // ── Modules ──
-    LOAD_MODULE = 0x2A,
-
-    // ── Async / Coroutine ──
-    YIELD = 0x2B,
-    ASYNC_CALL = 0x2C,
-    AWAIT = 0x2D,
-
-    // ── Logical shift ──
-    /// `>>>` logical (unsigned) shift right.
-    LSHR = 0x2E,
-
-    // ── Ranges & Iterators ──
-    /// `a .. b` (exclusive): pop end, pop start, push RangeRef.
-    RANGE = 0x2F,
-    /// `a ..= b` (inclusive): pop end, pop start, push RangeRef.
-    RANGE_INC = 0x30,
-    /// Reverse an iterable (range/array): pop value, push reversed value.
-    REVERSE = 0x31,
-    /// Pop an iterable, push a fresh IteratorRef over it.
-    ITER_NEW = 0x32,
-    /// Pop an IteratorRef, push next element + Bool(true), or just Bool(false) when exhausted.
-    ITER_NEXT = 0x33,
-}
-
-impl TryFrom<u8> for OpCode {
-    type Error = String;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            // ── Misc / Control ──
-            0x00 => Ok(OpCode::NOP),
-            0x01 => Ok(OpCode::HALT),
-            // ── Stack ──
-            0x02 => Ok(OpCode::POP),
-            0x03 => Ok(OpCode::DUP),
-            // ── Constants & Variables ──
-            0x04 => Ok(OpCode::CONST),
-            0x05 => Ok(OpCode::LOAD),
-            0x06 => Ok(OpCode::STORE),
-            0x07 => Ok(OpCode::LOAD_UPVALUE),
-            0x08 => Ok(OpCode::STORE_UPVALUE),
-            // ── Arithmetic ──
-            0x09 => Ok(OpCode::ADD),
-            0x0A => Ok(OpCode::SUB),
-            0x0B => Ok(OpCode::MUL),
-            0x0C => Ok(OpCode::DIV),
-            0x0D => Ok(OpCode::MOD),
-            // ── Comparison ──
-            0x0E => Ok(OpCode::EQ),
-            0x0F => Ok(OpCode::LT),
-            // ── Bitwise / Logical ──
-            0x10 => Ok(OpCode::AND),
-            0x11 => Ok(OpCode::OR),
-            0x12 => Ok(OpCode::XOR),
-            0x13 => Ok(OpCode::NOT),
-            0x14 => Ok(OpCode::SHL),
-            0x15 => Ok(OpCode::SHR),
-            // ── Control Flow ──
-            0x16 => Ok(OpCode::JMP),
-            0x17 => Ok(OpCode::JZ),
-            0x18 => Ok(OpCode::CALL),
-            0x19 => Ok(OpCode::RET),
-            // ── Closures ──
-            0x1A => Ok(OpCode::CLOSURE),
-            // ── Objects ──
-            0x1B => Ok(OpCode::NEW_OBJ),
-            0x1C => Ok(OpCode::GET_ATTR),
-            0x1D => Ok(OpCode::SET_ATTR),
-            0x1E => Ok(OpCode::OBJECT_KEYS),
-            // ── Arrays ──
-            0x1F => Ok(OpCode::NEW_ARRAY),
-            0x20 => Ok(OpCode::ARRAY_LEN),
-            0x21 => Ok(OpCode::ARRAY_GET),
-            0x22 => Ok(OpCode::ARRAY_SET),
-            0x23 => Ok(OpCode::ARRAY_PUSH),
-            // ── Type / Conversion ──
-            0x24 => Ok(OpCode::TOSTR),
-            0x25 => Ok(OpCode::IS_OBJ),
-            // ── Exceptions ──
-            0x26 => Ok(OpCode::THROW),
-            0x27 => Ok(OpCode::TRY),
-            0x28 => Ok(OpCode::CATCH_POP),
-            0x29 => Ok(OpCode::EXIT_FINALLY),
-            // ── Modules ──
-            0x2A => Ok(OpCode::LOAD_MODULE),
-            // ── Async / Coroutine ──
-            0x2B => Ok(OpCode::YIELD),
-            0x2C => Ok(OpCode::ASYNC_CALL),
-            0x2D => Ok(OpCode::AWAIT),
-            // ── Logical shift ──
-            0x2E => Ok(OpCode::LSHR),
-            // ── Ranges & Iterators ──
-            0x2F => Ok(OpCode::RANGE),
-            0x30 => Ok(OpCode::RANGE_INC),
-            0x31 => Ok(OpCode::REVERSE),
-            0x32 => Ok(OpCode::ITER_NEW),
-            0x33 => Ok(OpCode::ITER_NEXT),
-            _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
-        }
-    }
-}
-
-
 pub struct VM {
     /// All loaded modules. Index 0 is always the main (entry) module.
     pub modules: Vec<Module>,
@@ -1179,6 +1005,19 @@ impl VM {
                     }
                 }
             }
+            // Dedicated single-byte constant pushes (no pool entry / operand).
+            OpCode::CONST_0 => self.stack.push(Value::Integer(0)),
+            OpCode::CONST_1 => self.stack.push(Value::Integer(1)),
+            OpCode::CONST_2 => self.stack.push(Value::Integer(2)),
+            OpCode::CONST_3 => self.stack.push(Value::Integer(3)),
+            OpCode::CONST_4 => self.stack.push(Value::Integer(4)),
+            OpCode::CONST_5 => self.stack.push(Value::Integer(5)),
+            OpCode::CONST_6 => self.stack.push(Value::Integer(6)),
+            OpCode::CONST_7 => self.stack.push(Value::Integer(7)),
+            OpCode::CONST_8 => self.stack.push(Value::Integer(8)),
+            OpCode::CONST_9 => self.stack.push(Value::Integer(9)),
+            OpCode::CONST_TRUE => self.stack.push(Value::Bool(true)),
+            OpCode::CONST_FALSE => self.stack.push(Value::Bool(false)),
             OpCode::LOAD => {
                 let idx = self.fetch_u32()? as usize;
                 let frame = self.call_stack.last().unwrap();
@@ -1714,12 +1553,6 @@ impl VM {
                 };
                 return Err(msg);
             }
-            OpCode::TRY => {
-                let _catch_addr = self.fetch_u32()?;
-            }
-            OpCode::CATCH_POP => {
-                // Handled in handle_exception
-            }
             OpCode::CLOSURE => {
                 let func_const_idx = self.fetch_u32()? as usize;
                 let func_idx = match self.modules[module_idx].constants.get(func_const_idx) {
@@ -1959,16 +1792,7 @@ impl VM {
                     _ => return Err(format!("OBJECT_KEYS target must be an object, got {:?}", obj)),
                 }
             }
-            OpCode::YIELD => {
-                // Save current state as a coroutine and re-enqueue.
-                self.save_yield_and_resume();
-            }
-            OpCode::ASYNC_CALL => {
-                self.exec_async_call()?;
-            }
-            OpCode::AWAIT => {
-                self.exec_await()?;
-            }
+            _ => return Err(format!("Unimplemented opcode: {:?}", opcode)),
         }
 
         Ok(())
@@ -2316,6 +2140,29 @@ mod tests {
         let mut vm = VM::new(bc);
         assert_eq!(vm.run().unwrap(), 0);
         assert_eq!(vm.stack.pop().unwrap(), Value::Integer(30));
+    }
+
+    #[test]
+    fn test_compact_const_int_opcodes() {
+        // `const_0`..`const_9` each push the matching integer.
+        let body = (0..=9)
+            .map(|i| format!("const_{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bc = assemble(&format!("{}\nhalt 0", body)).unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+
+        let expected: Vec<Value> = (0..=9).map(Value::Integer).collect();
+        assert_eq!(vm.stack.data, expected);
+    }
+
+    #[test]
+    fn test_compact_const_bool_opcodes() {
+        let bc = assemble("const_true\nconst_false\nhalt 0").unwrap();
+        let mut vm = VM::new(bc);
+        assert_eq!(vm.run().unwrap(), 0);
+        assert_eq!(vm.stack.data, vec![Value::Bool(true), Value::Bool(false)]);
     }
 
     #[test]

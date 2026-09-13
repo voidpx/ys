@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 
 use crate::module::{Constant, Function, Module};
-use crate::vm::OpCode;
+use crate::opcodes::OpCode;
 
 // ============================================================================
 // Public API
@@ -198,6 +198,18 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
         let (raw_len, text, comment): (usize, String, Option<String>) = match opcode {
             // ---- No-operand instructions (1 byte) ----
             OpCode::NOP
+            |OpCode::CONST_0
+            |OpCode::CONST_1
+            |OpCode::CONST_2
+            |OpCode::CONST_3
+            |OpCode::CONST_4
+            |OpCode::CONST_5
+            |OpCode::CONST_6
+            |OpCode::CONST_7
+            |OpCode::CONST_8
+            |OpCode::CONST_9
+            |OpCode::CONST_TRUE
+            |OpCode::CONST_FALSE
             | OpCode::POP
             | OpCode::DUP
             | OpCode::ADD
@@ -224,9 +236,6 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             | OpCode::TOSTR
             | OpCode::IS_OBJ
             | OpCode::THROW
-            | OpCode::CATCH_POP
-            | OpCode::YIELD
-            | OpCode::AWAIT
             | OpCode::RANGE
             | OpCode::RANGE_INC
             | OpCode::REVERSE
@@ -283,21 +292,13 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
                 let Some(addr) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("jz 0x{addr:04x}"), Some(format!("-> 0x{addr:04x} if falsy")))
             }
-            OpCode::CALL => {
+            OpCode::CALL | OpCode::YR => {
                 let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("call {nargs}"), None)
             }
             OpCode::NEW_ARRAY => {
                 let Some(count) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("newarray {count}"), None)
-            }
-            OpCode::ASYNC_CALL => {
-                let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
-                (5, format!("async_call {nargs}"), None)
-            }
-            OpCode::TRY => {
-                let Some(addr) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
-                (5, format!("try 0x{addr:04x}"), Some(format!("handler -> 0x{addr:04x}")))
             }
             OpCode::EXIT_FINALLY => {
                 let Some(resume) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
@@ -417,6 +418,18 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::POP => "pop",
         OpCode::DUP => "dup",
         OpCode::CONST => "const",
+        OpCode::CONST_0 => "const_0",
+        OpCode::CONST_1 => "const_1",
+        OpCode::CONST_2 => "const_2",
+        OpCode::CONST_3 => "const_3",
+        OpCode::CONST_4 => "const_4",
+        OpCode::CONST_5 => "const_5",
+        OpCode::CONST_6 => "const_6",
+        OpCode::CONST_7 => "const_7",
+        OpCode::CONST_8 => "const_8",
+        OpCode::CONST_9 => "const_9",
+        OpCode::CONST_TRUE => "const_true",
+        OpCode::CONST_FALSE => "const_false",
         OpCode::LOAD => "load",
         OpCode::STORE => "store",
         OpCode::LOAD_UPVALUE => "load_upvalue",
@@ -452,18 +465,14 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::TOSTR => "tostr",
         OpCode::IS_OBJ => "is_obj",
         OpCode::THROW => "throw",
-        OpCode::TRY => "try",
-        OpCode::CATCH_POP => "catch_pop",
         OpCode::EXIT_FINALLY => "exit_finally",
         OpCode::LOAD_MODULE => "load_module",
-        OpCode::YIELD => "yield",
-        OpCode::ASYNC_CALL => "async_call",
-        OpCode::AWAIT => "await",
         OpCode::RANGE => "range",
         OpCode::RANGE_INC => "range_inc",
         OpCode::REVERSE => "reverse",
         OpCode::ITER_NEW => "iter_new",
         OpCode::ITER_NEXT => "iter_next",
+        OpCode::YR => "yr",
     }
 }
 
@@ -573,8 +582,8 @@ fn describe_flags(flags: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assembler::{ByteCodeBuilder, ModuleBuilder};
-    use crate::module::{Constant, ExceptionTable};
+    use crate::assembler::{ByteCodeBuilder};
+    use crate::module::{Constant, ExceptionTable, ModuleBuilder};
 
     /// Round-trip a textual assembly sample through the disassembler and check
     /// the important mnemonics / annotations show up.
@@ -672,7 +681,7 @@ mod tests {
             bc.line_entries.clone(),
         );
 
-        let module = mb.finalize();
+        let module = mb.build();
         let text = format_module(&module);
 
         assert!(text.contains("Function 0: main"));
@@ -689,7 +698,7 @@ mod tests {
     /// VM opcode table).
     #[test]
     fn test_all_opcodes_have_mnemonics() {
-        use crate::vm::OpCode;
+        use crate::opcodes::OpCode;
         let known = [
             (OpCode::NOP, "nop"),
             (OpCode::HALT, "halt"),
@@ -698,8 +707,6 @@ mod tests {
             (OpCode::CLOSURE, "closure"),
             (OpCode::NEW_ARRAY, "newarray"),
             (OpCode::LOAD_MODULE, "load_module"),
-            (OpCode::ASYNC_CALL, "async_call"),
-            (OpCode::AWAIT, "await"),
             (OpCode::LSHR, "lshr"),
             (OpCode::EXIT_FINALLY, "exit_finally"),
             (OpCode::RANGE, "range"),
@@ -712,7 +719,7 @@ mod tests {
             assert_eq!(mnemonic(op), want);
         }
         // Every defined opcode has a non-empty mnemonic.
-        for byte in 0x00..=0x33 {
+        for byte in 0x00..=0x3B {
             if let Ok(op) = OpCode::try_from(byte) {
                 assert!(!mnemonic(op).is_empty(), "mnemonic for 0x{byte:02x} missing");
             }
