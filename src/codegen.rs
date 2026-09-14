@@ -107,7 +107,7 @@ fn is_declared(scopes: &[ScopeSet], name: &str) -> bool {
 
 /// Record `name` as a captured free variable (unless it's a builtin or already recorded).
 fn record_capture(captures: &mut Vec<String>, name: &str) {
-    if !crate::builtin::NATIVE_FUNCTIONS.contains_key(name)
+    if !crate::builtin::BUILTIN_FUNCTIONS.contains_key(name)
         && !captures.iter().any(|c| c == name)
     {
         captures.push(name.to_string());
@@ -1054,7 +1054,7 @@ impl<'a> CodeGen<'a> {
                         // their stub via CONST (equivalent to CLOSURE with no
                         // upvalues, but doesn't trip the VM's closure-over-native
                         // guard). The stub keeps the native's plain name.
-                        if crate::builtin::NATIVE_FUNCTIONS.contains_key(name.as_str()) {
+                        if crate::builtin::BUILTIN_FUNCTIONS.contains_key(name.as_str()) {
                             let native_name = name.clone();
                             let fn_idx = self.mb.get_or_add_function(&native_name, 0);
                             self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
@@ -1195,7 +1195,7 @@ impl<'a> CodeGen<'a> {
                                 }
                             }
                             if !found {
-                                if crate::builtin::NATIVE_FUNCTIONS.contains_key(name.as_str()) {
+                                if crate::builtin::BUILTIN_FUNCTIONS.contains_key(name.as_str()) {
                                     // Register the native stub under its plain name
                                     // (no __native_ prefix).
                                     let native_name = name.clone();

@@ -1,9 +1,82 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Debug, io::Read, ops::DerefMut, sync::Arc};
+
+use crate::vm::{Value, YsError, YsErrorKind, YsVM, cur_vm};
+use crate::utility::Monitored;
+
+pub enum CallResult {
+    Return(Option<Value>),
+    Yield
+}
+
+pub trait ModuleInterpreter: Debug + Sync + Send {
+    fn call(&self, vm: Arc<YsVM>, module: &Module, func: &Function, args: &[Value]) -> Result<CallResult, YsError>;
+}
+
+pub trait ModuleLoader: Debug + Sync + Send {
+    fn name(&self) -> &'static str;
+    fn load_module(&self, bc: &mut dyn Read) -> Result<Module, YsError>;
+    fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError>;
+    fn resolve_load(&self, path: &str) -> Result<Module, YsError> {
+        let mut r = self.resolve(path)?;
+        self.load_module(r.deref_mut())
+    }
+}
+
+pub static YS_MLOADER: YsModuleLoader = YsModuleLoader {};
+
+#[derive(Debug, Copy, Clone)]
+pub struct YsModuleLoader;
+
+impl ModuleLoader for YsModuleLoader {
+
+    fn name(&self) -> &'static str {
+        "YS"
+    }
+
+    fn load_module(&self, bc: &mut dyn Read) -> Result<Module, YsError> {
+        let mut v: Vec<u8> = Vec::new();
+        let r = bc.read_to_end(&mut v);
+        if let Ok(_) = r {
+            let module = if v.starts_with(b"YS") {
+                let r = Module::from_bytes(&v);
+                if let Ok(m) = r {
+                    m
+                } else {
+                    return Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()));
+                }
+            } else {
+                return Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()));
+            };
+            Ok(module)
+        } else {
+            let e = r.unwrap_err();
+            Err(YsError::with_message(&cur_vm(), e.to_string()))
+        }
+
+    }
+
+    fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError> {
+        let f = std::fs::File::open(path);
+        if let Ok(r) = f {
+            return Ok(Box::new(r));
+        } else if let Err(e) = f {
+            return Err(YsError::with_message(&cur_vm(), e.to_string()));
+        } else {
+            panic!("unreachable");
+        }
+    }
+    
+    fn resolve_load(&self, path: &str) -> Result<Module, YsError> {
+        let mut r = self.resolve(path)?;
+        self.load_module(r.deref_mut())
+    }
+}
+
 
 /// Higher-level builder that manages a `Module` and a current `ByteCodeBuilder`
 /// for the function being compiled.  The compiler uses this directly instead of
 /// emitting text assembly.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ModuleBuilder {
     pub module: Module,
     pub func_name_to_idx: HashMap<String, usize>,
@@ -194,14 +267,16 @@ impl Function {
     pub fn is_async(&self) -> bool    { self.flags & FUNC_ASYNC != 0 }
 }
 
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct Module {
     pub name: String,
     pub version: u16,
     pub constants: ConstantPool,
     pub functions: Vec<Function>,
-    pub exports: Vec<u32>, // point to constant pool
+    pub exports: Vec<u32>, // point to constant pool Strings that specify the identifiers to exports
+    pub interpreter: Option<&'static dyn ModuleInterpreter>,
+
+    initialized: Monitored<bool>, 
 }
 
 impl Module {
@@ -212,7 +287,18 @@ impl Module {
             constants: ConstantPool::new(),
             functions: Vec::new(),
             exports: Vec::new(),
+            interpreter: None,
+
+            initialized: Monitored::new(false)
         }
+    }
+
+    pub fn wait_for_init(&self) {
+        self.initialized.wait_until(|b| *b);
+    }
+
+    pub fn init_done(&self) {
+        self.initialized.do_mut(|b| {*b = true}, true);
     }
 
     pub fn load_function(&self, name: &str) -> Option<(usize, &Function)> {
@@ -412,7 +498,7 @@ impl Module {
             exports.push(i);
         }
 
-        // 56. Functions
+        // 6. Functions
         let num_funcs = read_u32(bytes, &mut cursor)?;
         let mut functions = Vec::with_capacity(num_funcs as usize);
         for _ in 0..num_funcs {
@@ -482,6 +568,8 @@ impl Module {
             constants,
             functions,
             exports,
+            interpreter: None,
+            initialized: Monitored::new(false)
         })
     }
 }

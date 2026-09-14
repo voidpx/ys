@@ -8,9 +8,10 @@ mod module;
 mod builtin;
 mod disassembler;
 mod opcodes;
+mod utility;
 
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use std::fs;
 use std::path::PathBuf;
 use std::process;
@@ -18,6 +19,8 @@ use std::process;
 use clap::{Parser, Subcommand};
 
 use module::Module;
+
+use crate::vm::HeapObject;
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
@@ -86,41 +89,42 @@ enum Command {
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
 fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
-    execute_module_bytes(bytecode, std::collections::HashMap::new(), debug);
+    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
+    vm.run_bc(&bytecode);
 }
 
-fn execute_module_bytes(
-    bytecode: Vec<u8>,
-    loaded_modules: std::collections::HashMap<String, Vec<u8>>,
-    debug: bool,
-) {
-    let mut virtual_machine = vm::VM::new(bytecode);
-    virtual_machine.debug = debug;
-    virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 };
+// fn execute_module_bytes(
+//     bytecode: Vec<u8>,
+//     loaded_modules: std::collections::HashMap<String, Vec<u8>>,
+//     debug: bool,
+// ) {
+//     let mut virtual_machine = vm::VM::new(bytecode);
+//     virtual_machine.debug = debug;
+//     virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 };
 
-    // Pre-load modules
-    for (name, bytes) in &loaded_modules {
-        if bytes.starts_with(b"YS") {
-            if let Ok(module) = Module::from_bytes(bytes) {
-                virtual_machine.loaded_modules.insert(name.clone(), module);
-            }
-        }
-    }
+//     // Pre-load modules
+//     for (name, bytes) in &loaded_modules {
+//         if bytes.starts_with(b"YS") {
+//             if let Ok(module) = Module::from_bytes(bytes) {
+//                 virtual_machine.loaded_modules.insert(name.clone(), module);
+//             }
+//         }
+//     }
 
-    println!("Executing VM...");
-    match virtual_machine.run() {
-        Ok(exit_code) => {
-            println!("Execution completed successfully.");
-            print_vm_dump(&virtual_machine);
-            process::exit(exit_code as i32);
-        }
-        Err(e) => {
-            eprintln!("VM Runtime Error: {}", e);
-            print_vm_dump(&virtual_machine);
-            process::exit(1);
-        }
-    }
-}
+//     println!("Executing VM...");
+//     match virtual_machine.run() {
+//         Ok(exit_code) => {
+//             println!("Execution completed successfully.");
+//             print_vm_dump(&virtual_machine);
+//             process::exit(exit_code as i32);
+//         }
+//         Err(e) => {
+//             eprintln!("VM Runtime Error: {}", e);
+//             print_vm_dump(&virtual_machine);
+//             process::exit(1);
+//         }
+//     }
+// }
 
 /// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
@@ -172,7 +176,10 @@ fn run_ys_file(path: &str, debug: bool) {
         };
     }
 
-    execute_module_bytes(bytecode, loaded_modules, debug);
+    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
+    vm.run_bc(&bytecode);
+
+    // execute_module_bytes(bytecode, loaded_modules, debug);
 }
 
 /// Scan source for `import { ... } from "..."` and compile each imported module.
@@ -440,7 +447,7 @@ fn run_repl(debug: bool) {
                     matches.push(Pair { display: name.clone(), replacement: name.clone() });
                 }
             }
-            for name in builtin::NATIVE_FUNCTIONS.keys() {
+            for name in builtin::BUILTIN_FUNCTIONS.keys() {
                 if name.starts_with(partial) && !matches.iter().any(|p| &p.display == *name) {
                     matches.push(Pair { display: name.to_string().clone(), replacement: name.to_string().clone() });
                 }
@@ -634,12 +641,8 @@ fn run_repl(debug: bool) {
                                 extract_names(&input, &mut declared.borrow_mut());
                             }
                         }
-                        let mut vm = vm::VM::new(bytecode);
-                        vm.debug = debug;
-                        match vm.run() {
-                            Ok(_) => {}
-                            Err(e) => eprintln!("Error: {}", e),
-                        }
+                        let vm = vm::YsVM::new(vm::YsVMConfig { debug, sched_quota: 50});
+                        vm.run_bc(&bytecode);
                     }
                     Err(e) => eprintln!("Error: {}", e),
                 }
@@ -752,30 +755,34 @@ fn extract_names(input: &str, names: &mut Vec<String>) {
     }
 }
 
-fn print_vm_dump(vm: &vm::VM) {
+fn print_vm_dump(vm: &Arc<vm::YsVM>) {
     println!("\n================ VM FINAL STATE ================");
-    println!("Instruction Pointer (IP): {}", vm.ip());
-    println!("Status:                   {}", if vm.halted { "HALTED" } else { "RUNNING" });
-    println!("\n[Operand Stack] (len={}):", vm.stack.len());
-    if vm.stack.is_empty() {
-        println!("  (empty)");
-    } else {
-        for (i, val) in vm.stack.data.iter().enumerate() {
-            println!("  [{}] {}", i, val.format(&vm.heap));
-        }
-    }
+    println!("Number of workers:    {}", vm.workers.read().unwrap().len());
+    println!("Number of Y routines: {}", vm.ys_routines.do_read(|m| m.len()));
+    // println!("\n[Operand Stack] (len={}):", vm.stack.len());
+    // if vm.stack.is_empty() {
+    //     println!("  (empty)");
+    // } else {
+    //     for (i, val) in vm.stack.data.iter().enumerate() {
+    //         println!("  [{}] {}", i, val.format(&vm.heap));
+    //     }
+    // }
 
-    println!("\n[Call Stack] (len={}):", vm.call_stack.len());
-    for (i, frame) in vm.call_stack.iter().enumerate() {
-        let vars_str: Vec<String> = frame.local_variables.iter()
-            .map(|v| v.0.format(&vm.heap))
-            .collect();
-        println!("  [{}] Return Addr: {}, Locals: [{}]", i, frame.ip, vars_str.join(", "));
-    }
+    // println!("\n[Call Stack] (len={}):", vm.call_stack.len());
+    // for (i, frame) in vm.call_stack.iter().enumerate() {
+    //     let vars_str: Vec<String> = frame.local_variables.iter()
+    //         .map(|v| v.0.format(&vm.heap))
+    //         .collect();
+    //     println!("  [{}] Return Addr: {}, Locals: [{}]", i, frame.ip, vars_str.join(", "));
+    // }
 
-    println!("\n[Heap Objects] (active={}):", vm.heap.objects.len() - vm.heap.free_list.len());
+    let heap = &vm.heap;
+    let objects = unsafe {&*heap.objects.get()};
+    let free_list = unsafe {&*heap.free_list.get()};
+    
+    println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
     let mut active_count = 0;
-    for (idx, obj) in vm.heap.objects.iter().enumerate() {
+    for (idx, obj) in objects.iter().enumerate() {
         match obj {
             vm::HeapObject::Free => {}
             vm::HeapObject::String(s) => {
