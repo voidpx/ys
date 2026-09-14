@@ -3,7 +3,7 @@ use std::{
 };
 
 use crate::{
-    builtin::BUILTIN_MLOADER, module::{CallResult, Constant, Function, Module, ModuleLoader, YS_MLOADER}, opcodes::OpCode, utility::Monitored, vm::{
+    builtin::{BUILTIN_FUNCTIONS, BUILTIN_MLOADER}, module::{CallResult, Constant, Function, Module, ModuleLoader, YS_MLOADER}, opcodes::OpCode, utility::Monitored, vm::{
         Value::ClosureRef, YrState::{RUNNABLE, STOPPED}, YsErrorKind::{CustomError, DivisionByZero, IndexOutOfBounds, RuntimeError, StackUnderflow, TypeError, VMError},
     },
 };
@@ -183,10 +183,10 @@ impl StackFrame {
 
     pub fn format(&self) -> String {
         if let Some(line) = self.source_line {
-            format!("  at {}.{}() [line {}]", self.mod_name, self.function_name, line)
+            format!("  at {}:{}() [line {}]", self.mod_name, self.function_name, line)
         } else {
             format!(
-                "  at {}.{}() [ip: 0x{:x}]", self.mod_name,
+                "  at {}:{}() [ip: 0x{:x}]", self.mod_name,
                 self.function_name, self.instruction_pointer
             )
         }
@@ -207,7 +207,8 @@ pub enum Value {
     ModuleRef(usize),    // Index into vm loaded modules
     RangeRef(usize), // Index into Heap (Range object)
     IteratorRef(usize), // Index into Heap (Iterator object)
-    ErrorRef(usize)
+    ErrorRef(usize),
+    YrRef(u64) // yr id
 }
 
 impl Value {
@@ -286,6 +287,9 @@ impl Value {
                     }
                     Err(_) => format!("IteratorRef(<invalid index {}>)", idx),
                 }
+            }
+            Value::YrRef(id) => {
+               format!("Y routine(id: {})", id)
             }
 
         }
@@ -959,14 +963,25 @@ impl YsVM {
         let c = self.get_closure(closure)?;
 
         // TODO: close upvalues of the closure
-
+        if let Some(cyr) = cur_yr() {
+            let s = cyr.state();
+            if let Some(f) = s.call_stack.frames.last_mut() {
+                f.close_upvalues(&self.heap);
+            }
+        }
+        let mut a = Vec::new();
+        if let Some(this) = c.this {
+            a.push(this);
+        }
+        a.append(&mut args.clone());
+        
         // newly create, fine without locking
         r.state().call_stack.frames.push(CallFrame::new(
             self,
             c.module_idx,
             c.func_idx,
             0,
-            args,
+            a,
             r.closure,
         )?);
         self.ys_routines.do_mut(
@@ -986,24 +1001,29 @@ impl YsVM {
         self: &Arc<Self>,
         module: &Module,
         module_idx: usize,
-    ) -> Result<(), YsError> {
+    ) -> Result<Option<Value>, YsError> {
+        let mut ret_value: Option<Value> = None;
         if !module.interpreter.is_some() {
             let f = module
                 .load_function("__init__@0")
                 .ok_or_else(|| YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, format!("Module init function not found: {}", &module.name)))?;
-            self.call_func(module_idx, f.0, Vec::new())?;
+            let r = self.call_func(module_idx, f.0, Vec::new())?;
+            match r {
+                CallResult::Return(ret) => {ret_value = ret;}
+                _ => {panic!("unreachable");}
+            }
         }
         module.init_done();
-        Ok(())
+        Ok(ret_value)
     }
 
-    fn init_add_module(self: &Arc<Self>, m: &'static Module, path: Option<&str>) -> Result<(LoadedModule, usize), YsError> {
+    fn init_add_module(self: &Arc<Self>, m: &'static Module, path: Option<&str>) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         let idx: usize;
         {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
             if let Some(m) = list.module_refs.get(&m.name) {
-                return Ok((list.modules[*m], *m));
+                return Ok((list.modules[*m], *m, None));
             }
             idx = list.modules.len();
             list.modules.push(LoadedModule {
@@ -1016,11 +1036,11 @@ impl YsVM {
             }
         }
 
-        self.exec_module_init(m, idx)?;
+        let ret_value = self.exec_module_init(m, idx)?;
 
         let lock = self.modules.read().unwrap();
         let list = &*lock;
-        return Ok((list.modules[idx], idx));
+        return Ok((list.modules[idx], idx, ret_value));
     }
 
     fn do_for_each_loader<P>(self: &Arc<Self>, p: P, f: impl Fn(&dyn ModuleLoader, P) 
@@ -1059,14 +1079,14 @@ impl YsVM {
         Ok(m)
     }
 
-    pub fn load_module(self: &Arc<Self>, path: &str) -> Result<(LoadedModule, usize), YsError> {
+    pub fn load_module(self: &Arc<Self>, path: &str) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
             if let Some(i) = list.path_refs.get(path) {
                 let mp = &list.modules[*i];
                 mp.module.wait_for_init();
-                return Ok((*mp, *i));
+                return Ok((*mp, *i, None));
             }
         }
 
@@ -1074,7 +1094,7 @@ impl YsVM {
         self.init_add_module(m, Some(path))
     }
 
-    pub fn load_module_bc(self: &Arc<Self>, bc: &[u8]) -> Result<(LoadedModule, usize), YsError> {
+    pub fn load_module_bc(self: &Arc<Self>, bc: &[u8]) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         let m = self.load_module_from_bc(bc)?;
         self.init_add_module(m, None)
     }
@@ -1106,29 +1126,43 @@ impl YsVM {
     /// Find & load the module from mod_path and run
     pub fn run(mut self: Arc<Self>, mod_path: &str) -> u8 {
         self.init();
+        // load executes the module
         let r = self.load_module(mod_path);
-        let _m = if let Err(e) = r {
+        let m = if let Err(e) = r {
             self.handle_mod_err(e);
             return 1;
         } else {
             r.unwrap()
         };
 
-        0
+        self.ys_routines.wait_until(|r| r.len() == 0);
+        self.return_value(m.2)
+    }
+
+    fn return_value(&self, ret: Option<Value>) -> u8 {
+        if let Some(v) = ret {
+            if let Value::Integer(i) = v {
+                return i as u8;
+            } else {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
     }
 
     /// Run from byte code
     pub fn run_bc(mut self: Arc<Self>, bc: &[u8]) -> u8 {
         self.init();
         let r = self.load_module_bc(bc);
-        let _m = if let Err(e) = r {
+        let m = if let Err(e) = r {
             self.handle_mod_err(e);
             return 1;
         } else {
             r.unwrap()
         };
-
-        0
+        self.ys_routines.wait_until(|r| r.len() == 0);
+        self.return_value(m.2)
     }
 
     pub fn new_worker(self: &Arc<Self>) -> Arc<Mutex<YsThread>> {
@@ -1180,7 +1214,6 @@ impl YsVM {
         return self.heap.get_closure(idx);
     }
 
-    // to make it possible for native code to call into ys
     pub fn call_func(
         self: &Arc<Self>,
         module_idx: usize,
@@ -1190,10 +1223,11 @@ impl YsVM {
         let closure = self.make_closure(module_idx, func_idx, Vec::new(), None);
 
         let mut yr = self.new_yr(closure, args, false)?;
+        let id = yr.id;
 
         loop {
-            self.run_yroutine(yr.clone(), true)?;
-            {
+            self.run_yroutine(yr.clone(), id == yr.id)?;
+            if yr.id == id {
                 let _r = yr.lock();
                 let s = yr.state();
                 if s.state == STOPPED {
@@ -1301,19 +1335,12 @@ impl YsVM {
                         _ => {}
                     }
                 } else if let Err(e) = ret {
-                    // let runtime_error = YsError::with_kind_message(&cur_vm(), RuntimeError, format!("Runtime error: {}", e));
-                    // let mut stack_trace = Vec::new();
-                    // self.capture_stack_trace(&mut stack_trace, &r.call_stack);
                     if !self.handle_exception(&mut r.call_stack, &mut r.stack, e.clone()) {
-                        // e.get_stack_trace(self);
-                        // let error_with_trace = self.format_error_with_trace(&stack_trace, &e);
-                        // unhandled error
                         self.exit_yroutine(&yr, r, Some(e.clone()));
                         return Err(e);
                     }
                 }
                 if !no_yield && steps >= self.config.sched_quota {
-                    // TODO: preemptive yield 
                     r.state = YrState::RUNNABLE;
                     self.runq.enqueue(yr.clone());
                     return Ok(()); // yield to next routine
@@ -1448,7 +1475,7 @@ impl YsVM {
                 } else {
                     0
                 };
-                // exit_code = code;
+                // return Step
             }
             OpCode::CONST => {
                 let const_idx = Self::fetch_next_u32(frame, func)? as usize;
@@ -1695,84 +1722,93 @@ impl YsVM {
                     frame.ip = addr;
                 }
             }
-            OpCode::CALL => {
+            OpCode::CALL | OpCode::YR => {
+                let is_yr = opcode == OpCode::YR;
                 let closure_val = stack.pop()?;
-                let call = match closure_val {
-                    Value::ClosureRef(idx) => {
-                        let closure_obj = self.heap.get_closure(idx)?;
-                        (
-                            closure_obj.module_idx,
-                            closure_obj.func_idx,
-                            closure_obj.this,
-                        )
-                    }
-                    Value::Integer(i) => (module_idx, i as usize, None),
-                    _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("CALL target must be closure or function index, got {:?}", closure_val)));
-                    }
-                };
-
                 let num_args = Self::fetch_next_u32(frame, func)? as usize;
-                let target_module_idx = call.0;
-                let target_func_idx = call.1;
-
-                let mut callee_mod = self.get_module(target_module_idx)?;
-                let mut callee = callee_mod
-                    .module
-                    .functions
-                    .get(target_func_idx)
-                    .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("Function not found: index: {}", target_func_idx)))?;
-
                 let mut args = Vec::with_capacity(num_args);
                 for _ in 0..num_args {
                     args.push(stack.pop()?);
                 }
-                if call.2.is_some() {
-                    args.push(call.2.unwrap());
-                }
-                args.reverse();
 
-                if callee.is_native() {
-                    let m = self.load_module("builtin")?;
-                    callee_mod = m.0;
-                    callee = callee_mod
+                if is_yr {
+                    args.reverse();
+                    let r = self.new_yr(closure_val, args, true)?;
+                    stack.push(Value::YrRef(r.id));
+                } else {
+                    let call = match closure_val {
+                        Value::ClosureRef(idx) => {
+                            let closure_obj = self.heap.get_closure(idx)?;
+                            (
+                                closure_obj.module_idx,
+                                closure_obj.func_idx,
+                                closure_obj.this,
+                            )
+                        }
+                        Value::Integer(i) => (module_idx, i as usize, None),
+                        _ => {
+                            return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("CALL target must be closure or function index, got {:?}", closure_val)));
+                        }
+                    };
+
+                    let target_module_idx = call.0;
+                    let target_func_idx = call.1;
+
+                    let mut callee_mod = self.get_module(target_module_idx)?;
+                    let mut callee = callee_mod
                         .module
-                        .load_function(&callee.name)
-                        .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("No builtin function found: {}", &callee.name)))?
-                        .1;
-                }
+                        .functions
+                        .get(target_func_idx)
+                        .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("Function not found: index: {}", target_func_idx)))?;
 
-                if callee_mod.module.interpreter.is_some() {
-                    // not YS module
-                    let r = callee_mod.module.interpreter.unwrap().call(
-                        self.clone(),
-                        callee_mod.module,
-                        callee,
-                        &args,
-                    )?;
-                    match r {
-                        CallResult::Return(val) => {
-                            if let Some(result) = val {
-                                stack.push(result);
-                            } else {
-                                stack.push(Value::Null);
+                    
+                    if call.2.is_some() {
+                        args.push(call.2.unwrap());
+                    }
+                    args.reverse();
+
+                    if callee.is_native() {
+                        let m = self.load_module("builtin")?;
+                        callee_mod = m.0;
+                        callee = callee_mod
+                            .module
+                            .load_function(&callee.name)
+                            .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("No builtin function found: {}", &callee.name)))?
+                            .1;
+                    }
+
+                    if callee_mod.module.interpreter.is_some() {
+                        // not YS module
+                        let r = callee_mod.module.interpreter.unwrap().call(
+                            self.clone(),
+                            callee_mod.module,
+                            callee,
+                            &args,
+                        )?;
+                        match r {
+                            CallResult::Return(val) => {
+                                if let Some(result) = val {
+                                    stack.push(result);
+                                } else {
+                                    stack.push(Value::Null);
+                                }
+                            }
+                            CallResult::Yield => {
+                                return Ok(StepResult::Yield);
                             }
                         }
-                        CallResult::Yield => {
-                            return Ok(StepResult::Yield);
-                        }
+                    } else {
+                        call_stack.frames.push(CallFrame::new(
+                            &*self,
+                            target_module_idx,
+                            target_func_idx,
+                            0,
+                            args,
+                            closure_val,
+                        )?);
                     }
-                } else {
-                    call_stack.frames.push(CallFrame::new(
-                        &*self,
-                        target_module_idx,
-                        target_func_idx,
-                        0,
-                        args,
-                        closure_val,
-                    )?);
-                }
 
+                }
             }
             OpCode::RET => {
                 let ret_val = if stack.is_empty() {
@@ -2054,7 +2090,7 @@ impl YsVM {
             }
             OpCode::CLOSURE => {
                 let func_const_idx = Self::fetch_next_u32(frame, func)? as usize;
-                let func_idx = match module.constants.get(func_const_idx) {
+                let callee_func_idx = match module.constants.get(func_const_idx) {
                     Some(Constant::Function(idx)) => *idx as usize,
                     _ => {
                         return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("CLOSURE target constant {} is not a function", func_const_idx)));
@@ -2062,14 +2098,14 @@ impl YsVM {
                 };
 
                 // Closures over native functions are not supported
-                let func_name = module
+                let callee_func = module
                     .functions
-                    .get(func_idx)
-                    .map(|f| f.name.as_str())
-                    .unwrap_or("");
-                // if self.native_functions.contains_key(func_name) {
-                //     return Err(format!("Cannot create closure over native function '{}'", func_name));
-                // }
+                    .get(callee_func_idx).ok_or(YsError::with_kind_message(&self, RuntimeError,
+                        format!("Couldn't find function in module '{}', index: '{}'", module.name.as_str(), callee_func_idx)))?;
+                if callee_func.is_native() {
+                    return Err(YsError::with_kind_message(&self, RuntimeError,
+                        format!("Cannot create closure over native function '{}'", func.name.as_str())));
+                }
 
                 let num_upvalues = Self::fetch_next_u32(frame, func)? as usize;
                 let mut upvalues = Vec::with_capacity(num_upvalues);
@@ -2113,7 +2149,7 @@ impl YsVM {
                     }
                 }
 
-                let closure_val = self.make_closure(module_idx, func_idx, upvalues, None);
+                let closure_val = self.make_closure(module_idx, callee_func_idx, upvalues, None);
                 stack.push(closure_val);
             }
             OpCode::LOAD_UPVALUE => {
@@ -2303,16 +2339,11 @@ impl YsVM {
                     }
                 }
             }
-            OpCode::YR => {} // OpCode::YIELD => {
-                             //     // // Save current state as a coroutine and re-enqueue.
-                             //     // self.save_yield_and_resume();
-                             // }
-                             // OpCode::ASYNC_CALL => {
-                             //     // self.exec_async_call()?;
-                             // }
-                             // OpCode::AWAIT => {
-                             //     // self.exec_await()?;
-                             // }
+            // OpCode::YR => {
+
+
+
+            // }
         }
 
         Ok(StepResult::Continue)

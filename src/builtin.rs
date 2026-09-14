@@ -24,7 +24,7 @@ struct BuiltinModuleInterpreter {
 
 }
 
-pub static BUILTIN_MODULE_INTERPRETER:BuiltinModuleInterpreter = BuiltinModuleInterpreter{};
+static BUILTIN_MODULE_INTERPRETER:BuiltinModuleInterpreter = BuiltinModuleInterpreter{};
 
 impl ModuleInterpreter for BuiltinModuleInterpreter {
     fn call(&self, vm: Arc<YsVM>, _module: &Module, func: &Function, args: &[Value]) -> Result<CallResult, YsError> {
@@ -89,7 +89,7 @@ fn print(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         }
     
     }).collect();
-    println!("{}", parts.join(" "));
+    print!("{}", parts.join(" "));
     Ok(CallResult::Return(None))
 }
 

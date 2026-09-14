@@ -144,8 +144,8 @@ impl ByteCodeBuilder {
     /// Emit `const_false` (1 byte).
     pub fn const_false(&mut self) { self.emit_u8(OpCode::CONST_FALSE as u8); }
 
-    pub fn call(&mut self, num_args: u32) {
-        self.emit_u8(OpCode::CALL as u8);
+    pub fn call(&mut self, num_args: u32, yr: bool) {
+        self.emit_u8(if yr {OpCode::YR} else {OpCode::CALL} as u8);
         self.emit_u32(num_args);
     }
 

@@ -23,6 +23,7 @@ pub enum Expr {
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
     Unary { op: UnOp, operand: Box<Expr> },
     Call { callee: Box<Expr>, args: Vec<Expr> },
+    Yr { callee: Box<Expr>, args: Vec<Expr> }, // similar to call, but async
     ObjectLit(Vec<(String, Expr)>),
     ArrayLit(Vec<Expr>),
     Lambda { params: Vec<String>, body: Vec<Stmt> },
@@ -33,8 +34,6 @@ pub enum Expr {
     Range { start: Box<Expr>, end: Box<Expr>, inclusive: bool },
     ListComp { expr: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
     ObjectComp { key: Box<Expr>, value: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
-    // Await(Box<Expr>),
-    // FnExpr { name: String, params: Vec<String>, body: Vec<Stmt> },  // Closure/function expression
 }
 
 #[derive(Debug, Clone)]
@@ -62,7 +61,7 @@ pub enum Stmt {
     Break { line: usize },
     Continue { line: usize },
     ExprStmt { expr: Expr, line: usize },
-    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, is_async: bool },
+    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
     Import { names: Vec<String>, module: String, line: usize },
     ImportModule { path: String, alias: String, line: usize },
     Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
@@ -173,7 +172,7 @@ impl Parser {
         }
         self.expect(&Token::RParen)?;
         let body = self.parse_block()?;
-        Ok(Stmt::FnDecl { name, params, body, line, is_async })
+        Ok(Stmt::FnDecl { name, params, body, line})
     }
 
     fn parse_export(&mut self) -> Result<Stmt, String> {
@@ -658,6 +657,18 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek() {
+            Token::Yr => {
+                self.advance();
+                let operand = self.parse_unary()?;
+                // Constant fold negative literals
+                match operand {
+                    Expr::Call { callee, args } => {
+                        Ok(Expr::Yr { callee, args })
+                    }
+                    _ => Err(format!("yr must be followed by a function call, line: {}", self.line()))
+                }
+
+            }
             Token::Minus => {
                 self.advance();
                 let operand = self.parse_unary()?;

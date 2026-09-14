@@ -1,20 +1,22 @@
 
+use std::fs::create_dir_all;
+use std::path::Path;
+
 use crate::lexer::{Lexer};
 use crate::parser::Parser ;
 use crate::codegen::{CodeGen};
 use crate::module::{ModuleBuilder, Module};
 
 
-// ===== Public API =====
+// // ===== Public API =====
 
-
-/// Parse and compile source to a `Module` using the direct bytecode path.
-pub fn compile_to_module(source: &str) -> Result<Module, String> {
+/// Parse and compile source to a `Module` using the direct bytecode.
+pub fn compile_to_module(name: &str, source: &str) -> Result<Module, String> {
     let mut lexer = Lexer::new(source);
     let tokens = lexer.tokenize()?;
     let mut parser = Parser::new(tokens);
     let program = parser.parse()?;
-    let mut mb = ModuleBuilder::new("main");
+    let mut mb = ModuleBuilder::new(name);
     {
         let mut codegen = CodeGen::new(&mut mb);
         codegen.generate(&program)?;
@@ -23,36 +25,47 @@ pub fn compile_to_module(source: &str) -> Result<Module, String> {
 }
 
 /// Parse and compile source to bytecode `Vec<u8>` using the direct path.
-pub fn compile_to_bytes(source: &str) -> Result<Vec<u8>, String> {
-    let module = compile_to_module(source)?;
+pub fn compile_to_bytes(name: &str, source: &str) -> Result<Vec<u8>, String> {
+    let module = compile_to_module(name, source)?;
     Ok(module.to_bytes())
 }
 
-pub fn compile(path: &str, source: &str) -> Result<String, String> {
-    // Use the direct bytecode path then re-serialize via the assembler
-    // to produce the text format. This preserves backward compatibility
-    // for the `compile` CLI subcommand.
-    let module = compile_to_module(source)?;
+pub fn compile(name: &str, source: &str) -> Result<Vec<u8>, String> {
+    let module = compile_to_module(name, source)?;
     let bytes = module.to_bytes();
-    // Round-trip through the assembler's module parser to get text.
-    // Since we don't have a Module→text printer, we return a placeholder.
-    // The `compile` command is kept for backward compat; users who want
-    // the old text assembly should use the text-assembler path directly.
-    let p = std::path::Path::new(path);
-
-    let mut new_path = p.to_path_buf();
-    new_path.set_extension("ybc");
-    if let Ok(_) = std::fs::write(&new_path, bytes) {
-        return Ok(new_path.to_string_lossy().to_string());
-    } 
-    Err(format!("Failed to write compiled bytecode to '{}'", new_path.to_string_lossy()))
+    Ok(bytes)
 }
 
 /// Compile a source file to text assembly (legacy).
 pub fn compile_file(path: &str) -> Result<String, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;
-    compile(path, &source)
+    let bytes = compile(path, &source)?;
+    let p = Path::new(path);
+    let parent = p
+    .parent()
+    .ok_or_else(|| format!("Unable to get parent directory: {}", path))?;
+
+    let dir = parent.join("__ybc__");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Unable to create directory '{}': {}", dir.display(), e))?;
+
+    let stem = p
+        .file_stem()
+        .ok_or_else(|| format!("Unable to get file name: {}", path))?;
+
+    let ybc_file = dir.join(stem).with_extension("ybc");
+
+    std::fs::write(&ybc_file, bytes)
+        .map_err(|e| {
+            format!(
+                "Failed to write compiled bytecode to '{}': {}",
+                ybc_file.display(),
+                e
+            )
+        })?;
+
+    Ok(ybc_file.to_string_lossy().into_owned())
 }
 
 // ===== Tests =====
@@ -64,7 +77,7 @@ mod tests {
 use super::*;
 
     fn run_script(source: &str) -> Result<i64, String> {
-        let bytecode = compile_to_bytes(source)?;
+        let bytecode = compile_to_bytes("main", source)?;
         // let mut vm = crate::vm::VM::new(bytecode);
         // vm.run()
         Ok(0)
@@ -89,7 +102,7 @@ use super::*;
             let c = 10;
             return 0;
         ";
-        let module = compile_to_module(code).unwrap();
+        let module = compile_to_module("main", code).unwrap();
         let instrs = &module.functions[0].instructions;
 
         // Each `let x = <lit>;` is: <push-lit> `store <slot>` (store = 5 bytes),
@@ -113,7 +126,7 @@ use super::*;
     fn test_each_small_int_literal_uses_dedicated_opcode() {
         for n in 0..=9u8 {
             let code = format!("let x = {};\nreturn 0;", n);
-            let module = compile_to_module(&code).unwrap();
+            let module = compile_to_module("main", &code).unwrap();
             let instrs = &module.functions[0].instructions;
 
             let expected = OpCode::try_from(OpCode::CONST_0 as u8 + n).unwrap();
@@ -132,7 +145,7 @@ use super::*;
 
     #[test]
     fn test_bool_literals_use_compact_opcodes() {
-        let module = compile_to_module("let t = true;\nlet f = false;\nreturn 0;").unwrap();
+        let module = compile_to_module("main", "let t = true;\nlet f = false;\nreturn 0;").unwrap();
         let instrs = &module.functions[0].instructions;
         assert_eq!(instrs[0], OpCode::CONST_TRUE as u8);
         assert_eq!(instrs[1], OpCode::STORE as u8);
@@ -149,7 +162,7 @@ use super::*;
         // Values outside 0..=9 (and negatives) keep using the 5-byte CONST form.
         for n in [10i64, 42, 1000, -1, -9] {
             let code = format!("let x = {};\nreturn 0;", n);
-            let module = compile_to_module(&code).unwrap();
+            let module = compile_to_module("main", &code).unwrap();
             let instrs = &module.functions[0].instructions;
 
             assert_eq!(instrs[0], OpCode::CONST as u8, "literal {} should use CONST", n);
@@ -624,7 +637,7 @@ use super::*;
             }
         ";
         // This should fail at parse time (try needs catch or finally)
-        let module = compile_to_module(source);
+        let module = compile_to_module("main", source);
         assert!(module.is_err());
     }
 
@@ -637,7 +650,7 @@ use super::*;
                 return 42;
             }
         ";
-        let module = compile_to_module(source).unwrap();
+        let module = compile_to_module("main", source).unwrap();
         let has_exported = module.functions.iter().any(|f| f.is_exported());
         assert!(has_exported, "expected at least one function with FUNC_EXPORTED flag");
     }
@@ -649,7 +662,7 @@ use super::*;
                 return 42;
             }
         ";
-        let module = compile_to_module(source).unwrap();
+        let module = compile_to_module("main", source).unwrap();
         let has_exported = module.functions.iter().any(|f| f.is_exported());
         assert!(!has_exported, "fn decl should not set FUNC_EXPORTED flag");
     }
@@ -663,7 +676,7 @@ use super::*;
         lib_name: &str,
         lib_module: crate::module::Module,
     ) -> Result<i64, String> {
-        let bytecode = compile_to_bytes(main_source)?;
+        let bytecode = compile_to_bytes("main", main_source)?;
         let mut vm = crate::vm::YsVM::new(crate::vm::YsVMConfig { debug: true, sched_quota: 50 });
         vm.run_bc(&bytecode);
         Ok(0)
@@ -789,7 +802,7 @@ use super::*;
             if x == 300 { return 1; }
             return 0;
         "#;
-        let bytecode = compile_to_bytes(main_src).unwrap();
+        let bytecode = compile_to_bytes("main", main_src).unwrap();
         // let mut vm = crate::vm::VM::new(bytecode);
         // vm.loaded_modules.insert("lib_a".to_string(), lib_a);
         // vm.loaded_modules.insert("lib_b".to_string(), lib_b);
@@ -864,7 +877,7 @@ use super::*;
     fn test_import_module_as_parse() {
         // Verify the parser produces an ImportModule node (compiles without error).
         let source = r#"import "math" as m"#;
-        let module = compile_to_module(source).unwrap();
+        let module = compile_to_module("main", source).unwrap();
         // Should have a main function with LOAD_MODULE + STORE instructions.
         let func = &module.functions[0];
         assert!(!func.instructions.is_empty(), "should compile to bytecode");
@@ -926,7 +939,7 @@ use super::*;
             if sum == 30 { return 1; }
             return 0;
         "#;
-        let bytecode = compile_to_bytes(main_src).unwrap();
+        let bytecode = compile_to_bytes("main", main_src).unwrap();
         // let mut vm = crate::vm::VM::new(bytecode);
         // vm.loaded_modules.insert("lib_a".to_string(), lib_a);
         // vm.loaded_modules.insert("lib_b".to_string(), lib_b);
@@ -1007,7 +1020,7 @@ use super::*;
             let top_lambda = (x) => x;
             return 0;
         ";
-        let module = compile_to_module(source).unwrap();
+        let module = compile_to_module("main", source).unwrap();
 
         // Module-level code function is __init__@0 and sits at index 0.
         assert_eq!(module.functions[0].name, "__init__@0");

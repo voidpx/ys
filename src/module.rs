@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt::Debug, io::Read, ops::DerefMut, sync::Arc};
 
-use crate::compiler::{compile, compile_to_module};
-use crate::vm::YsErrorKind::{CompileError, RuntimeError};
+use crate::compiler::compile_file;
+use crate::vm::YsErrorKind::CompileError;
 use crate::vm::{Value, YsError, YsErrorKind, YsVM, cur_vm};
 use crate::utility::Monitored;
 
@@ -37,51 +37,30 @@ impl ModuleLoader for YsModuleLoader {
 
     fn load_module(&self, bc: &mut dyn Read) -> Result<Module, YsError> {
         let mut v: Vec<u8> = Vec::new();
-        let r = bc.read_to_end(&mut v);
-        if let Ok(_) = r {
-            let module = if v.starts_with(b"YS") {
-                let r = Module::from_bytes(&v);
-                if let Ok(m) = r {
-                    m
-                } else {
-                    return Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()));
-                }
-            } else {
-                // YS source code, compile and load
-                let mut src = String::new();
-                let r = bc.read_to_string(&mut src);
-                if let Err(e) = r {
-                    return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, e.to_string()));
-                }
-                
-                let c = compile_to_module(&src);
-                if let Err(e) = c {
-                    return Err(YsError::with_kind_message(&cur_vm(), CompileError, e.to_string())); 
-                }
-
-                return Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()));
-            };
-            Ok(module)
+        let r = bc.read_to_end(&mut v).map_err(|e| YsError::with_message(&cur_vm(), e.to_string()))?;
+        if v.starts_with(b"YS") {
+            let m = Module::from_bytes(&v).map_err(
+                |e| YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()))?;
+            Ok(m)
         } else {
-            let e = r.unwrap_err();
-            Err(YsError::with_message(&cur_vm(), e.to_string()))
+            Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a Ys byte code module".to_string()))
         }
-
     }
 
     fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError> {
-        let f = std::fs::File::open(path);
-        if let Ok(r) = f {
-            return Ok(Box::new(r));
-        } else if let Err(e) = f {
-            return Err(YsError::with_message(&cur_vm(), e.to_string()));
+        let p: String;
+        if path.ends_with(".ys") {
+            p = compile_file(path).map_err(
+                |e| YsError::with_kind_message(&cur_vm(), CompileError, e.to_string()))?;
         } else {
-            panic!("unreachable");
+            p = path.to_string();
         }
+        let f = std::fs::File::open(p).map_err(|e| YsError::with_message(&cur_vm(), e.to_string()))?;
+        Ok(Box::new(f))
     }
     
     fn resolve_load(&self, path: &str) -> Result<Module, YsError> {
-        let mut r = self.resolve(path)?;
+        let mut r: Box<dyn Read> = self.resolve(path)?;
         self.load_module(r.deref_mut())
     }
 }
@@ -273,8 +252,8 @@ impl Function {
 
     pub fn is_native(&self) -> bool   { self.flags & FUNC_NATIVE != 0 }
     pub fn is_exported(&self) -> bool { self.flags & FUNC_EXPORTED != 0 }
-    pub fn is_imported(&self) -> bool { self.flags & FUNC_IMPORTED != 0 }
-    pub fn is_async(&self) -> bool    { self.flags & FUNC_ASYNC != 0 }
+    // pub fn is_imported(&self) -> bool { self.flags & FUNC_IMPORTED != 0 }
+    // pub fn is_async(&self) -> bool    { self.flags & FUNC_ASYNC != 0 }
 }
 
 #[derive(Debug)]
@@ -783,7 +762,7 @@ mod tests {
             .with_flags(FUNC_EXPORTED | FUNC_NATIVE);
         assert!(f.is_native());
         assert!(f.is_exported());
-        assert!(!f.is_imported());
+        // assert!(!f.is_imported());
         assert_eq!(f.num_args, 1);
         assert_eq!(f.num_upvalues, 2);
     }

@@ -89,177 +89,11 @@ fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
     vm.run_bc(&bytecode);
 }
 
-// fn execute_module_bytes(
-//     bytecode: Vec<u8>,
-//     loaded_modules: std::collections::HashMap<String, Vec<u8>>,
-//     debug: bool,
-// ) {
-//     let mut virtual_machine = vm::VM::new(bytecode);
-//     virtual_machine.debug = debug;
-//     virtual_machine.heap.gc_threshold = if debug { 5 } else { 20 };
-
-//     // Pre-load modules
-//     for (name, bytes) in &loaded_modules {
-//         if bytes.starts_with(b"YS") {
-//             if let Ok(module) = Module::from_bytes(bytes) {
-//                 virtual_machine.loaded_modules.insert(name.clone(), module);
-//             }
-//         }
-//     }
-
-//     println!("Executing VM...");
-//     match virtual_machine.run() {
-//         Ok(exit_code) => {
-//             println!("Execution completed successfully.");
-//             print_vm_dump(&virtual_machine);
-//             process::exit(exit_code as i32);
-//         }
-//         Err(e) => {
-//             eprintln!("VM Runtime Error: {}", e);
-//             print_vm_dump(&virtual_machine);
-//             process::exit(1);
-//         }
-//     }
-// }
-
 /// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
-    let mut sig:[u8; 2] = [0; 2];
-    {
-        use std::io::Read;
-        std::fs::File::open(path)
-            .and_then(|mut f| {
-                f.read_exact(&mut sig)?;
-                Ok(())
-            })
-            .unwrap_or_else(|e| {
-                eprintln!("Error reading file '{}': {}", path, e);
-                process::exit(1);
-            });
-
-    }
-    let bytecode: Vec<u8>;
-    let mut loaded_modules: HashMap<String, Vec<u8>>;
-    if (sig == [b'Y', b'S']) {
-        // Already compiled bytecode, just run it
-        bytecode = std::fs::read(path)
-            .unwrap_or_else(|e| {
-                eprintln!("Error reading file '{}': {}", path, e);
-                process::exit(1);
-            });
-        loaded_modules = HashMap::new();
-    } else {
-
-        let source = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| {
-                eprintln!("Error reading file '{}': {}", path, e);
-                process::exit(1);
-            });
-    
-        // Resolve imports: find `import { ... } from "..."` statements,
-        // compile each referenced module, and add to loaded_modules.
-        let parent_dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
-        loaded_modules = HashMap::new();
-        resolve_imports(&source, parent_dir, &mut loaded_modules);
-    
-        println!("Compiling: {}", path);
-        bytecode = match compiler::compile_to_bytes(&source) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Compiler Error: {}", e);
-                process::exit(1);
-            }
-        };
-    }
-
     let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
-    vm.run_bc(&bytecode);
+    vm.run(path);
 
-    // execute_module_bytes(bytecode, loaded_modules, debug);
-}
-
-/// Scan source for `import { ... } from "..."` and compile each imported module.
-fn resolve_imports(
-    source: &str,
-    parent_dir: &std::path::Path,
-    loaded: &mut HashMap<String, Vec<u8>>,
-) {
-    let mut rest = source;
-    while let Some(pos) = rest.find("import") {
-        rest = &rest[pos + 6..];
-
-        // Try module-as syntax first: import "path" as alias
-        let trimmed = rest.trim_start();
-        if trimmed.starts_with('"') {
-            if let Some(end) = trimmed[1..].find('"') {
-                let module_name = trimmed[1..=end].to_string();
-                if !module_name.is_empty() && !loaded.contains_key(&module_name) {
-                    compile_module_file(&module_name, parent_dir, loaded);
-                }
-            }
-        } else if trimmed.starts_with('\'') {
-            if let Some(end) = trimmed[1..].find('\'') {
-                let module_name = trimmed[1..=end].to_string();
-                if !module_name.is_empty() && !loaded.contains_key(&module_name) {
-                    compile_module_file(&module_name, parent_dir, loaded);
-                }
-            }
-        }
-
-        // Named-import syntax: import { names } from "path"
-        if let Some(from_pos) = rest.find("from") {
-            let after_from = rest[from_pos + 4..].trim_start();
-            // Module name is either an identifier or a string literal
-            let module_name: String = if after_from.starts_with('"') {
-                if let Some(end) = after_from[1..].find('"') {
-                    after_from[1..=end].to_string()
-                } else {
-                    continue;
-                }
-            } else if after_from.starts_with('\'') {
-                if let Some(end) = after_from[1..].find('\'') {
-                    after_from[1..=end].to_string()
-                } else {
-                    continue;
-                }
-            } else {
-                // Identifier
-                let end = after_from.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-                    .unwrap_or(after_from.len());
-                after_from[..end].to_string()
-            };
-
-            if !module_name.is_empty() && !loaded.contains_key(&module_name) {
-                compile_module_file(&module_name, parent_dir, loaded);
-            }
-        }
-    }
-}
-
-fn compile_module_file(
-    module_name: &str,
-    parent_dir: &std::path::Path,
-    loaded: &mut HashMap<String, Vec<u8>>,
-) {
-    let module_path = parent_dir.join(module_name);
-    let module_path_str = module_path.to_string_lossy();
-    let file_path = if module_path_str.ends_with(".ys") {
-        module_path.clone()
-    } else {
-        std::path::PathBuf::from(format!("{}.ys", module_path_str))
-    };
-
-    if file_path.exists() {
-        if let Ok(module_source) = std::fs::read_to_string(&file_path) {
-            let module_parent = file_path.parent().unwrap_or(parent_dir);
-            resolve_imports(&module_source, module_parent, loaded);
-
-            println!("Compiling imported module: {}", file_path.display());
-            if let Ok(module_bytes) = compiler::compile_to_bytes(&module_source) {
-                loaded.insert(module_name.to_string(), module_bytes);
-            }
-        }
-    }
 }
 
 fn main() {
@@ -391,7 +225,7 @@ fn run_repl(debug: bool) {
         "let", "const", "fn", "if", "else", "for", "return",
         "break", "continue", "try", "catch", "finally", "throw",
         "import", "export", "in", "true", "false", "null",
-        "async", "await", "yield", "as",
+        "async", "await", "yield", "as", "yr"
     ];
 
     struct YsHelper {
@@ -626,7 +460,7 @@ fn run_repl(debug: bool) {
                     format!("{}print({});\n", source, input)
                 };
 
-                match compiler::compile_to_bytes(&compilable) {
+                match compiler::compile_to_bytes("<stdin>", &compilable) {
                     Ok(bytecode) => {
                         // Persist declarations and assignments so they're
                         // available to subsequent REPL commands.

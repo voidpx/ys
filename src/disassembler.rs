@@ -292,9 +292,13 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
                 let Some(addr) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("jz 0x{addr:04x}"), Some(format!("-> 0x{addr:04x} if falsy")))
             }
-            OpCode::CALL | OpCode::YR => {
+            OpCode::CALL => {
                 let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("call {nargs}"), None)
+            }
+            OpCode::YR => {
+                let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
+                (5, format!("yr {nargs}"), None)
             }
             OpCode::NEW_ARRAY => {
                 let Some(count) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };

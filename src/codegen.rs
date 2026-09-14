@@ -318,8 +318,6 @@ pub struct CodeGen<'a> {
     // per-function state
     bc: ByteCodeBuilder,
     in_main: bool,
-    /// Whether we are inside an async function body.
-    in_async_fn: bool,
     /// (position in bytecode where u32 offset lives, label name)
     patches: Vec<(usize, String)>,
     /// label name -> bytecode offset
@@ -340,7 +338,6 @@ impl<'a> CodeGen<'a> {
             module_level: false,
             bc: ByteCodeBuilder::new(),
             in_main: false,
-            in_async_fn: false,
             patches: Vec::new(),
             labels: std::collections::HashMap::new(),
             exn_entries: Vec::new(),
@@ -424,7 +421,6 @@ impl<'a> CodeGen<'a> {
     fn reset_for_function(&mut self, is_main: bool) {
         self.bc = ByteCodeBuilder::new();
         self.in_main = is_main;
-        self.in_async_fn = false;
         self.patches.clear();
         self.labels.clear();
         self.exn_entries.clear();
@@ -459,25 +455,25 @@ impl<'a> CodeGen<'a> {
     /// the enclosing chain with `$` (e.g. `sqrt$inner`, `a$b$c`).
     fn collect_fns_scoped<'b>(
         stmts: &'b [Stmt],
-    ) -> Vec<(String, &'b [String], &'b [Stmt], bool)> {
+    ) -> Vec<(String, &'b [String], &'b [Stmt])> {
         fn walk<'b>(
             stmts: &'b [Stmt],
             parent: Option<&str>,
-            out: &mut Vec<(String, &'b [String], &'b [Stmt], bool)>,
+            out: &mut Vec<(String, &'b [String], &'b [Stmt])>,
         ) {
             for stmt in stmts {
-                let (name, params, body, is_async) = match stmt {
-                    Stmt::FnDecl { name, params, body, is_async, .. } => {
-                        (name, params, body, *is_async)
+                let (name, params, body) = match stmt {
+                    Stmt::FnDecl { name, params, body, .. } => {
+                        (name, params, body)
                     }
-                    Stmt::Export { name, params, body, .. } => (name, params, body, false),
+                    Stmt::Export { name, params, body, .. } => (name, params, body),
                     _ => continue,
                 };
                 let full_name = match parent {
                     Some(p) => format!("{p}${name}"),
                     None => name.clone(),
                 };
-                out.push((full_name.clone(), params, body, is_async));
+                out.push((full_name.clone(), params, body));
                 walk(body, Some(&full_name), out);
             }
         }
@@ -493,7 +489,7 @@ impl<'a> CodeGen<'a> {
         // 2. Compute capture analysis (keyed by full name).
         let mut analyses: std::collections::HashMap<String, FnCaptures> = all_fns_scoped
             .iter()
-            .map(|(scoped_name, params, body, _is_async)| {
+            .map(|(scoped_name, params, body)| {
                 (scoped_name.clone(), analyze_fn(params, body))
             })
             .collect();
@@ -502,15 +498,12 @@ impl<'a> CodeGen<'a> {
         // 3. Pre-register the module-level init function FIRST (it must always
         //    live at index 0), then every user function.
         self.mb.add_function(MODULE_INIT, 0);
-        for (scoped_name, _params, _body, is_async) in &all_fns_scoped {
+        for (scoped_name, _params, _body) in &all_fns_scoped {
             let a = analyses
                 .get(scoped_name.as_str())
                 .map(|a| a.captures.len() as u32)
                 .unwrap_or(0);
             let idx = self.mb.get_or_add_function(scoped_name, a);
-            if *is_async {
-                self.mb.set_function_flags(idx, crate::module::FUNC_ASYNC);
-            }
         }
 
         // 4. Compile the module-level code into `__init__@0`.
@@ -542,11 +535,11 @@ impl<'a> CodeGen<'a> {
         self.module_level = false;
 
         // 5. Compile each user function
-        for (scoped_name, params, body, is_async) in &all_fns_scoped {
+        for (scoped_name, params, body) in &all_fns_scoped {
             let a = analyses
                 .remove(scoped_name.as_str())
                 .unwrap_or_else(|| FnCaptures { captures: vec![] });
-            self.compile_fn_def(scoped_name, params, body, &a, *is_async)?;
+            self.compile_fn_def(scoped_name, params, body, &a)?;
         }
         // in_async_fn already reset by next reset_for_function call
 
@@ -554,8 +547,7 @@ impl<'a> CodeGen<'a> {
     }
 
     fn compile_fn_def(
-        &mut self, scoped_name: &str, params: &[String], body: &[Stmt], a: &FnCaptures,
-        is_async: bool,
+        &mut self, scoped_name: &str, params: &[String], body: &[Stmt], a: &FnCaptures
     ) -> Result<(), String> {
         // Set the scope path from the fully-qualified name so that nested
         // functions compile with the right `$`-joined chain.
@@ -565,7 +557,6 @@ impl<'a> CodeGen<'a> {
         self.module_level = false;
 
         self.reset_for_function(false);
-        self.in_async_fn = is_async;
 
         let mut fs = Scope::with_params(params);
         fs.captures = a.captures.clone();
@@ -1152,7 +1143,13 @@ impl<'a> CodeGen<'a> {
                 self.gen_expr(else_branch, scope)?;
                 self.emit_label(&end_label);
             }
-            Expr::Call { callee, args } => {
+            Expr::Call { callee, args } | Expr::Yr { callee, args } => {
+                let is_yr = match expr {
+                    Expr::Call {..} => false,
+                    Expr::Yr {..} => true,
+                    _ => {panic!("unreachable")}
+                };
+                // TODO: redesign this
                 // `.rev()` on a range/array compiles to the dedicated REVERSE
                 // opcode instead of a bound-method call, e.g. `(0..10).rev()`.
                 if let Expr::FieldAccess { object, field } = callee.as_ref() {
@@ -1170,11 +1167,11 @@ impl<'a> CodeGen<'a> {
                     match scope.lookup(name) {
                         Some(VarRef::Local(slot)) => {
                             self.bc.load(slot as u32);
-                            self.bc.call(args.len() as u32);
+                            self.bc.call(args.len() as u32, is_yr);
                         }
                         Some(VarRef::Upvalue(idx)) => {
                             self.bc.load_upvalue(idx as u32);
-                            self.bc.call(args.len() as u32);
+                            self.bc.call(args.len() as u32, is_yr);
                         }
                         None => {
                             let mut found = false;
@@ -1189,7 +1186,7 @@ impl<'a> CodeGen<'a> {
                                     let pool_idx = self.mb.add_constant(
                                         Constant::Function(fn_idx as u32)) as u32;
                                     self.bc.const_idx(pool_idx);
-                                    self.bc.call(args.len() as u32);
+                                    self.bc.call(args.len() as u32, is_yr);
                                     found = true;
                                     break;
                                 }
@@ -1197,14 +1194,13 @@ impl<'a> CodeGen<'a> {
                             if !found {
                                 if crate::builtin::BUILTIN_FUNCTIONS.contains_key(name.as_str()) {
                                     // Register the native stub under its plain name
-                                    // (no __native_ prefix).
                                     let native_name = name.clone();
                                     let fn_idx = self.mb.get_or_add_function(&native_name, 0);
                                     self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
                                     let pool_idx = self.mb.add_constant(
                                         Constant::Function(fn_idx as u32)) as u32;
                                     self.bc.const_idx(pool_idx);
-                                    self.bc.call(args.len() as u32);
+                                    self.bc.call(args.len() as u32, is_yr);
                                     found = true;
                                 }
                             }
@@ -1219,13 +1215,9 @@ impl<'a> CodeGen<'a> {
                         self.gen_expr(arg, scope)?;
                     }
                     self.gen_expr(callee, scope)?;
-                    self.bc.call(args.len() as u32);
+                    self.bc.call(args.len() as u32, is_yr);
                 }
             }
-            // Expr::Await(expr) => {
-            //     self.gen_expr(expr, scope)?;
-            //     // self.bc.await_();
-            // }
             Expr::ObjectLit(fields) => {
                 self.bc.new_obj();
                 for (key, value) in fields {
