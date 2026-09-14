@@ -10,6 +10,7 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YsErrorKind {
+    CompileError,
     RuntimeError,
     VMError,
     TypeError,
@@ -24,6 +25,7 @@ pub enum YsErrorKind {
 impl From<&str> for YsErrorKind {
     fn from(value: &str) -> Self {
         match value {
+            "CompileError" => Self::CompileError,
             "RuntimeError" => Self::RuntimeError,
             "VMError" => Self::VMError,
             "TypeError" => Self::TypeError,
@@ -42,6 +44,7 @@ impl Deref for YsErrorKind {
 
     fn deref(&self) -> &Self::Target {
         match self {
+            Self::CompileError => "CompileError",
             Self::RuntimeError => "RuntimeError",
             Self::VMError => "VMError",
             Self::TypeError => "TypeError",
@@ -65,10 +68,10 @@ impl ToString for YsErrorKind {
 /// Ys runtime error
 #[derive(Debug, Clone)]
 pub struct YsError {
-    kind: String,
-    message: Option<String>,
-    cause: Value, // cause YsError
-    stack_trace: StackTrace
+    pub kind: String,
+    pub message: Option<String>,
+    pub cause: Value, // cause YsError
+    pub stack_trace: StackTrace
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +86,7 @@ impl StackTrace {
 
     pub fn format(&self) -> String {
         let mut result = String::new();
-        for frame in &self.frames {
+        for frame in self.frames.iter().by_ref().rev() {
             result.push_str(&frame.format());
             result.push('\n');
         }
@@ -154,21 +157,10 @@ impl ModuleList {
     }
 }
 
-/// Exception types for the VM
-#[derive(Debug, Clone, PartialEq)]
-pub enum Exception {
-    RuntimeError(String),
-    TypeError(String),
-    ReferenceError(String),
-    DivisionByZero,
-    StackUnderflow,
-    NullPointer,
-    Custom(String),
-}
-
 /// Stack frame information for debugging
 #[derive(Debug, Clone)]
 pub struct StackFrame {
+    pub mod_name: String,
     pub function_name: String,
     pub instruction_pointer: usize,
     pub source_line: Option<u32>,
@@ -176,11 +168,13 @@ pub struct StackFrame {
 
 impl StackFrame {
     pub fn new(
+        mod_name: String,
         function_name: String,
         instruction_pointer: usize,
         source_line: Option<u32>,
     ) -> Self {
         StackFrame {
+            mod_name,
             function_name,
             instruction_pointer,
             source_line,
@@ -189,10 +183,10 @@ impl StackFrame {
 
     pub fn format(&self) -> String {
         if let Some(line) = self.source_line {
-            format!("  at {}() [line {}]", self.function_name, line)
+            format!("  at {}.{}() [line {}]", self.mod_name, self.function_name, line)
         } else {
             format!(
-                "  at {}() [ip: 0x{:x}]",
+                "  at {}.{}() [ip: 0x{:x}]", self.mod_name,
                 self.function_name, self.instruction_pointer
             )
         }
@@ -689,7 +683,7 @@ impl CallFrame {
             ip: ip,
             local_variables: loc,
             closure: closure,
-            function_name: "".to_owned(), // TODO: get function name
+            function_name: func.name.clone(), // TODO: get function name
         })
     }
 
@@ -1105,13 +1099,17 @@ impl YsVM {
         CUR_THREAD.set(Some(Arc::new(Mutex::new(YsThread::new(self.clone())))));
     }
 
+    fn handle_mod_err(self: &Arc<Self>, e: YsError) {
+        eprintln!("Error: {}. trace:\n{}", e.message.as_deref().unwrap_or(""), e.stack_trace.format());
+    }
+
     /// Find & load the module from mod_path and run
-    pub fn run(mut self: Arc<Self>, mod_path: &str) -> i8 {
+    pub fn run(mut self: Arc<Self>, mod_path: &str) -> u8 {
         self.init();
         let r = self.load_module(mod_path);
         let _m = if let Err(e) = r {
-            eprintln!("Fail to start the vm, error: {}", e.stack_trace.format());
-            return -1;
+            self.handle_mod_err(e);
+            return 1;
         } else {
             r.unwrap()
         };
@@ -1120,12 +1118,12 @@ impl YsVM {
     }
 
     /// Run from byte code
-    pub fn run_bc(mut self: Arc<Self>, bc: &[u8]) -> i8 {
+    pub fn run_bc(mut self: Arc<Self>, bc: &[u8]) -> u8 {
         self.init();
         let r = self.load_module_bc(bc);
         let _m = if let Err(e) = r {
-            eprintln!("Fail to start the vm, error: {}", e.stack_trace.format());
-            return -1;
+            self.handle_mod_err(e);
+            return 1;
         } else {
             r.unwrap()
         };
@@ -1232,6 +1230,7 @@ impl YsVM {
         for frame in &call_stack.frames {
             let source_line = self.lookup_source_line(frame.module_idx, frame.func_index, frame.ip);
             stack_trace.push(StackFrame::new(
+                frame.module.name.clone(),
                 frame.function_name.clone(),
                 frame.ip,
                 source_line,

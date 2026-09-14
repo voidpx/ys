@@ -18,10 +18,6 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 
-use module::Module;
-
-use crate::vm::HeapObject;
-
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
 #[command(

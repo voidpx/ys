@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 
 use crate::lexer::{Lexer};
-use crate::parser::{BinOp, Expr, Parser, Stmt, UnOp};
+use crate::parser::Parser ;
 use crate::codegen::{CodeGen};
 use crate::module::{ModuleBuilder, Module};
 
@@ -29,7 +28,6 @@ pub fn compile_to_bytes(source: &str) -> Result<Vec<u8>, String> {
     Ok(module.to_bytes())
 }
 
-/// Parse and compile source to text assembly (legacy path).
 pub fn compile(path: &str, source: &str) -> Result<String, String> {
     // Use the direct bytecode path then re-serialize via the assembler
     // to produce the text format. This preserves backward compatibility

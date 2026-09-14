@@ -1,5 +1,7 @@
 use std::{collections::HashMap, fmt::Debug, io::Read, ops::DerefMut, sync::Arc};
 
+use crate::compiler::{compile, compile_to_module};
+use crate::vm::YsErrorKind::{CompileError, RuntimeError};
 use crate::vm::{Value, YsError, YsErrorKind, YsVM, cur_vm};
 use crate::utility::Monitored;
 
@@ -45,6 +47,18 @@ impl ModuleLoader for YsModuleLoader {
                     return Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()));
                 }
             } else {
+                // YS source code, compile and load
+                let mut src = String::new();
+                let r = bc.read_to_string(&mut src);
+                if let Err(e) = r {
+                    return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, e.to_string()));
+                }
+                
+                let c = compile_to_module(&src);
+                if let Err(e) = c {
+                    return Err(YsError::with_kind_message(&cur_vm(), CompileError, e.to_string())); 
+                }
+
                 return Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()));
             };
             Ok(module)
@@ -72,10 +86,6 @@ impl ModuleLoader for YsModuleLoader {
     }
 }
 
-
-/// Higher-level builder that manages a `Module` and a current `ByteCodeBuilder`
-/// for the function being compiled.  The compiler uses this directly instead of
-/// emitting text assembly.
 #[derive(Debug)]
 pub struct ModuleBuilder {
     pub module: Module,
