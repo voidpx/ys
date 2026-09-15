@@ -1,10 +1,10 @@
 use std::{
-    cell::{RefCell, UnsafeCell}, collections::{HashMap, HashSet, VecDeque}, io::Cursor, ops::{Deref, DerefMut}, sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Release}}}, thread::{self, JoinHandle},
+    cell::{RefCell, UnsafeCell}, collections::{HashMap, HashSet, VecDeque}, ops::{Deref, DerefMut}, sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Release}}}, thread::{self, JoinHandle},
 };
 
 use crate::{
-    builtin::{BUILTIN_FUNCTIONS, BUILTIN_MLOADER}, module::{CallResult, Constant, Function, Module, ModuleLoader, YS_MLOADER}, opcodes::OpCode, utility::Monitored, vm::{
-        Value::ClosureRef, YrState::{RUNNABLE, STOPPED}, YsErrorKind::{CustomError, DivisionByZero, IndexOutOfBounds, RuntimeError, StackUnderflow, TypeError, VMError},
+    builtin::BUILTIN_MLOADER, module::{CallResult, Constant, Function, Module, ModuleLoader, YS_MLOADER}, opcodes::OpCode, utility::Monitored, vm::{
+        Value::ClosureRef, YrState::{RUNNABLE, STOPPED, WAITING}, YsErrorKind::{CustomError, DivisionByZero, IndexOutOfBounds, RuntimeError, StackUnderflow, TypeError, VMError},
     },
 };
 
@@ -673,7 +673,7 @@ impl CallFrame {
     ) -> Result<Self, YsError> {
         let mut loc = Vec::with_capacity(locals.len());
         for v in &locals {
-            loc.push((*v, -1 as i64));
+            loc.push((*v, -1 as i64)); // not referenced by any inner closure initially
         }
         let module = vm.get_module(module_idx)?;
         let func = module.module.get_function(func_idx).ok_or_else(|| {
@@ -687,7 +687,7 @@ impl CallFrame {
             ip: ip,
             local_variables: loc,
             closure: closure,
-            function_name: func.name.clone(), // TODO: get function name
+            function_name: func.name.clone(),
         })
     }
 
@@ -716,7 +716,7 @@ pub enum YrState {
     NEW,
     RUNNABLE,
     RUNNING,
-    WAIT,
+    WAITING,
     STOPPED,
 }
 
@@ -729,7 +729,7 @@ pub struct YrExecState {
     error: Option<YsError>, // unhandled error
 
     exec_thread_id: i64, // -1 means any thread can execute this
-    watcher: Option<Arc<YsRoutine>>,
+    watchers: Vec<Arc<YsRoutine>>,
 }
 
 impl YrExecState {
@@ -742,7 +742,7 @@ impl YrExecState {
             error: None,
             // stack_trace: Vec::new(),
             exec_thread_id: -1,
-            watcher: None,
+            watchers: Vec::new(),
         }
     }
 }
@@ -783,6 +783,29 @@ impl YsRoutine {
     pub fn state(&self) -> &mut YrExecState {
         unsafe { &mut *self.exec_state.get() }
     }
+
+    pub fn add_watcher(&self, w: Arc<YsRoutine>) {
+        let s = self.state();
+        s.watchers.push(w);
+    }
+
+    pub fn wake_up(self: &Arc<Self>) {
+        {
+            let _lock = self.lock();
+            assert!(self.state().state == WAITING);
+        }
+        self.vm.runq.enqueue(self.clone());
+    }
+
+    /// lock() was hold when entering
+    pub fn exit(self: &Arc<Self>) {
+        let s = self.state();
+        for w in &s.watchers {
+            w.wake_up();
+        }
+        s.watchers.clear();
+    }
+
 }
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -891,6 +914,7 @@ impl RunQueue {
     }
 
     pub fn enqueue(&self, r: Arc<YsRoutine>) {
+        r.state().state = RUNNABLE;
         let mut l = self.q.lock().unwrap();
         l.push_back(r);
 
@@ -962,7 +986,7 @@ impl YsVM {
         let r = Arc::new(YsRoutine::new(self.clone(), id, closure, args.clone()));
         let c = self.get_closure(closure)?;
 
-        // TODO: close upvalues of the closure
+        // close upvalues of the closure
         if let Some(cyr) = cur_yr() {
             let s = cyr.state();
             if let Some(f) = s.call_stack.frames.last_mut() {
@@ -1003,7 +1027,7 @@ impl YsVM {
         module_idx: usize,
     ) -> Result<Option<Value>, YsError> {
         let mut ret_value: Option<Value> = None;
-        if !module.interpreter.is_some() {
+        if module.interpreter.is_none() {
             let f = module
                 .load_function("__init__@0")
                 .ok_or_else(|| YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, format!("Module init function not found: {}", &module.name)))?;
@@ -1135,7 +1159,16 @@ impl YsVM {
             r.unwrap()
         };
 
-        self.ys_routines.wait_until(|r| r.len() == 0);
+        self.ys_routines.wait_until(|r| {
+            let mut all_stopped = true;
+            for (_, v) in r {
+                if v.state().state != STOPPED {
+                    all_stopped = false;
+                }
+            }
+            return all_stopped;
+
+        });
         self.return_value(m.2)
     }
 
@@ -1225,6 +1258,11 @@ impl YsVM {
         let mut yr = self.new_yr(closure, args, false)?;
         let id = yr.id;
 
+        {
+            let _lock = yr.lock();
+            yr.state().exec_thread_id = cur_thread_id() as i64; // bind to current thread id
+        }
+
         loop {
             self.run_yroutine(yr.clone(), id == yr.id)?;
             if yr.id == id {
@@ -1251,9 +1289,10 @@ impl YsVM {
             }
         }
         s.state = STOPPED;
+        r.exit();
         self.ys_routines.do_mut(
             |yl| {
-                yl.remove(&r.id);
+                // yl.remove(&r.id); // don't remove it yet as others might be waiting on it
             },
             false,
         );
@@ -1292,14 +1331,6 @@ impl YsVM {
             }
         }
         best
-    }
-
-    fn format_error_with_trace(&self, stack_trace: &Vec<StackFrame>, error: &str) -> String {
-        let mut msg = format!("{}\nStack trace:", error);
-        for frame in stack_trace.iter().rev() {
-            msg.push_str(&format!("\n{}", frame.format()));
-        }
-        msg
     }
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
@@ -1341,7 +1372,6 @@ impl YsVM {
                     }
                 }
                 if !no_yield && steps >= self.config.sched_quota {
-                    r.state = YrState::RUNNABLE;
                     self.runq.enqueue(yr.clone());
                     return Ok(()); // yield to next routine
                 }
@@ -1435,7 +1465,7 @@ impl YsVM {
         Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
-    fn step<'a>(
+    fn step(
         self: &Arc<Self>,
         stack: &mut Stack,
         call_stack: &mut CallStack,
@@ -1446,10 +1476,52 @@ impl YsVM {
         let module = frame.module;
         let func = frame.func;
 
+        let mut callee_mod = module;
+        let mut callee_func = func;
+        if func.is_native() { // native == builtin
+            let m = self.load_module("builtin")?;
+            callee_mod = m.0.module;
+            callee_func = callee_mod
+                .load_function(&func.name)
+                .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("No builtin function found: {}", &func.name)))?
+                .1;
+            if callee_mod.interpreter.is_none() {
+                return Err(YsError::with_kind_message(self, VMError, format!("No interpreter for native function: {}", func.name.as_str())));
+            }
+        }
+        if let Some(m) = callee_mod.interpreter {
+            // not YS code
+            let mut args = Vec::new();
+            for v in &frame.local_variables {
+                args.push(v.0);
+            }
+            let r = m.call(
+                self.clone(),
+                callee_mod,
+                callee_func,
+                &args,
+            )?;
+            match r {
+                CallResult::Return(val) => {
+                    if let Some(result) = val {
+                        stack.push(result);
+                    } else {
+                        stack.push(Value::Null);
+                    }
+                    return Ok(StepResult::Return);
+                }
+                CallResult::Yield => {
+                    return Ok(StepResult::Yield);
+                }
+            }
+
+        }
+
         if frame.ip >= func.instructions.len() {
             return Ok(StepResult::Return);
         }
-
+        
+        let this_ip = frame.ip; // save this
         let opcode_byte = func.instructions[frame.ip];
         frame.ip += 1;
         let opcode = OpCode::try_from(opcode_byte).unwrap_or_else(|_| OpCode::NOP);
@@ -1467,7 +1539,6 @@ impl YsVM {
             OpCode::NOP => {}
             OpCode::HALT => {
                 // XXX: handle exit
-                //state = YrState::STOPPED;
                 let code = if frame.ip < func.instructions.len() {
                     let c = func.instructions[frame.ip];
                     frame.ip += 1;
@@ -1731,7 +1802,7 @@ impl YsVM {
                     args.push(stack.pop()?);
                 }
 
-                if is_yr {
+                if is_yr { // start another Y routine
                     args.reverse();
                     let r = self.new_yr(closure_val, args, true)?;
                     stack.push(Value::YrRef(r.id));
@@ -1751,63 +1822,65 @@ impl YsVM {
                         }
                     };
 
-                    let target_module_idx = call.0;
-                    let target_func_idx = call.1;
+                    let mut target_module_idx = call.0;
+                    let mut target_func_idx = call.1;
 
-                    let mut callee_mod = self.get_module(target_module_idx)?;
-                    let mut callee = callee_mod
-                        .module
-                        .functions
-                        .get(target_func_idx)
-                        .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("Function not found: index: {}", target_func_idx)))?;
-
-                    
                     if call.2.is_some() {
                         args.push(call.2.unwrap());
                     }
                     args.reverse();
 
-                    if callee.is_native() {
-                        let m = self.load_module("builtin")?;
-                        callee_mod = m.0;
-                        callee = callee_mod
-                            .module
-                            .load_function(&callee.name)
-                            .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("No builtin function found: {}", &callee.name)))?
-                            .1;
-                    }
+                    call_stack.frames.push(CallFrame::new(
+                        &*self,
+                        target_module_idx,
+                        target_func_idx,
+                        0,
+                        args,
+                        closure_val,
+                    )?);
 
-                    if callee_mod.module.interpreter.is_some() {
-                        // not YS module
-                        let r = callee_mod.module.interpreter.unwrap().call(
-                            self.clone(),
-                            callee_mod.module,
-                            callee,
-                            &args,
-                        )?;
-                        match r {
-                            CallResult::Return(val) => {
-                                if let Some(result) = val {
-                                    stack.push(result);
-                                } else {
-                                    stack.push(Value::Null);
-                                }
-                            }
-                            CallResult::Yield => {
-                                return Ok(StepResult::Yield);
-                            }
+                }
+            }
+            OpCode::AWAIT => {
+                let yr = stack.pop()?;
+                match yr {
+                    Value::YrRef(i) => {
+                        let cur = cur_yr().unwrap();
+                        if i == cur_yr().unwrap().id {
+                            return Err(YsError::with_kind_message(self, VMError, "A Y routine cannot wait on itself".to_owned()));
                         }
-                    } else {
-                        call_stack.frames.push(CallFrame::new(
-                            &*self,
-                            target_module_idx,
-                            target_func_idx,
-                            0,
-                            args,
-                            closure_val,
-                        )?);
-                    }
+                        let r = self.ys_routines.do_read(|m| {
+                            let r = m.get(&i);
+                            if let Some(a) = r {
+                                Some(a.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        if r.is_none() {
+                            stack.push(Value::Null);
+                        } else {
+                            let y = r.unwrap();
+                            let _lock = y.lock();
+                            let state = y.state();
+                            if state.state == STOPPED {
+                                stack.push(state.ret_value.unwrap_or(Value::Null));
+                            } else {
+                                let me = cur.clone();
+                                let my_state = me.state();
+                                my_state.state = WAITING;
+                                y.add_watcher(me);
 
+                                stack.push(yr);
+                                frame.ip = this_ip;
+                                return Ok(StepResult::Yield); // yield to other yr until this is awoken
+                            }
+
+                        }
+                    }
+                    _ => {
+                        return Err(YsError::with_kind_message(self, VMError, "Not an awaitable".to_owned()));
+                    }
                 }
             }
             OpCode::RET => {

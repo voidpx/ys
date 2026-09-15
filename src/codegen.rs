@@ -503,7 +503,7 @@ impl<'a> CodeGen<'a> {
                 .get(scoped_name.as_str())
                 .map(|a| a.captures.len() as u32)
                 .unwrap_or(0);
-            let idx = self.mb.get_or_add_function(scoped_name, a);
+            let _idx = self.mb.get_or_add_function(scoped_name, a);
         }
 
         // 4. Compile the module-level code into `__init__@0`.
@@ -514,13 +514,6 @@ impl<'a> CodeGen<'a> {
 
         for stmt in program {
             self.gen_stmt(stmt, &mut init_scope)?;
-        }
-
-        let halted = self.bc.code.last().map_or(false, |&b| {
-            b == OpCode::HALT as u8 || b == OpCode::RET as u8
-        });
-        if !halted {
-            self.bc.halt(0);
         }
 
         self.resolve_patches()?;
@@ -562,13 +555,6 @@ impl<'a> CodeGen<'a> {
         fs.captures = a.captures.clone();
         self.gen_stmts_slice(body, &mut fs)?;
 
-        let terminated = self.bc.code.last().map_or(false, |&b| {
-            b == OpCode::RET as u8 || b == OpCode::HALT as u8
-        });
-        if !terminated {
-            self.emit_const(Constant::Null);
-            self.bc.ret();
-        }
         self.resolve_patches()?;
 
         let idx = *self.mb.func_name_to_idx.get(scoped_name).unwrap();
@@ -777,28 +763,11 @@ impl<'a> CodeGen<'a> {
                 scope.pop();
             }
             Stmt::Return { value: expr, .. } => {
-                if self.in_main {
-                    match expr {
-                        Some(Expr::IntLit(n)) if *n >= 0 && *n <= 255 => {
-                            self.bc.halt(*n as u8);
-                        }
-                        Some(e) => {
-                            self.gen_expr(e, scope)?;
-                            // Use RET for non-literal main returns — the VM
-                            // will halt on RET from the entry frame.
-                            self.bc.ret();
-                        }
-                        None => {
-                            self.bc.halt(0);
-                        }
-                    }
-                } else {
-                    match expr {
-                        Some(e) => { self.gen_expr(e, scope)?; }
-                        None => { self.emit_const(Constant::Null); }
-                    }
-                    self.bc.ret();
+                match expr {
+                    Some(e) => { self.gen_expr(e, scope)?; }
+                    None => { self.emit_const(Constant::Null); }
                 }
+                self.bc.ret();
             }
             Stmt::Break { .. } => {
                 let label = scope.loop_stack.last()
@@ -1218,6 +1187,10 @@ impl<'a> CodeGen<'a> {
                     self.bc.call(args.len() as u32, is_yr);
                 }
             }
+            Expr::Await { awaitable } => {
+                self.gen_expr(awaitable, scope)?;
+                self.bc.await_yr();
+            }
             Expr::ObjectLit(fields) => {
                 self.bc.new_obj();
                 for (key, value) in fields {
@@ -1441,13 +1414,7 @@ impl<'a> CodeGen<'a> {
                 let mut fs = Scope::with_params(&params);
                 fs.captures = a.captures.clone();
                 self.gen_stmts_slice(&body, &mut fs)?;
-                let terminated = self.bc.code.last().map_or(false, |&b| {
-                    b == OpCode::RET as u8 || b == OpCode::HALT as u8
-                });
-                if !terminated {
-                    self.emit_const(Constant::Null);
-                    self.bc.ret();
-                }
+                
                 self.resolve_patches()?;
                 let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
                 self.mb.finish_function_with_lines(fn_idx, std::mem::take(&mut self.bc.code), exn_table, std::mem::take(&mut self.bc.line_entries));

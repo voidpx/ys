@@ -24,6 +24,7 @@ pub enum Expr {
     Unary { op: UnOp, operand: Box<Expr> },
     Call { callee: Box<Expr>, args: Vec<Expr> },
     Yr { callee: Box<Expr>, args: Vec<Expr> }, // similar to call, but async
+    Await {awaitable: Box<Expr>},
     ObjectLit(Vec<(String, Expr)>),
     ArrayLit(Vec<Expr>),
     Lambda { params: Vec<String>, body: Vec<Stmt> },
@@ -660,7 +661,6 @@ impl Parser {
             Token::Yr => {
                 self.advance();
                 let operand = self.parse_unary()?;
-                // Constant fold negative literals
                 match operand {
                     Expr::Call { callee, args } => {
                         Ok(Expr::Yr { callee, args })
@@ -669,6 +669,14 @@ impl Parser {
                 }
 
             }
+
+            Token::Await => {
+                self.advance();
+                let operand = self.parse_unary()?;
+                Ok(Expr::Await { awaitable: Box::new(operand) })
+
+            }
+
             Token::Minus => {
                 self.advance();
                 let operand = self.parse_unary()?;

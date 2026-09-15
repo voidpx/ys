@@ -300,6 +300,10 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
                 let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("yr {nargs}"), None)
             }
+            OpCode::AWAIT => {
+                let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
+                (5, format!("await {nargs}"), None)
+            }
             OpCode::NEW_ARRAY => {
                 let Some(count) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("newarray {count}"), None)
@@ -455,6 +459,7 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::JMP => "jmp",
         OpCode::JZ => "jz",
         OpCode::CALL => "call",
+        OpCode::AWAIT => "await",
         OpCode::RET => "ret",
         OpCode::CLOSURE => "closure",
         OpCode::NEW_OBJ => "newobj",

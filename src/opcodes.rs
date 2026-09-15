@@ -104,7 +104,7 @@ pub enum OpCode {
 
     // Y routine
     YR = 0x3B,
-
+    AWAIT = 0x3C,
 
 }
 
@@ -193,6 +193,7 @@ impl TryFrom<u8> for OpCode {
             
             // YR
             0x3B => Ok(OpCode::YR),
+            0x3C => Ok(OpCode::AWAIT),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }

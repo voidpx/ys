@@ -92,8 +92,8 @@ fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
 /// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
     let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
-    vm.run(path);
-
+    let code = vm.run(path);
+    std::process::exit(code as i32);
 }
 
 fn main() {
@@ -225,7 +225,7 @@ fn run_repl(debug: bool) {
         "let", "const", "fn", "if", "else", "for", "return",
         "break", "continue", "try", "catch", "finally", "throw",
         "import", "export", "in", "true", "false", "null",
-        "async", "await", "yield", "as", "yr"
+        "as", "yr"
     ];
 
     struct YsHelper {
