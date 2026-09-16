@@ -141,7 +141,7 @@ pub struct LoadedModule {
 }
 
 #[derive(Debug, Clone)]
-struct ModuleList {
+pub struct ModuleList {
     pub modules: Vec<LoadedModule>,
     pub module_refs: HashMap<String, usize>,
     pub path_refs: HashMap<String, usize>,
@@ -713,7 +713,6 @@ impl CallFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YrState {
-    NEW,
     RUNNABLE,
     RUNNING,
     WAITING,
@@ -797,7 +796,7 @@ impl YsRoutine {
         self.vm.runq.enqueue(self.clone());
     }
 
-    /// lock() was hold when entering
+    /// lock() was held when entering
     pub fn exit(self: &Arc<Self>) {
         let s = self.state();
         for w in &s.watchers {
@@ -839,7 +838,6 @@ pub struct YsVM {
     pub runq: RunQueue,
 
     pub ys_routines: Monitored<HashMap<u64, Arc<YsRoutine>>>,
-    // pub yr_exit_monitor: Condvar,
     pub config: YsVMConfig,
 
     next_id: AtomicU64,
@@ -906,6 +904,9 @@ impl RunQueue {
             if let Some(i) = found {
                 let yr = l.remove(i).unwrap();
                 return yr;
+            } else if !l.is_empty() {
+                // there are tasks in the queue, but they all belong to other threads, wake up one
+                self.cond.notify_one();              
             }
             self.waiters.fetch_add(1, Acquire);
             l = self.cond.wait(l).unwrap();
@@ -1871,7 +1872,7 @@ impl YsVM {
                                 my_state.state = WAITING;
                                 y.add_watcher(me);
 
-                                stack.push(yr);
+                                stack.push(yr); // push back, this instruction will be restarted when ready
                                 frame.ip = this_ip;
                                 return Ok(StepResult::Yield); // yield to other yr until this is awoken
                             }
