@@ -1,4 +1,4 @@
-import "test_lib" as lib
+import "test/test_lib.ys" as lib
 
 let x = lib.double(21)
 let y = lib.answer()

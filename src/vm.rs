@@ -1160,16 +1160,7 @@ impl YsVM {
             r.unwrap()
         };
 
-        self.ys_routines.wait_until(|r| {
-            let mut all_stopped = true;
-            for (_, v) in r {
-                if v.state().state != STOPPED {
-                    all_stopped = false;
-                }
-            }
-            return all_stopped;
-
-        });
+        self.wait_for_routines();
         self.return_value(m.2)
     }
 
@@ -1185,18 +1176,37 @@ impl YsVM {
         }
     }
 
-    /// Run from byte code
-    pub fn run_bc(mut self: Arc<Self>, bc: &[u8]) -> u8 {
-        self.init();
-        let r = self.load_module_bc(bc);
-        let m = if let Err(e) = r {
-            self.handle_mod_err(e);
-            return 1;
-        } else {
-            r.unwrap()
-        };
-        self.ys_routines.wait_until(|r| r.len() == 0);
-        self.return_value(m.2)
+    /// Run from byte code, printing (and swallowing) any error. Returns 1 on error.
+    pub fn run_bc(self: Arc<Self>, bc: &[u8]) -> u8 {
+        match self.clone().try_run_bc(bc) {
+            Ok(code) => code,
+            Err(e) => {
+                self.handle_mod_err(e);
+                1
+            }
+        }
+    }
+
+    /// Run from byte code and return the module's exit value, or the first error
+    /// raised while loading/initializing it.
+    ///
+    /// Unlike [`run_bc`](Self::run_bc) this does not print or swallow the error,
+    /// which makes it suitable for callers that need to react to failures (tests,
+    /// tooling). Spawned Y routines are awaited until they stop.
+    pub fn try_run_bc(self: Arc<Self>, bc: &[u8]) -> Result<u8, YsError> {
+        let mut vm = self;
+        vm.init();
+        let (_, _, ret) = vm.load_module_bc(bc)?;
+        vm.wait_for_routines();
+        Ok(vm.return_value(ret))
+    }
+
+    /// Block until every spawned Y routine has stopped. Returns immediately when
+    /// no Y routine was ever spawned.
+    fn wait_for_routines(&self) {
+        self.ys_routines.wait_until(|rs| {
+            rs.values().all(|r| r.state().state == STOPPED)
+        });
     }
 
     pub fn new_worker(self: &Arc<Self>) -> Arc<Mutex<YsThread>> {
@@ -1914,25 +1924,15 @@ impl YsVM {
                     }
                     Value::ModuleRef(mod_idx) => {
                         let callee_mod = self.get_module(mod_idx)?;
-                        // Look up an exported function whose scoped name ends with `_<key>`.
-                        let found = callee_mod
-                            .module
-                            .functions
-                            .iter()
-                            .filter(|f| f.is_exported())
-                            .find(|f| f.name == key || f.name.ends_with(&format!("_{}", key)));
-                        match found {
-                            Some(f) => {
-                                // Add the loaded module to the modules list and create
-                                // a closure pointing into it.
-                                // let target_mod_idx = self.modules.len();
-                                // self.modules.push(module.clone());
-                                let func_addr = callee_mod
-                                    .module
-                                    .functions
-                                    .iter()
-                                    .position(|f| f.name == func.name)
-                                    .unwrap_or(0);
+                        // Find the exported function matching the attribute name:
+                        // either exactly `key` or a scoped name ending in `_<key>`.
+                        let func_addr = callee_mod.module.functions.iter().position(|f| {
+                            f.is_exported()
+                                && (f.name == key || f.name.ends_with(&format!("_{}", key)))
+                        });
+                        match func_addr {
+                            Some(func_addr) => {
+                                // Create a closure pointing into the imported module.
                                 let closure_val =
                                     self.make_closure(mod_idx, func_addr, vec![], None);
                                 stack.push(closure_val);

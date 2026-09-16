@@ -389,6 +389,20 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Append an implicit `return null` when a function body can fall off the
+    /// end without returning. Bodies already ending in `RET`/`HALT` are left
+    /// untouched. Called for module init, `fn`/`export fn` bodies and lambdas.
+    fn emit_implicit_return(&mut self) {
+        let terminated = matches!(
+            self.bc.last_opcode(),
+            Some(OpCode::RET) | Some(OpCode::HALT)
+        );
+        if !terminated {
+            self.emit_const(Constant::Null);
+            self.bc.ret();
+        }
+    }
+
     fn emit_jmp(&mut self, label: &str) {
         if let Some(&offset) = self.labels.get(label) {
             self.bc.jmp(offset);
@@ -515,6 +529,7 @@ impl<'a> CodeGen<'a> {
         for stmt in program {
             self.gen_stmt(stmt, &mut init_scope)?;
         }
+        self.emit_implicit_return();
 
         self.resolve_patches()?;
         let init_idx = *self.mb.func_name_to_idx.get(MODULE_INIT).unwrap();
@@ -554,6 +569,7 @@ impl<'a> CodeGen<'a> {
         let mut fs = Scope::with_params(params);
         fs.captures = a.captures.clone();
         self.gen_stmts_slice(body, &mut fs)?;
+        self.emit_implicit_return();
 
         self.resolve_patches()?;
 
@@ -1414,6 +1430,7 @@ impl<'a> CodeGen<'a> {
                 let mut fs = Scope::with_params(&params);
                 fs.captures = a.captures.clone();
                 self.gen_stmts_slice(&body, &mut fs)?;
+                self.emit_implicit_return();
                 
                 self.resolve_patches()?;
                 let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };

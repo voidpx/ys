@@ -1,0 +1,15 @@
+// Regression test: a closure that shadows a captured variable in an inner
+// `for` loop scope must still capture the OUTER variable for references
+// that appear outside that inner scope.
+let i = 1;
+
+fn cap() {
+    for i in 0..10 {
+        // shadows outer i only inside the loop body
+    }
+    return i
+}
+
+let result = cap();
+if result == 1 { return 1 }
+return 0

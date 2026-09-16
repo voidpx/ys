@@ -1,0 +1,6 @@
+let a = 1
+let o = {a:1, b:2}
+o = null
+print_vm_dump()
+gc()
+print_vm_dump

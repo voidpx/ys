@@ -1,0 +1,13 @@
+// A Y routine can await another Y routine.
+fn double(x) {
+    return x + x
+}
+
+fn quad(x) {
+    let d = await yr double(x)
+    return d + d
+}
+
+let r = await yr quad(10)
+if r == 40 { return 1 }
+return 0

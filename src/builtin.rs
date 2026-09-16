@@ -89,7 +89,7 @@ fn print(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         }
     
     }).collect();
-    print!("{}", parts.join(" "));
+    println!("{}", parts.join(" "));
     Ok(CallResult::Return(None))
 }
 

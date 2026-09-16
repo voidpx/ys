@@ -86,7 +86,8 @@ enum Command {
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
 fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
     let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
-    vm.run_bc(&bytecode);
+    let code = vm.run_bc(&bytecode);
+    std::process::exit(code as i32);
 }
 
 /// Compile + run a YS source file using the direct bytecode path.
@@ -225,7 +226,7 @@ fn run_repl(debug: bool) {
         "let", "const", "fn", "if", "else", "for", "return",
         "break", "continue", "try", "catch", "finally", "throw",
         "import", "export", "in", "true", "false", "null",
-        "as", "yr"
+        "as", "yr", "await"
     ];
 
     struct YsHelper {
@@ -425,7 +426,7 @@ fn run_repl(debug: bool) {
                 // Classify the input.
                 let is_decl = input.starts_with("let ")
                     || input.starts_with("const ") || input.starts_with("fn ")
-                    || input.starts_with("async ") || input.starts_with("import ")
+                    || input.starts_with("import ")
                     || input.starts_with("export ");
 
                 // Detect if the input contains a top-level assignment `=` (not ==, !=, <=, etc.)

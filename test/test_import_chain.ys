@@ -1,4 +1,4 @@
-import { magic_plus } from "test_lib_b"
+import { magic_plus } from "test/test_lib_b.ys"
 
 let result = magic_plus(500)
 if result == 1000 {

@@ -1,4 +1,4 @@
-import { get_magic } from "test_lib_a"
+import { get_magic } from "test/test_lib_a.ys"
 
 let cached = get_magic()
 

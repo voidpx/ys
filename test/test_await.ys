@@ -1,0 +1,9 @@
+// `await` waits for a Y routine and returns its value.
+fn answer() {
+    return 42
+}
+
+let h = yr answer()
+let result = await h
+if result == 42 { return 1 }
+return 0

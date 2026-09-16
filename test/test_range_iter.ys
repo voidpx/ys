@@ -1,0 +1,79 @@
+// Exercise first-class ranges + iterator protocol
+fn sum_range(r) {
+    let s = 0;
+    for x in r { s = s + x; }
+    return s;
+}
+
+let fwd = 0..5;
+let sum_fwd = sum_range(fwd);
+print("sum_fwd", sum_fwd);          // 10
+
+let rev = (0..5).rev();
+let sum_rev = sum_range(rev);
+print("sum_rev", sum_rev);          // 10 (order irrelevant for sum)
+
+// Direct reversed-order check via listcomp (arrays print deterministically)
+let rev_order = [x for x in (0..5).rev()];
+print("rev_order", rev_order);      // [ 4, 3, 2, 1, 0 ]
+
+// Inclusive range
+let sum_inc = 0;
+for i in 0..=4 { sum_inc = sum_inc + i; }
+print("sum_inc", sum_inc);          // 10
+
+let sum_inc2 = sum_range(0..=4);
+print("sum_inc2", sum_inc2);        // 10
+
+// Stored & passed range is reusable (not consumed)
+let r = 3..6;
+print("r1", sum_range(r));          // 12 (3+4+5)
+print("r2", sum_range(r));          // 12
+
+// Array is iterable and supports .rev()
+let a = [1, 2, 3];
+let sum_arr = 0;
+for e in a { sum_arr = sum_arr + e; }
+print("arr_sum", sum_arr);          // 6
+print("arr_rev", [e for e in a.rev()]);  // [ 3, 2, 1 ]
+
+// String is iterable (chars as integers)
+let sc = 0;
+for ch in "abc" { sc = sc + 1; }
+print("str_count", sc);             // 3
+print("str_chars", [ch for ch in "ab"]); // [ 97, 98 ]
+
+// Object iteration via iterator: keys (single var)
+let obj = { a: 1, b: 2 };
+let keys = "";
+for k in obj { keys = keys + k; }
+print("obj_keys", keys);            // ab
+
+// Two-var object iteration
+let ks = "";
+let vs = 0;
+for k, v in obj { ks = ks + k; vs = vs + v; }
+print("obj_kv", ks, vs);            // ab 3
+
+// List comprehensions route through the iterator protocol too
+print("lc", [x * 2 for x in 0..5]);        // [ 0, 2, 4, 6, 8 ]
+print("lcr", [x for x in (0..5).rev()]);   // [ 4, 3, 2, 1, 0 ]
+print("lc_inc", [x for x in 0..=3]);       // [ 0, 1, 2, 3 ]
+print("lc_arr", [e * 10 for e in [1, 2, 3]]); // [ 10, 20, 30 ]
+print("lc_cond", [x for x in 0..6 if x % 2 == 0]); // [ 0, 2, 4 ]
+print("lc_obj", [k for k in obj]);         // [ "a", "b" ]
+
+// Break/continue still work over iterator loops
+let s2 = 0;
+for x in 0..100 {
+    if x == 50 { break; }
+    if x % 2 == 1 { continue; }
+    s2 = s2 + x;
+}
+print("break_cont", s2);            // sum of evens in 0..49 = 600
+
+// A range literal stored in an array is a real first-class value
+let nested = [[1, 2], (3..5)];
+print("first_class", sum_range(nested[1])); // 7 (3+4)
+
+return 0;

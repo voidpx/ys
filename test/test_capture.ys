@@ -1,0 +1,10 @@
+
+let i = 1;
+fn cap() {
+    for i in 0..10 {
+        print(i)
+    }
+    return i
+}
+
+print(cap())

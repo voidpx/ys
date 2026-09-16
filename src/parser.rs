@@ -134,7 +134,7 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Vec<Stmt>, String> {
         match self.peek().clone() {
-            Token::Fn => Ok(vec![self.parse_fn_decl(false)?]),
+            Token::Fn => Ok(vec![self.parse_fn_decl()?]),
             Token::Export => Ok(vec![self.parse_export()?]),
             Token::Import => Ok(vec![self.parse_import()?]),
             Token::Let => self.parse_let(),
@@ -158,7 +158,7 @@ impl Parser {
         Ok(Stmt::Throw { expr, line })
     }
 
-    fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, String> {
+    fn parse_fn_decl(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.advance(); // consume fn
         let name = self.expect_ident()?;

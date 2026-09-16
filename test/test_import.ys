@@ -1,4 +1,4 @@
-import { double, answer } from "test_lib"
+import { double, answer } from "test/test_lib.ys"
 
 let x = double(7)
 let y = answer()

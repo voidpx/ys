@@ -1,0 +1,13 @@
+// A Y routine can call ordinary (synchronous) functions.
+fn add(a, b) {
+    return a + b
+}
+
+fn compute() {
+    let sum = add(10, 20)
+    return sum + 12
+}
+
+let r = await yr compute()
+if r == 42 { return 1 }
+return 0

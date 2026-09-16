@@ -182,8 +182,6 @@ impl Lexer {
                         "fn" => Token::Fn, "null" => Token::Null,
                         "try" => Token::Try, "catch" => Token::Catch, "finally" => Token::Finally,
                         "import" => Token::Import, "export" => Token::Export, "throw" => Token::Throw,
-                        // "yield" => Token::Yield,
-                        // "async" => Token::Async, "await" => Token::Await,
                         "as" => Token::As,
                         "true" => Token::BoolLit(true), "false" => Token::BoolLit(false),
                         "yr" => Token::Yr, "await" => Token::Await,

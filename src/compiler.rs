@@ -73,14 +73,93 @@ pub fn compile_file(path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use crate::opcodes::OpCode;
+    use std::io::Read;
 
 use super::*;
 
+    /// Test-only [`crate::module::ModuleLoader`] that serves already-compiled
+    /// in-memory modules.
+    ///
+    /// `import { x } from "name"` resolves through the VM's module loaders; this
+    /// one maps the registered names to their bytecode so import tests don't
+    /// need to touch the filesystem.
+    #[derive(Debug)]
+    struct TestModuleLoader {
+        modules: Vec<(String, Vec<u8>)>,
+    }
+
+    impl TestModuleLoader {
+        fn new(modules: &[(&str, crate::module::Module)]) -> Self {
+            Self {
+                modules: modules
+                    .iter()
+                    .map(|(name, m)| ((*name).to_string(), m.to_bytes()))
+                    .collect(),
+            }
+        }
+    }
+
+    impl crate::module::ModuleLoader for TestModuleLoader {
+        fn name(&self) -> &'static str {
+            "test-memory"
+        }
+
+        fn load_module(
+            &self,
+            bc: &mut dyn Read,
+        ) -> Result<crate::module::Module, crate::vm::YsError> {
+            let mut buf = Vec::new();
+            bc.read_to_end(&mut buf)
+                .map_err(|e| crate::vm::YsError::with_message(&crate::vm::cur_vm(), e.to_string()))?;
+            crate::module::Module::from_bytes(&buf).map_err(|e| {
+                crate::vm::YsError::with_kind_message(
+                    &crate::vm::cur_vm(),
+                    crate::vm::YsErrorKind::RuntimeError,
+                    format!("Invalid module bytecode: {}", e),
+                )
+            })
+        }
+
+        fn resolve(&self, path: &str) -> Result<Box<dyn Read>, crate::vm::YsError> {
+            match self.modules.iter().find(|(name, _)| name == path) {
+                Some((_, bytes)) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
+                None => Err(crate::vm::YsError::with_kind_message(
+                    &crate::vm::cur_vm(),
+                    crate::vm::YsErrorKind::RuntimeError,
+                    format!("TestModuleLoader: unknown module '{}'", path),
+                )),
+            }
+        }
+    }
+
+    /// Run a YS source program in a fresh VM and return its exit value.
+    ///
+    /// Compile errors are returned as `Err` by `compile_to_bytes`; runtime errors
+    /// (uncaught `throw`, failing module loads, ...) are propagated by the VM.
     fn run_script(source: &str) -> Result<i64, String> {
+        run_script_loaded(source, &[])
+    }
+
+    /// Like [`run_script`], additionally exposing the given in-memory modules to
+    /// `import` / `import ... as` statements.
+    fn run_script_loaded(
+        source: &str,
+        modules: &[(&str, crate::module::Module)],
+    ) -> Result<i64, String> {
         let bytecode = compile_to_bytes("main", source)?;
-        // let mut vm = crate::vm::VM::new(bytecode);
-        // vm.run()
-        Ok(0)
+
+        let mut vm = crate::vm::YsVM::new(crate::vm::YsVMConfig::new(false));
+        if !modules.is_empty() {
+            let loader: &'static TestModuleLoader =
+                Box::leak(Box::new(TestModuleLoader::new(modules)));
+            std::sync::Arc::get_mut(&mut vm)
+                .expect("fresh VM should be uniquely owned")
+                .register_mloader(loader);
+        }
+
+        vm.try_run_bc(&bytecode)
+            .map(|code| code as i64)
+            .map_err(|e| format!("{}: {}", e.kind, e.message.unwrap_or_default()))
     }
 
     #[test]
@@ -669,37 +748,24 @@ use super::*;
 
     // ---- Import/export compiler tests ----
 
-    /// Helper: compile main source with `import`, pre-load a library module,
-    /// run the VM, and return the exit code.
+    /// Helper: compile main source with `import`, expose one in-memory library
+    /// module under `lib_name`, run it, and return the exit code.
     fn run_import_script(
         main_source: &str,
         lib_name: &str,
         lib_module: crate::module::Module,
     ) -> Result<i64, String> {
-        let bytecode = compile_to_bytes("main", main_source)?;
-        let mut vm = crate::vm::YsVM::new(crate::vm::YsVMConfig { debug: true, sched_quota: 50 });
-        vm.run_bc(&bytecode);
-        Ok(0)
+        run_script_loaded(main_source, &[(lib_name, lib_module)])
     }
 
-    /// Helper: build a tiny library module with exported functions.
-    /// Each entry is `(name, return_value)`.
+    /// Helper: build a tiny library module with exported functions, each
+    /// returning a constant. Each entry is `(name, return_value)`.
     fn make_lib(exports: &[(&str, i64)]) -> crate::module::Module {
-        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
-        let mut lib = Module::new("lib".to_string(), 1);
-        for (name, val) in exports {
-            let val_idx = lib.add_constant(Constant::Integer(*val)) as u32;
-            let mut instrs = Vec::new();
-            instrs.push(OpCode::CONST as u8);
-            instrs.extend_from_slice(&val_idx.to_le_bytes());
-            instrs.push(OpCode::RET as u8);
-            let scoped = format!("main_{}", name);
-            lib.add_function(
-                Function::new(scoped, 0, 0, instrs, ExceptionTable::new())
-                    .with_flags(FUNC_EXPORTED),
-            );
+        let mut source = String::new();
+        for (name, value) in exports {
+            source.push_str(&format!("export fn {}() {{ return {} }}\n", name, value));
         }
-        lib
+        compile_to_module("lib", &source).expect("library should compile")
     }
 
     #[test]
@@ -740,22 +806,7 @@ use super::*;
 
     #[test]
     fn test_import_function_with_argument() {
-        // Build a lib with a function that reads its argument.
-        // fn double(x) { return x * 2; }
-        // In scoped form: main_double
-        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
-        let mut lib = Module::new("lib".to_string(), 1);
-        let mut instrs = Vec::new();
-        // LOAD 0 (the argument), DUP, ADD (x + x = x * 2), RET
-        instrs.push(OpCode::LOAD as u8);
-        instrs.extend_from_slice(&0u32.to_le_bytes());
-        instrs.push(OpCode::DUP as u8);
-        instrs.push(OpCode::ADD as u8);
-        instrs.push(OpCode::RET as u8);
-        lib.add_function(
-            Function::new("main_double".to_string(), 1, 0, instrs, ExceptionTable::new())
-                .with_flags(FUNC_EXPORTED),
-        );
+        let lib = compile_to_module("lib", "export fn double(x) { return x * 2 }\n").unwrap();
 
         let main_src = r#"
             import { double } from "lib";
@@ -768,32 +819,9 @@ use super::*;
 
     #[test]
     fn test_import_chain() {
-        // main imports from mod_a, mod_a's function uses mod_b internally
-        // But at the YS source level, import chain means main imports from A
-        // which was compiled from a file that itself imports from B.
-        // For the compiler test, we test: main imports two different modules.
-        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
-        let mut lib_a = Module::new("lib_a".to_string(), 1);
-        let val_idx = lib_a.add_constant(Constant::Integer(100)) as u32;
-        let mut instrs = Vec::new();
-        instrs.push(OpCode::CONST as u8);
-        instrs.extend_from_slice(&val_idx.to_le_bytes());
-        instrs.push(OpCode::RET as u8);
-        lib_a.add_function(
-            Function::new("main_get_a".to_string(), 0, 0, instrs, ExceptionTable::new())
-                .with_flags(FUNC_EXPORTED),
-        );
-
-        let mut lib_b = Module::new("lib_b".to_string(), 1);
-        let val_idx = lib_b.add_constant(Constant::Integer(200)) as u32;
-        let mut instrs = Vec::new();
-        instrs.push(OpCode::CONST as u8);
-        instrs.extend_from_slice(&val_idx.to_le_bytes());
-        instrs.push(OpCode::RET as u8);
-        lib_b.add_function(
-            Function::new("main_get_b".to_string(), 0, 0, instrs, ExceptionTable::new())
-                .with_flags(FUNC_EXPORTED),
-        );
+        // main imports from two independently compiled modules.
+        let lib_a = compile_to_module("lib_a", "export fn get_a() { return 100 }\n").unwrap();
+        let lib_b = compile_to_module("lib_b", "export fn get_b() { return 200 }\n").unwrap();
 
         let main_src = r#"
             import { get_a } from "lib_a";
@@ -802,11 +830,10 @@ use super::*;
             if x == 300 { return 1; }
             return 0;
         "#;
-        let bytecode = compile_to_bytes("main", main_src).unwrap();
-        // let mut vm = crate::vm::VM::new(bytecode);
-        // vm.loaded_modules.insert("lib_a".to_string(), lib_a);
-        // vm.loaded_modules.insert("lib_b".to_string(), lib_b);
-        // assert_eq!(vm.run().unwrap(), 1);
+        assert_eq!(
+            run_script_loaded(main_src, &[("lib_a", lib_a), ("lib_b", lib_b)]).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -909,28 +936,8 @@ use super::*;
 
     #[test]
     fn test_import_module_as_multiple_modules() {
-        use crate::module::{Constant, ExceptionTable, Function, Module, FUNC_EXPORTED};
-        let mut lib_a = Module::new("lib_a".to_string(), 1);
-        let val_idx = lib_a.add_constant(Constant::Integer(10)) as u32;
-        let mut instrs = Vec::new();
-        instrs.push(OpCode::CONST as u8);
-        instrs.extend_from_slice(&val_idx.to_le_bytes());
-        instrs.push(OpCode::RET as u8);
-        lib_a.add_function(
-            Function::new("main_get_a".to_string(), 0, 0, instrs, ExceptionTable::new())
-                .with_flags(FUNC_EXPORTED),
-        );
-
-        let mut lib_b = Module::new("lib_b".to_string(), 1);
-        let val_idx = lib_b.add_constant(Constant::Integer(20)) as u32;
-        let mut instrs = Vec::new();
-        instrs.push(OpCode::CONST as u8);
-        instrs.extend_from_slice(&val_idx.to_le_bytes());
-        instrs.push(OpCode::RET as u8);
-        lib_b.add_function(
-            Function::new("main_get_b".to_string(), 0, 0, instrs, ExceptionTable::new())
-                .with_flags(FUNC_EXPORTED),
-        );
+        let lib_a = compile_to_module("lib_a", "export fn get_a() { return 10 }\n").unwrap();
+        let lib_b = compile_to_module("lib_b", "export fn get_b() { return 20 }\n").unwrap();
 
         let main_src = r#"
             import "lib_a" as a
@@ -939,11 +946,10 @@ use super::*;
             if sum == 30 { return 1; }
             return 0;
         "#;
-        let bytecode = compile_to_bytes("main", main_src).unwrap();
-        // let mut vm = crate::vm::VM::new(bytecode);
-        // vm.loaded_modules.insert("lib_a".to_string(), lib_a);
-        // vm.loaded_modules.insert("lib_b".to_string(), lib_b);
-        // assert_eq!(vm.run().unwrap(), 1);
+        assert_eq!(
+            run_script_loaded(main_src, &[("lib_a", lib_a), ("lib_b", lib_b)]).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1294,6 +1300,105 @@ use super::*;
             return 0;
         ";
         assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    // ---- Y routines (yr / await) ----
+
+    #[test]
+    fn test_yr_await_returns_value() {
+        let code = "
+            fn compute() { return 42 }
+            let r = yr compute()
+            let v = await r
+            if v == 42 { return 1 }
+            return 0
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_await_direct_yr_call() {
+        let code = "
+            fn double(x) { return x + x }
+            let v = await yr double(21)
+            if v == 42 { return 1 }
+            return 0
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_yr_passes_arguments() {
+        let code = "
+            fn add(a, b) { return a + b }
+            let x = 40
+            let v = await yr add(x, 2)
+            if v == 42 { return 1 }
+            return 0
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_multiple_yr_awaited() {
+        let code = "
+            fn a() { return 10 }
+            fn b() { return 20 }
+            fn c() { return 30 }
+            let ra = yr a()
+            let rb = yr b()
+            let rc = yr c()
+            let sum = await ra + await rb + await rc
+            if sum == 60 { return 1 }
+            return 0
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_yr_routine_can_be_awaited_twice() {
+        // Once a Y routine has finished, awaiting it again yields the value.
+        let code = "
+            fn value() { return 7 }
+            let r = yr value()
+            let a = await r
+            let b = await r
+            if a == 7 { if b == 7 { return 1 } }
+            return 0
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_yr_spawned_without_await_does_not_block() {
+        // A fired-and-forgotten Y routine still lets the module return.
+        let code = "
+            fn side() { return 1 }
+            let r = yr side()
+            return 5
+        ";
+        assert_eq!(run_script(code).unwrap(), 5);
+    }
+
+    #[test]
+    fn test_await_inside_yr_routine() {
+        let code = "
+            fn add(a, b) { return a + b }
+            fn compute() {
+                let v = await yr add(2, 3)
+                return v * 2
+            }
+            let r = await yr compute()
+            if r == 10 { return 1 }
+            return 0
+        ";
+        assert_eq!(run_script(code).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_await_non_routine_is_error() {
+        // `await` on a value that is not a Y routine fails at runtime.
+        assert!(run_script("let x = await 5\n").is_err());
     }
 
     // ---- Assignment operator tests ----

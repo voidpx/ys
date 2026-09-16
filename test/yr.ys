@@ -1,0 +1,19 @@
+fn test() {
+	print("in test\n");
+	return 14
+}
+
+fn test2() {
+	print("in test2\n")
+	return 22
+}
+
+let x = yr test()
+
+let a = await yr test2()
+
+let b = await x
+
+return b + a
+//return 11
+

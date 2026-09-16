@@ -300,10 +300,7 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
                 let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("yr {nargs}"), None)
             }
-            OpCode::AWAIT => {
-                let Some(nargs) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
-                (5, format!("await {nargs}"), None)
-            }
+            OpCode::AWAIT => (1, "await".to_string(), None),
             OpCode::NEW_ARRAY => {
                 let Some(count) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("newarray {count}"), None)

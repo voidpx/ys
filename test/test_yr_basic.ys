@@ -1,0 +1,10 @@
+// Y routines: `yr` starts a routine running in parallel; `await` waits for it
+// to finish and returns its return value.
+fn greet() {
+    return 42
+}
+
+let r = yr greet()
+let result = await r
+if result == 42 { return 1 }
+return 0

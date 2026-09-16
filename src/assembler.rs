@@ -17,15 +17,30 @@ pub struct ByteCodeBuilder {
     pub line_entries: Vec<LineEntry>,
     /// Current source line; set before emitting instructions.
     current_line: u32,
+    /// The most recently emitted opcode (operands don't update this).
+    last_op: Option<OpCode>,
 }
 
 impl ByteCodeBuilder {
     pub fn new() -> Self {
-        ByteCodeBuilder { code: Vec::new(), line_entries: Vec::new(), current_line: 0 }
+        ByteCodeBuilder {
+            code: Vec::new(),
+            line_entries: Vec::new(),
+            current_line: 0,
+            last_op: None,
+        }
     }
 
     pub fn len(&self) -> usize {
         self.code.len()
+    }
+
+    /// The most recently emitted opcode, if any.
+    ///
+    /// Operands (and the extra `HALT` exit-code byte) do not change this, so it
+    /// can be used to test whether a body ends in `RET`/`HALT`.
+    pub fn last_opcode(&self) -> Option<OpCode> {
+        self.last_op
     }
 
     /// Set the source line for subsequent instructions.
@@ -42,6 +57,7 @@ impl ByteCodeBuilder {
     // ---- helpers ----
 
     fn emit_u8(&mut self, b: u8) {
+        self.last_op = OpCode::try_from(b).ok();
         self.code.push(b);
     }
 
@@ -79,7 +95,8 @@ impl ByteCodeBuilder {
 
     pub fn halt(&mut self, code: u8) {
         self.emit_u8(OpCode::HALT as u8);
-        self.emit_u8(code);
+        // Push the exit-code operand directly so it doesn't clobber `last_op`.
+        self.code.push(code);
     }
 
     pub fn load(&mut self, index: u32) {
@@ -343,7 +360,7 @@ pub fn assemble_to_module(source: &str) -> Result<Module, String> {
                     if !ordered.contains(&t) && !closure_fn_names.contains(&t) {
                         closure_fn_names.push(t);
                     }
-                } else if name == "call" && args.len() >= 2 {
+                } else if (name == "call" || name == "yr") && args.len() >= 2 {
                     let t = args[0].clone();
                     if !ordered.contains(&t) && !closure_fn_names.contains(&t) {
                         closure_fn_names.push(t);
@@ -730,8 +747,8 @@ fn linearize(
 fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<u32, String> {
     let size = match name {
         "nop" | "pop" | "add" | "sub" | "mul" | "div" | "eq" | "lt" | "ret" | "dup" |
-        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "lshr" | "throw" | "yield" |
-        "range" | "range_inc" | "reverse" | "iter_new" | "iter_next" => {
+        "newobj" | "getattr" | "setattr" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "lshr" | "throw" |
+        "range" | "range_inc" | "reverse" | "iter_new" | "iter_next" | "await" => {
             if !args.is_empty() {
                 return Err(format!("'{}' expects no arguments, got {} on line {}", name, args.len(), line_num));
             }
@@ -762,13 +779,13 @@ fn get_instruction_size(name: &str, args: &[String], line_num: usize) -> Result<
             }
             5
         }
-        "call" => {
+        "call" | "yr" => {
             if args.len() == 1 {
                 5
             } else if args.len() == 2 {
                 10
             } else {
-                return Err(format!("'call' expects 1 or 2 arguments, got {} on line {}", args.len(), line_num));
+                return Err(format!("'{}' expects 1 or 2 arguments, got {} on line {}", name, args.len(), line_num));
             }
         }
         "closure" => {
@@ -914,11 +931,13 @@ fn assemble_instruction(
                 .ok_or_else(|| format!("Undefined label '{}' on line {}", target_name, line_num))?;
             bytecode.extend_from_slice(&offset.to_le_bytes());
         }
-        "call" => {
+        "await" => bytecode.push(OpCode::AWAIT as u8),
+        "call" | "yr" => {
+            let op = if name == "yr" { OpCode::YR } else { OpCode::CALL };
             if args.len() == 1 {
                 let num_args = args[0].parse::<u32>()
                     .map_err(|e| format!("Failed to parse num_args '{}' on line {}: {}", args[0], line_num, e))?;
-                bytecode.push(OpCode::CALL as u8);
+                bytecode.push(op as u8);
                 bytecode.extend_from_slice(&num_args.to_le_bytes());
             } else if args.len() == 2 {
                 let func_name = &args[0];
@@ -931,7 +950,7 @@ fn assemble_instruction(
                 bytecode.push(OpCode::CONST as u8);
                 bytecode.extend_from_slice(&const_idx.to_le_bytes());
 
-                bytecode.push(OpCode::CALL as u8);
+                bytecode.push(op as u8);
                 bytecode.extend_from_slice(&num_args.to_le_bytes());
             }
         }
@@ -1340,6 +1359,8 @@ mod tests {
     fn test_assemble_errors() {
         // Unknown instruction
         assert!(assemble("bogus\n").is_err());
+        // `yield` was removed along with the async keyword
+        assert!(assemble("yield\n").is_err());
         // Undefined label
         assert!(assemble("jmp nowhere\n").is_err());
         // Unexpected argument
@@ -1367,6 +1388,40 @@ mod tests {
         assert!(assemble("call a 1 2\n").is_err());
         // closure with missing upvalue index
         assert!(assemble("closure inner l\n").is_err());
+    }
+
+    #[test]
+    fn test_assemble_yr_and_await() {
+        let asm = "
+        .fn __init__@0
+            yr worker 0
+            await
+            const 42
+            eq
+            jz fail
+            const_1
+            ret
+        fail:
+            const_0
+            ret
+        .endfn
+        .fn worker
+            const 42
+            ret
+        .endfn
+        ";
+        let bc = assemble(asm).unwrap();
+
+        // `yr`/`await` must round-trip through the disassembler vocabulary.
+        let text = crate::disassembler::disassemble(&bc).unwrap();
+        assert!(text.contains("yr 0"), "disassembly missing `yr`:\n{}", text);
+        assert!(text.contains("await"), "disassembly missing `await`:\n{}", text);
+        // AWAIT is a 1-byte instruction: the `const 42` after it must still decode.
+        assert!(text.contains("; = 42"), "`await` mis-sized, disassembly misaligned:\n{}", text);
+
+        // The routine returns 42, so the awaited value equals 42 -> exit code 1.
+        let vm = crate::vm::YsVM::new(crate::vm::YsVMConfig::new(false));
+        assert_eq!(vm.try_run_bc(&bc).unwrap(), 1);
     }
 
     #[test]
