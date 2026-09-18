@@ -1,10 +1,10 @@
 fn test() {
-	print("in test\n");
+	print("in test");
 	return 14
 }
 
 fn test2() {
-	print("in test2\n")
+	print("in test2")
 	return 22
 }
 

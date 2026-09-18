@@ -99,7 +99,7 @@ use super::*;
         }
     }
 
-    impl crate::module::ModuleLoader for TestModuleLoader {
+    impl crate::mloader::ModuleLoader for TestModuleLoader {
         fn name(&self) -> &'static str {
             "test-memory"
         }

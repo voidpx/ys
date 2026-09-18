@@ -56,7 +56,7 @@ impl ByteCodeBuilder {
 
     // ---- helpers ----
 
-    fn emit_u8(&mut self, b: u8) {
+    fn emit_op_code(&mut self, b: u8) {
         self.last_op = OpCode::try_from(b).ok();
         self.code.push(b);
     }
@@ -67,71 +67,71 @@ impl ByteCodeBuilder {
 
     // ---- opcodes ----
 
-    pub fn nop(&mut self) { self.emit_u8(OpCode::NOP as u8); }
-    pub fn pop(&mut self) { self.emit_u8(OpCode::POP as u8); }
-    pub fn add(&mut self)  { self.emit_u8(OpCode::ADD as u8); }
-    pub fn sub(&mut self)  { self.emit_u8(OpCode::SUB as u8); }
-    pub fn mul(&mut self)  { self.emit_u8(OpCode::MUL as u8); }
-    pub fn div(&mut self)  { self.emit_u8(OpCode::DIV as u8); }
-    pub fn modulo(&mut self) { self.emit_u8(OpCode::MOD as u8); }
-    pub fn eq(&mut self)   { self.emit_u8(OpCode::EQ as u8); }
-    pub fn lt(&mut self)   { self.emit_u8(OpCode::LT as u8); }
-    pub fn ret(&mut self)  { self.emit_u8(OpCode::RET as u8); }
-    pub fn dup(&mut self)  { self.emit_u8(OpCode::DUP as u8); }
-    pub fn new_obj(&mut self)   { self.emit_u8(OpCode::NEW_OBJ as u8); }
-    pub fn get_attr(&mut self)  { self.emit_u8(OpCode::GET_ATTR as u8); }
-    pub fn set_attr(&mut self)  { self.emit_u8(OpCode::SET_ATTR as u8); }
-    pub fn bit_and(&mut self)   { self.emit_u8(OpCode::AND as u8); }
-    pub fn bit_or(&mut self)    { self.emit_u8(OpCode::OR as u8); }
-    pub fn bit_xor(&mut self)   { self.emit_u8(OpCode::XOR as u8); }
-    pub fn bit_not(&mut self)   { self.emit_u8(OpCode::NOT as u8); }
-    pub fn shl(&mut self)       { self.emit_u8(OpCode::SHL as u8); }
-    pub fn shr(&mut self)       { self.emit_u8(OpCode::SHR as u8); }
-    pub fn lshr(&mut self)      { self.emit_u8(OpCode::LSHR as u8); }
-    pub fn throw(&mut self)     { self.emit_u8(OpCode::THROW as u8); }
+    pub fn nop(&mut self) { self.emit_op_code(OpCode::NOP as u8); }
+    pub fn pop(&mut self) { self.emit_op_code(OpCode::POP as u8); }
+    pub fn add(&mut self)  { self.emit_op_code(OpCode::ADD as u8); }
+    pub fn sub(&mut self)  { self.emit_op_code(OpCode::SUB as u8); }
+    pub fn mul(&mut self)  { self.emit_op_code(OpCode::MUL as u8); }
+    pub fn div(&mut self)  { self.emit_op_code(OpCode::DIV as u8); }
+    pub fn modulo(&mut self) { self.emit_op_code(OpCode::MOD as u8); }
+    pub fn eq(&mut self)   { self.emit_op_code(OpCode::EQ as u8); }
+    pub fn lt(&mut self)   { self.emit_op_code(OpCode::LT as u8); }
+    pub fn ret(&mut self)  { self.emit_op_code(OpCode::RET as u8); }
+    pub fn dup(&mut self)  { self.emit_op_code(OpCode::DUP as u8); }
+    pub fn new_obj(&mut self)   { self.emit_op_code(OpCode::NEW_OBJ as u8); }
+    pub fn get_attr(&mut self)  { self.emit_op_code(OpCode::GET_ATTR as u8); }
+    pub fn set_attr(&mut self)  { self.emit_op_code(OpCode::SET_ATTR as u8); }
+    pub fn bit_and(&mut self)   { self.emit_op_code(OpCode::AND as u8); }
+    pub fn bit_or(&mut self)    { self.emit_op_code(OpCode::OR as u8); }
+    pub fn bit_xor(&mut self)   { self.emit_op_code(OpCode::XOR as u8); }
+    pub fn bit_not(&mut self)   { self.emit_op_code(OpCode::NOT as u8); }
+    pub fn shl(&mut self)       { self.emit_op_code(OpCode::SHL as u8); }
+    pub fn shr(&mut self)       { self.emit_op_code(OpCode::SHR as u8); }
+    pub fn lshr(&mut self)      { self.emit_op_code(OpCode::LSHR as u8); }
+    pub fn throw(&mut self)     { self.emit_op_code(OpCode::THROW as u8); }
     // pub fn yield_(&mut self)    { self.emit_u8(OpCode::YIELD as u8); }
     // pub fn async_call(&mut self, nargs: u32) { self.emit_u8(OpCode::ASYNC_CALL as u8); self.emit_u32(nargs); }
     // pub fn await_(&mut self)   { self.emit_u8(OpCode::AWAIT as u8); }
 
     pub fn halt(&mut self, code: u8) {
-        self.emit_u8(OpCode::HALT as u8);
+        self.emit_op_code(OpCode::HALT as u8);
         // Push the exit-code operand directly so it doesn't clobber `last_op`.
         self.code.push(code);
     }
 
     pub fn load(&mut self, index: u32) {
-        self.emit_u8(OpCode::LOAD as u8);
+        self.emit_op_code(OpCode::LOAD as u8);
         self.emit_u32(index);
     }
 
     pub fn store(&mut self, index: u32) {
-        self.emit_u8(OpCode::STORE as u8);
+        self.emit_op_code(OpCode::STORE as u8);
         self.emit_u32(index);
     }
 
     pub fn load_upvalue(&mut self, index: u32) {
-        self.emit_u8(OpCode::LOAD_UPVALUE as u8);
+        self.emit_op_code(OpCode::LOAD_UPVALUE as u8);
         self.emit_u32(index);
     }
 
     pub fn store_upvalue(&mut self, index: u32) {
-        self.emit_u8(OpCode::STORE_UPVALUE as u8);
+        self.emit_op_code(OpCode::STORE_UPVALUE as u8);
         self.emit_u32(index);
     }
 
     pub fn jz(&mut self, offset: u32) {
-        self.emit_u8(OpCode::JZ as u8);
+        self.emit_op_code(OpCode::JZ as u8);
         self.emit_u32(offset);
     }
 
     pub fn jmp(&mut self, offset: u32) {
-        self.emit_u8(OpCode::JMP as u8);
+        self.emit_op_code(OpCode::JMP as u8);
         self.emit_u32(offset);
     }
 
     /// The `const` opcode takes a constant-pool index (u32).
     pub fn const_idx(&mut self, pool_idx: u32) {
-        self.emit_u8(OpCode::CONST as u8);
+        self.emit_op_code(OpCode::CONST as u8);
         self.emit_u32(pool_idx);
     }
 
@@ -152,29 +152,29 @@ impl ByteCodeBuilder {
             9 => OpCode::CONST_9,
             _ => panic!("const_small_int expects 0..=9, got {}", n),
         };
-        self.emit_u8(op as u8);
+        self.emit_op_code(op as u8);
     }
 
     /// Emit `const_true` (1 byte).
-    pub fn const_true(&mut self) { self.emit_u8(OpCode::CONST_TRUE as u8); }
+    pub fn const_true(&mut self) { self.emit_op_code(OpCode::CONST_TRUE as u8); }
 
     /// Emit `const_false` (1 byte).
-    pub fn const_false(&mut self) { self.emit_u8(OpCode::CONST_FALSE as u8); }
+    pub fn const_false(&mut self) { self.emit_op_code(OpCode::CONST_FALSE as u8); }
 
     // call or async call, e.g. yr
     pub fn call(&mut self, num_args: u32, yr: bool) {
-        self.emit_u8(if yr {OpCode::YR} else {OpCode::CALL} as u8);
+        self.emit_op_code(if yr {OpCode::YR} else {OpCode::CALL} as u8);
         self.emit_u32(num_args);
     }
 
     pub fn await_yr(&mut self) {
-        self.emit_u8(OpCode::AWAIT as u8);
+        self.emit_op_code(OpCode::AWAIT as u8);
     }
 
     /// Emit CLOSURE: func_pool_idx, num_upvalues, then (is_local | (index << 1)) pairs.
     /// `descriptors`: each is `(is_local: bool, index: u32)`.
     pub fn closure(&mut self, func_pool_idx: u32, descriptors: &[(bool, u32)]) {
-        self.emit_u8(OpCode::CLOSURE as u8);
+        self.emit_op_code(OpCode::CLOSURE as u8);
         self.emit_u32(func_pool_idx);
         self.emit_u32(descriptors.len() as u32);
         for &(is_local, idx) in descriptors {
@@ -185,62 +185,62 @@ impl ByteCodeBuilder {
 
     /// Emit EXIT_FINALLY <resume_addr>
     pub fn exit_finally(&mut self, resume_addr: u32) {
-        self.emit_u8(OpCode::EXIT_FINALLY as u8);
+        self.emit_op_code(OpCode::EXIT_FINALLY as u8);
         self.emit_u32(resume_addr);
     }
 
     /// Emit NEW_ARRAY <num_elements> — pops N values and creates an array.
     pub fn new_array(&mut self, num_elems: u32) {
-        self.emit_u8(OpCode::NEW_ARRAY as u8);
+        self.emit_op_code(OpCode::NEW_ARRAY as u8);
         self.emit_u32(num_elems);
     }
 
     /// Emit LOAD_MODULE <module_name_const_idx> — loads a module and pushes
     /// a closure for its main function onto the stack.
     pub fn load_module(&mut self, module_name_idx: u32) {
-        self.emit_u8(OpCode::LOAD_MODULE as u8);
+        self.emit_op_code(OpCode::LOAD_MODULE as u8);
         self.emit_u32(module_name_idx);
     }
 
     pub fn array_len(&mut self) {
-        self.emit_u8(OpCode::ARRAY_LEN as u8);
+        self.emit_op_code(OpCode::ARRAY_LEN as u8);
     }
 
     pub fn array_get(&mut self) {
-        self.emit_u8(OpCode::ARRAY_GET as u8);
+        self.emit_op_code(OpCode::ARRAY_GET as u8);
     }
     pub fn array_push(&mut self) {
-        self.emit_u8(OpCode::ARRAY_PUSH as u8);
+        self.emit_op_code(OpCode::ARRAY_PUSH as u8);
     }
     pub fn array_set(&mut self) {
-        self.emit_u8(OpCode::ARRAY_SET as u8);
+        self.emit_op_code(OpCode::ARRAY_SET as u8);
     }
     pub fn tostr(&mut self) {
-        self.emit_u8(OpCode::TOSTR as u8);
+        self.emit_op_code(OpCode::TOSTR as u8);
     }
     pub fn is_obj(&mut self) {
-        self.emit_u8(OpCode::IS_OBJ as u8);
+        self.emit_op_code(OpCode::IS_OBJ as u8);
     }
 
     pub fn object_keys(&mut self) {
-        self.emit_u8(OpCode::OBJECT_KEYS as u8);
+        self.emit_op_code(OpCode::OBJECT_KEYS as u8);
     }
 
     /// Emit RANGE (exclusive `a .. b`) — pops end then start, pushes a RangeRef.
-    pub fn range(&mut self) { self.emit_u8(OpCode::RANGE as u8); }
+    pub fn range(&mut self) { self.emit_op_code(OpCode::RANGE as u8); }
 
     /// Emit RANGE_INC (inclusive `a ..= b`) — pops end then start, pushes a RangeRef.
-    pub fn range_inc(&mut self) { self.emit_u8(OpCode::RANGE_INC as u8); }
+    pub fn range_inc(&mut self) { self.emit_op_code(OpCode::RANGE_INC as u8); }
 
     /// Emit REVERSE — pops a range/array, pushes its reversed copy.
-    pub fn reverse(&mut self) { self.emit_u8(OpCode::REVERSE as u8); }
+    pub fn reverse(&mut self) { self.emit_op_code(OpCode::REVERSE as u8); }
 
     /// Emit ITER_NEW — pops an iterable, pushes a fresh iterator over it.
-    pub fn iter_new(&mut self) { self.emit_u8(OpCode::ITER_NEW as u8); }
+    pub fn iter_new(&mut self) { self.emit_op_code(OpCode::ITER_NEW as u8); }
 
     /// Emit ITER_NEXT — pops an iterator, pushes next value + Bool(true),
     /// or just Bool(false) when exhausted.
-    pub fn iter_next(&mut self) { self.emit_u8(OpCode::ITER_NEXT as u8); }
+    pub fn iter_next(&mut self) { self.emit_op_code(OpCode::ITER_NEXT as u8); }
 }
 
 

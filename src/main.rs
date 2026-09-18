@@ -5,13 +5,17 @@ mod compiler;
 mod vm;
 mod assembler;
 mod module;
+mod mloader;
+mod native;
 mod builtin;
 mod disassembler;
 mod opcodes;
 mod utility;
+mod event;
 
 
-use std::{collections::HashMap, sync::Arc};
+
+use std::sync::Arc;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
@@ -488,7 +492,6 @@ fn run_repl(debug: bool) {
         }
     }
     let _ = rl.save_history(".ys_history");
-    println!("Bye!");
 }
 
 /// Check if input contains an assignment: bare `=` or compound `+=`, `-=`, etc.

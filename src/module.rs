@@ -1,9 +1,16 @@
-use std::{collections::HashMap, fmt::Debug, io::Read, ops::DerefMut, sync::Arc};
+use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
-use crate::compiler::compile_file;
-use crate::vm::YsErrorKind::CompileError;
-use crate::vm::{Value, YsError, YsErrorKind, YsVM, cur_vm};
+use crate::vm::{Value, YsError, YsVM};
 use crate::utility::Monitored;
+
+/// Function not implemented in YS, e.g. native
+pub type ExFunction = fn(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError>;
+
+#[derive(Debug, Copy, Clone)]
+pub struct ExModule {
+    pub interpreter: &'static dyn ModuleInterpreter,
+    pub func_table: &'static HashMap<&'static str, ExFunction>
+}
 
 pub enum CallResult {
     Return(Option<Value>),
@@ -14,56 +21,6 @@ pub trait ModuleInterpreter: Debug + Sync + Send {
     fn call(&self, vm: Arc<YsVM>, module: &Module, func: &Function, args: &[Value]) -> Result<CallResult, YsError>;
 }
 
-pub trait ModuleLoader: Debug + Sync + Send {
-    fn name(&self) -> &'static str;
-    fn load_module(&self, bc: &mut dyn Read) -> Result<Module, YsError>;
-    fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError>;
-    fn resolve_load(&self, path: &str) -> Result<Module, YsError> {
-        let mut r = self.resolve(path)?;
-        self.load_module(r.deref_mut())
-    }
-}
-
-pub static YS_MLOADER: YsModuleLoader = YsModuleLoader {};
-
-#[derive(Debug, Copy, Clone)]
-pub struct YsModuleLoader;
-
-impl ModuleLoader for YsModuleLoader {
-
-    fn name(&self) -> &'static str {
-        "YS"
-    }
-
-    fn load_module(&self, bc: &mut dyn Read) -> Result<Module, YsError> {
-        let mut v: Vec<u8> = Vec::new();
-        let r = bc.read_to_end(&mut v).map_err(|e| YsError::with_message(&cur_vm(), e.to_string()))?;
-        if v.starts_with(b"YS") {
-            let m = Module::from_bytes(&v).map_err(
-                |e| YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a valid Ys byte code module".to_string()))?;
-            Ok(m)
-        } else {
-            Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "Not a Ys byte code module".to_string()))
-        }
-    }
-
-    fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError> {
-        let p: String;
-        if path.ends_with(".ys") {
-            p = compile_file(path).map_err(
-                |e| YsError::with_kind_message(&cur_vm(), CompileError, e.to_string()))?;
-        } else {
-            p = path.to_string();
-        }
-        let f = std::fs::File::open(p).map_err(|e| YsError::with_message(&cur_vm(), e.to_string()))?;
-        Ok(Box::new(f))
-    }
-    
-    fn resolve_load(&self, path: &str) -> Result<Module, YsError> {
-        let mut r: Box<dyn Read> = self.resolve(path)?;
-        self.load_module(r.deref_mut())
-    }
-}
 
 #[derive(Debug)]
 pub struct ModuleBuilder {
@@ -252,8 +209,6 @@ impl Function {
 
     pub fn is_native(&self) -> bool   { self.flags & FUNC_NATIVE != 0 }
     pub fn is_exported(&self) -> bool { self.flags & FUNC_EXPORTED != 0 }
-    // pub fn is_imported(&self) -> bool { self.flags & FUNC_IMPORTED != 0 }
-    // pub fn is_async(&self) -> bool    { self.flags & FUNC_ASYNC != 0 }
 }
 
 #[derive(Debug)]
@@ -263,7 +218,7 @@ pub struct Module {
     pub constants: ConstantPool,
     pub functions: Vec<Function>,
     pub exports: Vec<u32>, // point to constant pool Strings that specify the identifiers to exports
-    pub interpreter: Option<&'static dyn ModuleInterpreter>,
+    pub ex_module: Option<ExModule>,
 
     initialized: Monitored<bool>, 
 }
@@ -276,7 +231,7 @@ impl Module {
             constants: ConstantPool::new(),
             functions: Vec::new(),
             exports: Vec::new(),
-            interpreter: None,
+            ex_module: None,
 
             initialized: Monitored::new(false)
         }
@@ -557,7 +512,8 @@ impl Module {
             constants,
             functions,
             exports,
-            interpreter: None,
+            ex_module: None,
+
             initialized: Monitored::new(false)
         })
     }
