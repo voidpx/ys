@@ -3,5 +3,5 @@ import { get_magic } from "test/test_lib_a.ys"
 let cached = get_magic()
 
 export fn magic_plus(n) {
-    return n + n
+	return cached + n
 }

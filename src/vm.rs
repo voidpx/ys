@@ -18,6 +18,7 @@ pub enum YsErrorKind {
     DivisionByZero,
     StackUnderflow,
     IndexOutOfBounds,
+    IllegalArgument,
     NullPointer,
     CustomError(String),
 }
@@ -33,6 +34,7 @@ impl From<&str> for YsErrorKind {
             "DivisionByZero" => Self::DivisionByZero,
             "StackUnderflow" => Self::StackUnderflow,
             "IndexOutOfBounds" => Self::IndexOutOfBounds,
+            "IllegalArgument" => Self::IllegalArgument,
             "NullPointer" => Self::NullPointer,
             _ => Self::CustomError(value.to_string())
         }
@@ -52,6 +54,7 @@ impl Deref for YsErrorKind {
             Self::DivisionByZero => "DivisionByZero",
             Self::StackUnderflow => "StackUnderflow",
             Self::IndexOutOfBounds => "IndexOutOfBounds",
+            Self::IllegalArgument => "IllegalArgument",
             Self::NullPointer => "NullPointer",
             Self::CustomError(s) => s.as_str()
         
@@ -212,6 +215,31 @@ pub enum Value {
 }
 
 impl Value {
+
+    pub fn getInt(&self) -> Result<i64, YsError> {
+        match self {
+            Value::Integer(i) => Ok(*i),
+            Value::Bool(b) => Ok(*b as i64),
+            _ => {return Err(YsError::with_kind_message(&cur_vm(), TypeError, "Value is not an integer".to_string()));}
+        }
+    }
+
+    pub fn getFloat(&self) -> Result<f64, YsError> {
+        match self {
+            Value::Float(f) => Ok(*f),
+            Value::Integer(i) => Ok(*i as f64),
+            Value::Bool(b) => Ok(*b as i64 as f64),
+            _ => {return Err(YsError::with_kind_message(&cur_vm(), TypeError, "Value is not an float".to_string()));}
+        }
+    }
+
+    pub fn getBool(&self) -> Result<bool, YsError> {
+        match self {
+            Value::Bool(b) => Ok(*b),
+            _ => {return Err(YsError::with_kind_message(&cur_vm(), TypeError, "Value is not an bool".to_string()));}
+        }
+    }
+
     pub fn format(&self, heap: &Heap) -> String {
         let mut visited = HashSet::new();
         self.format_recursive(heap, &mut visited)
