@@ -227,7 +227,7 @@ fn run_repl(debug: bool) {
     use std::rc::Rc;
 
     const KEYWORDS: &[&str] = &[
-        "let", "const", "fn", "if", "else", "for", "return",
+        "let", "const", "fn", "if", "else", "match", "for", "return",
         "break", "continue", "try", "catch", "finally", "throw",
         "import", "from", "export", "in", "true", "false", "null",
         "as", "yr", "await"

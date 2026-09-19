@@ -308,6 +308,302 @@ use super::*;
     }
 
     #[test]
+    fn test_match_literal_arms() {
+        let code = "
+            fn classify(n) {
+                match n {
+                    0 => return 10;
+                    1 => return 20;
+                    _ => return 30;
+                }
+            }
+            if classify(0) != 10 { return 1; }
+            if classify(1) != 20 { return 2; }
+            if classify(7) != 30 { return 3; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_or_patterns() {
+        // Regression: a successful non-final pattern must jump straight to the
+        // arm body instead of falling through into the next pattern's test.
+        let code = "
+            fn bucket(n) {
+                match n {
+                    1 | 2 | 3 => return 1;
+                    4 | 5 => return 2;
+                    _ => return 3;
+                }
+            }
+            let r = 0;
+            for n in 1..=5 {
+                r = r * 10 + bucket(n);
+            }
+            // bucket(1..=5) = 1 1 1 2 2 -> 11122
+            if r != 11122 { return 1; }
+            if bucket(0) != 3 { return 2; }
+            if bucket(9) != 3 { return 3; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_range_patterns() {
+        let code = "
+            fn band(n) {
+                match n {
+                    0..10 => return 1;
+                    10..=19 => return 2;
+                    _ => return 3;
+                }
+            }
+            if band(0) != 1 { return 1; }
+            if band(9) != 1 { return 2; }
+            if band(10) != 2 { return 3; }
+            if band(19) != 2 { return 4; }
+            if band(20) != 3 { return 5; }
+            if band(-1) != 3 { return 6; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_wildcard_and_binding() {
+        let code = "
+            fn double(n) {
+                match n {
+                    _ => return n * 2;
+                }
+            }
+            fn inc(n) {
+                match n {
+                    v => return v + 1;
+                }
+            }
+            if double(4) != 8 { return 1; }
+            if inc(4) != 5 { return 2; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_guard() {
+        // The guard reads a module-level binding captured as an upvalue.
+        let code = "
+            let limit = 10;
+            fn grade(n) {
+                match n {
+                    v if v > limit => return 2;
+                    0 => return 0;
+                    _ => return 1;
+                }
+            }
+            if grade(11) != 2 { return 1; }
+            if grade(0) != 0 { return 2; }
+            if grade(5) != 1 { return 3; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_in_lambda_captures_outer() {
+        let code = "
+            let limit = 5;
+            let f = (n) => {
+                match n {
+                    v if v > limit => return 1;
+                    _ => return 0;
+                }
+            };
+            if f(9) != 1 { return 1; }
+            if f(1) != 0 { return 2; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_subject_evaluated_once() {
+        let code = "
+            let calls = 0;
+            fn subject() {
+                calls += 1;
+                return 3;
+            }
+            match subject() {
+                1 => { }
+                3 => { }
+                _ => { }
+            }
+            if calls != 1 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_no_arm_matches_falls_through() {
+        let code = "
+            let hit = 0;
+            match 42 {
+                1 => { hit = 1; }
+                2 => { hit = 2; }
+            }
+            if hit != 0 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_binding_does_not_leak_or_shadow_outer() {
+        let code = "
+            let x = 100;
+            let got = 0;
+            match 7 {
+                x => { got = x; }
+            }
+            if got != 7 { return 1; }
+            if x != 100 { return 2; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_literals_of_every_type() {
+        // Literal patterns are compared with `==`, which does not coerce
+        // between int and float: the `1.5` pattern never matches the int `2`.
+        let code = "
+            fn kind(v) {
+                match v {
+                    true => return 1;
+                    false => return 2;
+                    null => return 3;
+                    'a' => return 4;
+                    \"s\" => return 5;
+                    1.5 => return 6;
+                    7 => return 7;
+                    _ => return 8;
+                }
+            }
+            if kind(true) != 1 { return 1; }
+            if kind(false) != 2 { return 2; }
+            if kind(null) != 3 { return 3; }
+            if kind('a') != 4 { return 4; }
+            if kind(\"s\") != 5 { return 5; }
+            if kind(1.5) != 6 { return 6; }
+            if kind(7) != 7 { return 7; }
+            if kind(\"z\") != 8 { return 8; }
+            if kind(2.0) != 8 { return 9; }
+            if kind(2) != 8 { return 10; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_patterns_use_eq_semantics() {
+        // Patterns are compared with the `==` operator, and YS's `==` coerces
+        // bool <-> int, so an `Integer(1)` subject matches a `true` pattern.
+        let code = "
+            fn f(v) {
+                match v {
+                    true => return 1;
+                    _ => return 0;
+                }
+            }
+            if f(1) != 1 { return 1; }
+            if f(true) != 1 { return 2; }
+            if f(0) != 0 { return 3; }
+            if f(2) != 0 { return 4; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_range_patterns_compare_across_int_and_float() {
+        // Range patterns use `<`, which (unlike `==`) does coerce int <-> float.
+        let code = "
+            fn band(n) {
+                match n {
+                    0.5..2.5 => return 1;
+                    _ => return 2;
+                }
+            }
+            if band(1) != 1 { return 1; }
+            if band(2.0) != 1 { return 2; }
+            if band(3) != 2 { return 3; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_nested() {
+        let code = "
+            fn grid(a, b) {
+                match a {
+                    0 => match b {
+                        0 => return 1;
+                        _ => return 2;
+                    }
+                    _ => return 3;
+                }
+            }
+            if grid(0, 0) != 1 { return 1; }
+            if grid(0, 5) != 2 { return 2; }
+            if grid(5, 0) != 3 { return 3; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_break_inside_loop() {
+        let code = "
+            let found = -1;
+            for i in 0..10 {
+                match i {
+                    4 => { found = i; break; }
+                    _ => { }
+                }
+            }
+            if found != 4 { return 1; }
+            return 0;
+        ";
+        assert_eq!(run_script(code).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_match_parse_errors() {
+        // A non-identifier pattern expression (here a field access) is a literal
+        // pattern, and the arm body may be a single statement.
+        let ok = "
+            let obj = {code: 3};
+            let r = 0;
+            match obj.code {
+                3 => r = 1;
+                _ => r = 2
+            }
+            return r;
+        ";
+        assert_eq!(run_script(ok).unwrap(), 1);
+
+        // Missing `=>` is reported at parse time.
+        assert!(run_script("match 1 { 1 : 1 } return 0;").is_err());
+        // Unterminated `match` block.
+        assert!(run_script("match 1 { 1 => 1 ").is_err());
+    }
+
+    #[test]
     fn test_for_loop() {
         let code = "
             let sum = 0;

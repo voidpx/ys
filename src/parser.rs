@@ -37,6 +37,30 @@ pub enum Expr {
     ObjectComp { key: Box<Expr>, value: Box<Expr>, var: String, var2: Option<String>, iterable: Box<Expr>, condition: Option<Box<Expr>> },
 }
 
+/// One pattern of a `match` arm.
+///
+/// * `Wildcard` — `_`, matches anything, binds nothing.
+/// * `Binding`  — a bare identifier, matches anything and binds the subject.
+/// * `Literal`  — compared with `==` against the subject (literals, constant
+///   paths like `Color.RED`, or any other non-identifier expression).
+/// * `Range`    — `a..b` / `a..=b`, matches when the subject lies in the range.
+#[derive(Debug, Clone)]
+pub enum MatchPattern {
+    Wildcard,
+    Binding(String),
+    Literal(Expr),
+    Range { start: Expr, end: Expr, inclusive: bool },
+}
+
+/// A single `pattern [, pattern]... [if guard] => body` arm of a `match`.
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub patterns: Vec<MatchPattern>,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Let { name: String, value: Expr, line: usize },
@@ -73,6 +97,8 @@ pub enum Stmt {
         line: usize,
     },
     Throw { expr: Expr, line: usize },
+    /// `match subject { pattern => body, ... }`
+    Match { value: Expr, arms: Vec<MatchArm>, line: usize },
     // Yield { line: usize },
 }
 
@@ -143,6 +169,7 @@ impl Parser {
             Token::For => Ok(vec![self.parse_for()?]),
             Token::Return => Ok(vec![self.parse_return()?]),
             Token::Try => Ok(vec![self.parse_try()?]),
+            Token::Match => Ok(vec![self.parse_match()?]),
             Token::Break => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break { line }]) }
             Token::Continue => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue { line }]) }
             Token::Throw => Ok(vec![self.parse_throw()?]),
@@ -404,6 +431,85 @@ impl Parser {
             finally_block,
             line: try_line,
         })
+    }
+
+    /// Parse a `match` statement:
+    ///
+    /// ```text
+    /// match subject {
+    ///     1        => { ... }          // literal
+    ///     2, 3     => { ... }          // several patterns for one arm
+    ///     0..=9    => { ... }          // range pattern
+    ///     n if n > 10 => { ... }       // binding + guard
+    ///     _        => { ... }          // wildcard
+    /// }
+    /// ```
+    ///
+    /// Arms are separated by newlines, commas or semicolons; a trailing
+    /// separator is allowed. The arm bodies are compiled in order and the first
+    /// matching arm runs; if no arm matches, execution simply continues after
+    /// the `match`.
+    fn parse_match(&mut self) -> Result<Stmt, String> {
+        let line = self.line();
+        self.advance(); // consume `match`
+        let value = self.parse_expr()?;
+        self.expect(&Token::LBrace)?;
+
+        let mut arms = Vec::new();
+        while *self.peek() != Token::RBrace {
+            if *self.peek() == Token::Eof {
+                return Err(format!("Unterminated match, expected '}}' on line {}", self.line()));
+            }
+            arms.push(self.parse_match_arm()?);
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(Stmt::Match { value, arms, line })
+    }
+
+    fn parse_match_arm(&mut self) -> Result<MatchArm, String> {
+        let line = self.line();
+        let mut patterns = vec![self.parse_match_pattern()?];
+        // `|` or `,` separates alternative patterns of the same arm.
+        while matches!(self.peek(), Token::Pipe | Token::Comma) {
+            self.advance();
+            patterns.push(self.parse_match_pattern()?);
+        }
+
+        let guard = if *self.peek() == Token::If {
+            self.advance(); // consume `if`
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        self.expect(&Token::Arrow)?;
+        let body = self.parse_stmt_or_block()?;
+
+        // Optional arm separator.
+        if matches!(self.peek(), Token::Comma | Token::Semicolon) {
+            self.advance();
+        }
+
+        Ok(MatchArm { patterns, guard, body, line })
+    }
+
+    /// Parse a single pattern. Uses a precedence level below `|` so that `|`
+    /// (and `,`) keep acting as pattern separators rather than bit-or.
+    fn parse_match_pattern(&mut self) -> Result<MatchPattern, String> {
+        let start = self.parse_bitand()?;
+
+        if matches!(self.peek(), Token::DotDot | Token::DotDotEq) {
+            let inclusive = *self.peek() == Token::DotDotEq;
+            self.advance(); // consume `..` or `..=`
+            let end = self.parse_bitand()?;
+            return Ok(MatchPattern::Range { start, end, inclusive });
+        }
+
+        match start {
+            Expr::Ident(name) if name == "_" => Ok(MatchPattern::Wildcard),
+            Expr::Ident(name) => Ok(MatchPattern::Binding(name)),
+            other => Ok(MatchPattern::Literal(other)),
+        }
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {

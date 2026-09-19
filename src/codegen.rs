@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::parser::{BinOp, Expr, Stmt, UnOp};
+use crate::parser::{BinOp, Expr, MatchArm, MatchPattern, Stmt, UnOp};
 
 #[derive(Debug, Clone, Copy)]
 enum VarRef {
@@ -209,6 +209,31 @@ fn analyze_stmt(stmt: &Stmt, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<Stri
             if let Some(block) = finally_block {
                 scopes.push(ScopeSet::new());
                 analyze_stmts(block, scopes, captures);
+                scopes.pop();
+            }
+        }
+        Stmt::Match { value, arms, .. } => {
+            // The subject is evaluated before any arm binding exists.
+            analyze_expr(value, scopes, captures);
+            for arm in arms {
+                scopes.push(ScopeSet::new());
+                for pattern in &arm.patterns {
+                    match pattern {
+                        MatchPattern::Wildcard => {}
+                        MatchPattern::Binding(name) => {
+                            scopes.last_mut().unwrap().insert(name.clone());
+                        }
+                        MatchPattern::Literal(expr) => analyze_expr(expr, scopes, captures),
+                        MatchPattern::Range { start, end, .. } => {
+                            analyze_expr(start, scopes, captures);
+                            analyze_expr(end, scopes, captures);
+                        }
+                    }
+                }
+                if let Some(guard) = &arm.guard {
+                    analyze_expr(guard, scopes, captures);
+                }
+                analyze_stmts(&arm.body, scopes, captures);
                 scopes.pop();
             }
         }
@@ -622,6 +647,7 @@ impl<'a> CodeGen<'a> {
             Stmt::Export { line, .. } => *line,
             Stmt::Try { line, .. } => *line,
             Stmt::Throw { line, .. } => *line,
+            Stmt::Match { line, .. } => *line,
             // Stmt::Yield { line } => *line,
         };
         self.bc.mark_line(stmt_line as u32);
@@ -1006,7 +1032,112 @@ impl<'a> CodeGen<'a> {
                 self.gen_expr(expr, scope)?;
                 self.bc.throw();
             }
+            Stmt::Match { value, arms, .. } => {
+                self.gen_match(value, arms, scope)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Compile a `match` statement.
+    ///
+    /// The subject is evaluated once into a temp slot; every arm then reloads it
+    /// for its pattern tests. Arms are tried in source order and the first one
+    /// whose patterns (and guard, if any) match runs; if none match, control
+    /// falls through to the statement after the `match`.
+    fn gen_match(
+        &mut self,
+        value: &Expr,
+        arms: &[MatchArm],
+        scope: &mut Scope,
+    ) -> Result<(), String> {
+        scope.push();
+        let subject_slot = scope.declare_temp()? as u32;
+        self.gen_expr(value, scope)?;
+        self.bc.store(subject_slot);
+
+        let end_label = self.new_label("match_end_");
+
+        for arm in arms {
+            let next_arm = self.new_label("match_arm_");
+            let matched = self.new_label("match_hit_");
+            scope.push();
+
+            let last_idx = arm.patterns.len().saturating_sub(1);
+            for (i, pattern) in arm.patterns.iter().enumerate() {
+                // A successful non-final pattern jumps to the arm body, so that
+                // `1 | 2 | 3 => ...` does not fall through into the next test.
+                // Failure jumps to the next pattern (or past the arm entirely
+                // for the final pattern).
+                let is_last = i == last_idx;
+                let fail = if is_last {
+                    next_arm.clone()
+                } else {
+                    self.new_label("match_pat_")
+                };
+
+                match pattern {
+                    MatchPattern::Wildcard => {}
+                    MatchPattern::Binding(name) => {
+                        let slot = scope.declare(name, false)? as u32;
+                        self.bc.load(subject_slot);
+                        self.bc.store(slot);
+                    }
+                    MatchPattern::Literal(lit) => {
+                        self.bc.load(subject_slot);
+                        self.gen_expr(lit, scope)?;
+                        self.bc.eq();
+                        self.emit_jz(&fail);
+                    }
+                    MatchPattern::Range { start, end, inclusive } => {
+                        // Lower bound: subject >= start  →  !(subject < start)
+                        self.bc.load(subject_slot);
+                        self.gen_expr(start, scope)?;
+                        self.bc.lt();
+                        self.emit_const(Constant::Integer(0));
+                        self.bc.eq();
+                        self.emit_jz(&fail);
+
+                        // Upper bound.
+                        if *inclusive {
+                            // subject <= end  →  !(end < subject)
+                            self.gen_expr(end, scope)?;
+                            self.bc.load(subject_slot);
+                            self.bc.lt();
+                            self.emit_const(Constant::Integer(0));
+                            self.bc.eq();
+                        } else {
+                            // subject < end
+                            self.bc.load(subject_slot);
+                            self.gen_expr(end, scope)?;
+                            self.bc.lt();
+                        }
+                        self.emit_jz(&fail);
+                    }
+                }
+
+                if !is_last {
+                    // Pattern matched (or bound) — run the body.
+                    self.emit_jmp(&matched);
+                    self.emit_label(&fail);
+                }
+            }
+            self.emit_label(&matched);
+
+            if let Some(guard) = &arm.guard {
+                self.gen_expr(guard, scope)?;
+                self.emit_jz(&next_arm);
+            }
+
+            self.gen_stmts_slice(&arm.body, scope)?;
+            scope.pop();
+
+            self.emit_jmp(&end_label);
+            self.emit_label(&next_arm);
+        }
+
+        self.emit_label(&end_label);
+        scope.pop();
         Ok(())
     }
 

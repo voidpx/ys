@@ -12,7 +12,7 @@ print(fib(20))   // → 6765
 
 ## Features
 
-- **JavaScript-like syntax** — `let`/`const`, `fn`, lambdas, objects, arrays, `if`/`else`, `for` loops
+- **JavaScript-like syntax** — `let`/`const`, `fn`, lambdas, objects, arrays, `if`/`else`, `for` loops, `match` pattern matching
 - **Stack-based VM** — vm with a minimal instruction set
 - **Closures** — Lua-style upvalue model with full lexical scoping
 - **Exception handling** — `try`/`catch`/`finally` with structured exception tables
@@ -104,6 +104,14 @@ for i in 0..10 { print(i) }          // range (exclusive)
 for i in (0..10).rev() { print(i) }  // reversed range
 for e in [1, 2, 3] { print(e) }      // collection
 for k, v in {a: 1, b: 2} { }         // object iteration
+
+match status {                       // pattern matching
+    200 => print("ok")
+    301 | 302 => print("redirect")
+    400..500 => print("client error")
+    code if code < 100 => print("info", code)
+    _ => print("unknown")
+}
 ```
 
 ### Comprehensions

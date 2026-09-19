@@ -11,7 +11,7 @@ pub enum Token {
     Ident(String),
     // Keywords
     Let, Const, If, Else, For, Continue, Break, Return, Fn, Try, Catch, Throw, Finally,
-    Import, Export, As, Yr, Await,
+    Import, Export, As, Yr, Await, Match,
     // Operators
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, BangEq,
@@ -185,6 +185,7 @@ impl Lexer {
                         "as" => Token::As,
                         "true" => Token::BoolLit(true), "false" => Token::BoolLit(false),
                         "yr" => Token::Yr, "await" => Token::Await,
+                        "match" => Token::Match,
                         _ => Token::Ident(ident),
                     }
                 }

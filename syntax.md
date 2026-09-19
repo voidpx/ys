@@ -143,6 +143,51 @@ return expr;                 // from function
 return;                      // return null
 ```
 
+#### Match
+
+`match` compares a subject value against a list of patterns and runs the body
+of the first arm that matches. It is a statement (like `if`), not an expression:
+if no arm matches, execution continues after the `match`.
+
+```js
+match status {
+    200 => { print("ok") }
+    301 | 302 => print("redirect")      // `|` or `,` separates alternative patterns
+    400..500 => print("client error")   // range pattern (exclusive)
+    500..=599 => print("server error")  // range pattern (inclusive)
+    code if code < 100 => print("info", code)  // binding + guard
+    _ => print("unknown")               // wildcard
+}
+```
+
+Pattern forms:
+
+| Pattern | Meaning |
+|---|---|
+| `1`, `"hi"`, `'a'`, `true`, `null`, `1.5` | Literal — compared with `==` |
+| `obj.field`, `Color.RED`, `a + 1` | Any non-identifier expression — compared with `==` |
+| `a..b` / `a..=b` | Range — matches when `subject >= a` and `subject < b` (`<=` for `..=`) |
+| `x` | Binding — matches anything and binds the subject to `x` |
+| `_` | Wildcard — matches anything, binds nothing |
+
+Notes:
+
+- A **bare identifier is always a binding**, never a comparison against a
+  variable of that name; use a guard (`v if v == threshold`) to compare.
+- Arm bodies may be a single statement or a `{ ... }` block; separators
+  (newline, `,`, `;`) between arms are optional, and a trailing separator is
+  allowed.
+- Bindings are scoped to their arm and shadow outer variables of the same name.
+- Arm bodies participate in the enclosing loop, so `break`/`continue`/
+  `return`/`throw` work as usual.
+- Literal patterns use `==` semantics, so YS's bool/number coercion applies
+  (`1` matches a `true` pattern) and `1` does **not** match `1.0`. Range
+  patterns use `<`, which *does* compare ints and floats, so `0.5..2.5` matches
+  the integer `1`. A range pattern whose subject cannot be compared (e.g. a
+  string) raises a runtime type error.
+- `match` compiles to ordinary `LOAD`/`EQ`/`LT`/`JZ`/`JMP` sequences — no new
+  opcode — and the subject expression is evaluated exactly once.
+
 ### 1.5 Functions
 
 ```js

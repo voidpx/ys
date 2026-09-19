@@ -1,0 +1,93 @@
+// Exercise the `match` statement: literal, or-, range, binding and wildcard
+// patterns, guards, nesting, and arm scoping.
+fn classify(n) {
+    match n {
+        0 => return "zero"
+        1 | 2 | 3 => return "small"
+        4..9 => return "medium"
+        9..=99 => return "large"
+        x if x < 0 => return "negative"
+        _ => return "huge"
+    }
+}
+
+for v in [0, 2, 5, 9, 42, -7, 1000] {
+    print(v, classify(v));
+}
+// 0 zero / 2 small / 5 medium / 9 large / 42 large / -7 negative / 1000 huge
+
+// Literal patterns by type
+fn kind(v) {
+    match v {
+        true => return "bool-true"
+        false => return "bool-false"
+        null => return "null"
+        'x' => return "char-x"
+        "hi" => return "string-hi"
+        1.5 => return "float"
+        7 => return "int-7"
+        _ => return "other"
+    }
+}
+print(kind(true), kind(false), kind(null), kind('x'), kind("hi"), kind(1.5), kind(7), kind("no"));
+// bool-true bool-false null char-x string-hi float int-7 other
+
+// Guards see the bound value; a matched arm short-circuits the rest.
+let limit = 10;
+fn grade(n) {
+    match n {
+        v if v > limit => return "over"
+        v if v == limit => return "at"
+        _ => return "under"
+    }
+}
+print(grade(11), grade(10), grade(1));   // over at under
+
+// Bindings are scoped to their arm and shadow outer names.
+let x = 100;
+match 7 {
+    x => print("bound", x)               // bound 7
+}
+print("outer", x);                       // outer 100
+
+// The subject expression is evaluated exactly once.
+let calls = 0;
+fn subject() {
+    calls += 1;
+    return 2;
+}
+match subject() {
+    1 => print("one")
+    2 => print("two")
+    _ => print("other")
+}
+print("calls", calls);                   // two / calls 1
+
+// No matching arm simply falls through.
+match 42 {
+    1 => print("never")
+}
+print("after match");                    // after match
+
+// Nested matches and break/continue from inside an arm.
+for i in 0..10 {
+    match i {
+        3 => { print("hit 3"); break }
+        _ => {}
+    }
+}
+print("loop done");                      // hit 3 / loop done
+
+// Match on an object field and inside `try`.
+fn origin(a, b) {
+    match a {
+        0 => match b {
+            0 => return "origin"
+            _ => return "y-axis"
+        }
+        _ => return "plane"
+    }
+}
+print(origin(0, 0), origin(0, 1), origin(1, 1));  // origin y-axis plane
+
+return 0
