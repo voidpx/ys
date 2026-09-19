@@ -229,7 +229,7 @@ fn run_repl(debug: bool) {
     const KEYWORDS: &[&str] = &[
         "let", "const", "fn", "if", "else", "for", "return",
         "break", "continue", "try", "catch", "finally", "throw",
-        "import", "export", "in", "true", "false", "null",
+        "import", "from", "export", "in", "true", "false", "null",
         "as", "yr", "await"
     ];
 

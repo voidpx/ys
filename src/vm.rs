@@ -411,29 +411,25 @@ pub enum HeapObject {
 #[derive(Debug)]
 pub struct Heap {
     lock: RwLock<()>,
-    pub vm: *const YsVM,
     pub objects: UnsafeCell<Vec<HeapObject>>,
     pub free_list: UnsafeCell<Vec<usize>>,
     pub allocations_since_gc: AtomicU64,
-    pub gc_threshold: AtomicU64,
 }
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
 impl Heap {
 
-    pub fn get_vm(&self) -> &YsVM {
-        unsafe { &*self.vm }
+    pub fn get_vm(&self) -> Arc<YsVM> {
+        cur_vm()
     }
 
     pub fn new() -> Self {
         Heap {
             lock: RwLock::new(()),
-            vm: std::ptr::null(),
             objects: UnsafeCell::new(Vec::new()),
             free_list: UnsafeCell::new(Vec::new()),
             allocations_since_gc: AtomicU64::new(0),
-            gc_threshold: AtomicU64::new(10),
         }
     }
 
@@ -492,77 +488,77 @@ impl Heap {
     fn get_heap_object(&self, idx: usize) -> Result<&mut HeapObject, YsError> {
         unsafe { &mut *self.objects.get() }
             .get_mut(idx)
-            .ok_or_else(|| YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is out of bounds", idx)))
+            .ok_or_else(|| YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is out of bounds", idx)))
     }
 
 
     pub fn get_error(&self, idx: usize) -> Result<&mut YsError, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::Error(e) => Ok(e),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Error", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Error", idx))),
         }
     }
 
     pub fn get_upvalue(&self, idx: usize) -> Result<&mut UpValue, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::UpValue(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an UpValue", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an UpValue", idx))),
         }
     }
 
     pub fn get_string(&self, idx: usize) -> Result<&mut String, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::String(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
         }
     }
 
     pub fn get_string_mut(&mut self, idx: usize) -> Result<&mut String, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::String(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
         }
     }
 
     pub fn get_object(&self, idx: usize) -> Result<&mut HashMap<String, Value>, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::Object(map) => Ok(map),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Object", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Object", idx))),
         }
     }
 
     pub fn get_byte_array(&self, idx: usize) -> Result<&mut Vec<u8>, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::ByteArray(bytes) => Ok(bytes),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a ByteArray", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a ByteArray", idx))),
         }
     }
 
     pub fn get_array(&self, idx: usize) -> Result<&mut Vec<Value>, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::Array(array) => Ok(array),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Array", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Array", idx))),
         }
     }
 
     pub fn get_closure(&self, idx: usize) -> Result<&mut Closure, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::Closure(closure) => Ok(closure),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a Closure", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a Closure", idx))),
         }
     }
 
     pub fn get_range(&self, idx: usize) -> Result<&mut RangeValue, YsError> {
          match self.get_heap_object(idx)? {
             HeapObject::Range(closure) => Ok(closure),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a Range", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a Range", idx))),
         }
     }
 
     pub fn get_iterator(&self, idx: usize) -> Result<&mut IteratorValue, YsError> {
         match self.get_heap_object(idx)? {
             HeapObject::Iterator(it) => Ok(it),
-            _ => Err(YsError::with_kind_message(self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Iterator", idx))),
+            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Iterator", idx))),
         }
     }
 
@@ -830,7 +826,10 @@ pub struct YsVM {
 
     pub workers: RwLock<HashMap<u64, Arc<YsThread>>>,
     pub modules: RwLock<ModuleList>,
-    pub mloaders: Vec<&'static dyn ModuleLoader>,
+    
+    // mutate only before any new threads are started
+    pub mloaders: UnsafeCell<Vec<&'static dyn ModuleLoader>>,
+    
     pub runq: RunQueue,
 
     pub ys_routines: Monitored<HashMap<u64, Arc<YsRoutine>>>,
@@ -838,6 +837,9 @@ pub struct YsVM {
 
     next_id: AtomicU64,
 }
+
+unsafe impl Send for YsVM {}
+unsafe impl Sync for YsVM {}
 
 pub fn do_with_cur_thread<F, R>(f: F) -> R
 where
@@ -949,7 +951,7 @@ impl YsVM {
             _lock: Mutex::new(()),
             heap: Heap::new(),
             modules: RwLock::new(ModuleList::new()),
-            mloaders: Vec::new(),
+            mloaders: UnsafeCell::new(Vec::new()),
             workers: RwLock::new(HashMap::new()),
             runq: RunQueue::new(),
             ys_routines: Monitored::new(HashMap::new()),
@@ -957,11 +959,13 @@ impl YsVM {
             next_id: AtomicU64::new(0),
             config,
         });
-
-        Arc::get_mut(&mut vm).unwrap().heap.vm = Arc::as_ptr(&vm);
-        // must be done before there are any clones of self as it mutates the Arc
-        vm.register_std();
         vm
+    }
+
+    pub fn get_module_loaders(&self) -> &'static Vec<&'static dyn ModuleLoader> {
+        unsafe {
+            &*self.mloaders.get()   
+        }
     }
 
     pub fn new_yr(
@@ -1063,7 +1067,7 @@ impl YsVM {
      {
         let mut err: Option<YsError> = None;
 
-        for m in &self.mloaders {
+        for m in self.get_module_loaders() {
             let mo = f(*m, p);
             if let Ok(rm) = mo {
                 let b = Box::new(rm);
@@ -1114,29 +1118,29 @@ impl YsVM {
         self.init_add_module(m, None)
     }
 
-    pub fn register_mloader(&mut self, mloader: &'static dyn ModuleLoader) {
-        self.mloaders.push(mloader);
+    pub fn register_mloader(&self, mloader: &'static dyn ModuleLoader) {
+        let reg = unsafe {&mut *self.mloaders.get()};
+        reg.push(mloader);
     }
 
-    fn register_std(self: &mut Arc<Self>) {
-        let v = Arc::get_mut(self).unwrap();
-        
-        v.register_mloader(&YS_MLOADER);
-        v.register_mloader(&NATIVE_MODULE_LOADER);
-        native::register_native_modules(|m| {
-            builtin::register(m);
-            // TODO: register other native modules
-        });
+    fn register_std(&self) {
+        self.register_mloader(&YS_MLOADER);
+        self.register_mloader(&NATIVE_MODULE_LOADER);
     }
 
     fn start_gc(self: &Arc<Self>) {
         // TODO: start GC thread
     }
 
-    fn init(self: &mut Arc<Self>) {
-
-        // set the current thread to the main thread
+    /// first thing to do when a vm starts running
+    fn init(self: &Arc<Self>) {
+        // set the thread for the vm
         CUR_THREAD.set(Some(Arc::new(Mutex::new(YsThread::new(self.clone())))));
+        self.register_std();
+        native::register_native_modules(|m| {
+            builtin::register(m);
+            // TODO: register other native modules
+        });
     }
 
     fn handle_mod_err(self: &Arc<Self>, e: YsError) {
@@ -1144,7 +1148,7 @@ impl YsVM {
     }
 
     /// Find & load the module from mod_path and run
-    pub fn run(mut self: Arc<Self>, mod_path: &str) -> u8 {
+    pub fn run(self: Arc<Self>, mod_path: &str) -> u8 {
         self.init();
         // load executes the module
         let r = self.load_module(mod_path);
@@ -1189,11 +1193,10 @@ impl YsVM {
     /// which makes it suitable for callers that need to react to failures (tests,
     /// tooling). Spawned Y routines are awaited until they stop.
     pub fn try_run_bc(self: Arc<Self>, bc: &[u8]) -> Result<u8, YsError> {
-        let mut vm = self;
-        vm.init();
-        let (_, _, ret) = vm.load_module_bc(bc)?;
-        vm.wait_for_routines();
-        Ok(vm.return_value(ret))
+        self.init();
+        let (_, _, ret) = self.load_module_bc(bc)?;
+        self.wait_for_routines();
+        Ok(self.return_value(ret))
     }
 
     /// Block until every spawned Y routine has stopped. Returns immediately when
@@ -1236,7 +1239,7 @@ impl YsVM {
         })
     }
 
-    pub fn make_closure(
+    fn make_closure(
         &self,
         module_idx: usize,
         func_idx: usize,
@@ -2293,10 +2296,7 @@ impl YsVM {
             }
             OpCode::LOAD_MODULE => {
                 let module_path_idx = Self::fetch_next_u32(frame, func)? as usize;
-                let module_path = match self
-                    .get_module(module_idx)?
-                    .module
-                    .constants
+                let module_path = match module.constants
                     .get(module_path_idx)
                 {
                     Some(Constant::String(s)) => s.clone(),
