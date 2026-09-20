@@ -140,7 +140,27 @@ impl YsError {
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedModule {
     module: &'static Module,
-    exports: Option<&'static HashMap<String, Value>>,
+    exports: &'static UnsafeCell<HashMap<String, Value>>,
+}
+
+impl LoadedModule {
+    pub fn new(module: &'static Module) -> Self {
+        Self {module, exports: Box::leak(Box::new(UnsafeCell::new(HashMap::new())))}
+    }
+
+    pub fn add_export(&self, name: String, v: Value) -> &Self {
+        let m = unsafe {
+            &mut *self.exports.get()
+        };
+        m.insert(name, v);
+        self
+    }
+    pub fn get_exports(&self) -> &HashMap<String, Value> {
+        let m = unsafe {
+            &mut *self.exports.get()
+        };
+        m
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1069,13 +1089,10 @@ impl YsVM {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
             if let Some(m) = list.module_refs.get(&m.name) {
-                return Ok((list.modules[*m], *m, None));
+                return Ok((*self.wait_for_module_init(&list.modules[*m]), *m, None));
             }
             idx = list.modules.len();
-            list.modules.push(LoadedModule {
-                module: m,
-                exports: None,
-            }); // add it not initialized yet
+            list.modules.push(LoadedModule::new(m)); // add it, not initialized yet
             list.module_refs.insert(m.name.clone(), idx);
             if let Some(p) = path {
                 list.path_refs.insert(p.to_string(), idx);
@@ -1126,14 +1143,18 @@ impl YsVM {
         Ok(m)
     }
 
+    fn wait_for_module_init<'a>(&self, module: &'a LoadedModule) -> &'a LoadedModule {
+        module.module.wait_for_init();
+        module
+    }
+
     pub fn load_module(self: &Arc<Self>, path: &str) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
             if let Some(i) = list.path_refs.get(path) {
                 let mp = &list.modules[*i];
-                mp.module.wait_for_init();
-                return Ok((*mp, *i, None));
+                return Ok((*self.wait_for_module_init(mp), *i, None));
             }
         }
 
@@ -1379,8 +1400,20 @@ impl YsVM {
         best
     }
 
-    // advances the ys routine until either it returns/yields or it's time to reschedule
+        // advances the ys routine until either it returns/yields or it's time to reschedule
     pub fn run_yroutine(
+        self: &Arc<Self>,
+        yr: Arc<YsRoutine>,
+        no_yield: bool,
+    ) -> Result<(), YsError> {
+        set_cur_yr(Some(yr.clone()));
+        let ret = self.run_yroutine0(yr, no_yield);
+        set_cur_yr(None);
+        ret
+    }
+
+    // advances the ys routine until either it returns/yields or it's time to reschedule
+    pub fn run_yroutine0(
         self: &Arc<Self>,
         yr: Arc<YsRoutine>,
         no_yield: bool,
@@ -1389,7 +1422,6 @@ impl YsVM {
         let r = yr.state();
         
         r.state = YrState::RUNNING;
-        set_cur_yr(Some(yr.clone()));
         let mut steps: u32 = 0;
         loop {
             {
@@ -1402,13 +1434,11 @@ impl YsVM {
                             self.pop_frame(&mut r.call_stack);
                             if r.call_stack.frames.is_empty() {
                                 self.exit_yroutine(&yr, r, None);
-                                set_cur_yr(None);
                                 return Ok(()); // routine completed
                             }
                         }
                         StepResult::Yield => {
                             // volentarily yielding, step() handles the wait state/requeue, just return here
-                            set_cur_yr(None);
                             return Ok(()); // yield to next routine
                         }
                         _ => {}
@@ -1416,13 +1446,11 @@ impl YsVM {
                 } else if let Err(e) = ret {
                     if !self.handle_exception(&mut r.call_stack, &mut r.stack, e.clone()) {
                         self.exit_yroutine(&yr, r, Some(e.clone()));
-                        set_cur_yr(None);
                         return Err(e);
                     }
                 }
                 if !no_yield && steps >= self.config.sched_quota {
                     self.runq.enqueue(yr.clone());
-                    set_cur_yr(None);
                     return Ok(()); // yield to next routine
                 }
             }
@@ -1870,8 +1898,8 @@ impl YsVM {
                         }
                     };
 
-                    let mut target_module_idx = call.0;
-                    let mut target_func_idx = call.1;
+                    let target_module_idx = call.0;
+                    let target_func_idx = call.1;
 
                     if call.2.is_some() {
                         args.push(call.2.unwrap());
@@ -1960,21 +1988,15 @@ impl YsVM {
                         stack.push(val);
                     }
                     Value::ModuleRef(mod_idx) => {
-                        let callee_mod = self.get_module(mod_idx)?;
-                        // Find the exported function matching the attribute name:
-                        // either exactly `key` or a scoped name ending in `_<key>`.
-                        let func_addr = callee_mod.module.functions.iter().position(|f| {
-                            f.is_exported()
-                                && (f.name == key || f.name.ends_with(&format!("_{}", key)))
-                        });
-                        match func_addr {
-                            Some(func_addr) => {
-                                // Create a closure pointing into the imported module.
-                                let closure_val =
-                                    self.make_closure(mod_idx, func_addr, vec![], None);
-                                stack.push(closure_val);
+                        let callee_mod = &self.get_module(mod_idx)?;
+                        let func = callee_mod.get_exports().get(&key);
+                        
+                        match func {
+                            Some(f) => stack.push(*f),
+                            None => {
+                                return Err(YsError::with_kind_message(&cur_vm(), TypeError, 
+                                format!("Module {:?} does not export {:?}", &callee_mod.module.name, &key)));
                             }
-                            None => stack.push(Value::Null),
                         }
                     }
                     _ => {
@@ -2261,6 +2283,12 @@ impl YsVM {
                 }
 
                 let closure_val = self.make_closure(module_idx, callee_func_idx, upvalues, None);
+
+                if callee_func.is_exported() {
+                    let m = self.get_module(module_idx)?;
+                    m.add_export(callee_func.name.clone(), closure_val);
+                }
+
                 stack.push(closure_val);
             }
             OpCode::LOAD_UPVALUE => {
@@ -2447,11 +2475,6 @@ impl YsVM {
                     }
                 }
             }
-            // OpCode::YR => {
-
-
-
-            // }
         }
 
         Ok(StepResult::Continue)

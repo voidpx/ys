@@ -220,7 +220,7 @@ pub struct Module {
     pub exports: Vec<u32>, // point to constant pool Strings that specify the identifiers to exports
     pub ex_module: Option<ExModule>,
 
-    initialized: Monitored<bool>, 
+    initialized: Monitored<bool>, // make sure it's only initialized once
 }
 
 impl Module {
