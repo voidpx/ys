@@ -1089,7 +1089,7 @@ use super::*;
     }
 
     #[test]
-    fn test_import_non_exported_returns_null() {
+    fn test_import_non_exported_returns_err() {
         let main_src = r#"
             import { secret } from "lib";
             if secret == null { return 1; }
@@ -1097,7 +1097,7 @@ use super::*;
         "#;
         // lib has no exported function named "secret"
         let lib = make_lib(&[("greet", 42)]);
-        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+        assert!(run_import_script(main_src, "lib", lib).is_err());
     }
 
     #[test]
@@ -1155,7 +1155,7 @@ use super::*;
             return 0;
         "#;
         let lib = make_lib(&[]);
-        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+        assert!(run_import_script(main_src, "lib", lib).is_err());
     }
 
     #[test]
@@ -1220,14 +1220,14 @@ use super::*;
     }
 
     #[test]
-    fn test_import_module_as_non_exported_returns_null() {
+    fn test_import_module_as_non_exported_return_err() {
         let lib = make_lib(&[("greet", 42)]);
         let main_src = r#"
             import "lib" as m
             if m.nonexistent == null { return 1; }
             return 0;
         "#;
-        assert_eq!(run_import_script(main_src, "lib", lib).unwrap(), 1);
+        assert!(run_import_script(main_src, "lib", lib).is_err());
     }
 
     #[test]

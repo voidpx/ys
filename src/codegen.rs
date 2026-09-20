@@ -919,7 +919,6 @@ impl<'a> CodeGen<'a> {
 
                 if has_catch && has_finally {
                     let (var_name, catch_body) = catch_block.as_ref().unwrap();
-                    let finally_body = finally_block.as_ref().unwrap();
                     let outer_start = self.bc.len() as u32;
                     let outer_depth = depth;
                     self.try_depth += 1;
@@ -1022,12 +1021,6 @@ impl<'a> CodeGen<'a> {
 
                 self.try_depth -= 1;
             }
-            // Stmt::Yield { .. } => {
-            //     if !self.in_async_fn {
-            //         return Err("'yield' can only be used inside an async function".to_string());
-            //     }
-            //     // self.bc.yield_();
-            // }
             Stmt::Throw { expr, .. } => {
                 self.gen_expr(expr, scope)?;
                 self.bc.throw();

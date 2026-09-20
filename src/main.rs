@@ -22,6 +22,8 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 
+use crate::vm::YsVMConfig;
+
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
 #[command(
@@ -394,7 +396,7 @@ fn run_repl(debug: bool) {
     rl.set_helper(Some(helper));
     let _ = rl.load_history(".ys_history");
 
-    println!("YS REPL — type expressions or statements, Ctrl+D to exit.");
+    println!("Y scripting language, Ctrl+D to exit.");
     println!();
 
     let mut source = String::new(); // persistent declarations
@@ -407,12 +409,13 @@ fn run_repl(debug: bool) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() && buffer.is_empty() { continue; }
                 if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") { break; }
-
+                
                 if !buffer.is_empty() || !trimmed.is_empty() {
                     buffer.push_str(&line);
                     buffer.push('\n');
                 }
-
+                
+                rl.add_history_entry(&line).ok();
                 // Count open braces to decide if we need more input.
                 let open: usize = buffer.chars().filter(|&c| c == '{').count();
                 let close: usize = buffer.chars().filter(|&c| c == '}').count();
@@ -423,7 +426,6 @@ fn run_repl(debug: bool) {
 
                 // Got complete input.
                 prompt = ">>> ";
-                rl.add_history_entry(&line).ok();
                 let input = buffer.trim().to_string();
                 buffer.clear();
 
@@ -476,7 +478,7 @@ fn run_repl(debug: bool) {
                                 extract_names(&input, &mut declared.borrow_mut());
                             }
                         }
-                        let vm = vm::YsVM::new(vm::YsVMConfig { debug, sched_quota: 50});
+                        let vm = vm::YsVM::new(YsVMConfig::new(debug));
                         vm.run_bc(&bytecode);
                     }
                     Err(e) => eprintln!("Error: {}", e),
@@ -589,65 +591,3 @@ fn extract_names(input: &str, names: &mut Vec<String>) {
     }
 }
 
-fn print_vm_dump(vm: &Arc<vm::YsVM>) {
-    println!("\n================ VM FINAL STATE ================");
-    println!("Number of workers:    {}", vm.workers.read().unwrap().len());
-    println!("Number of Y routines: {}", vm.ys_routines.do_read(|m| m.len()));
-    // println!("\n[Operand Stack] (len={}):", vm.stack.len());
-    // if vm.stack.is_empty() {
-    //     println!("  (empty)");
-    // } else {
-    //     for (i, val) in vm.stack.data.iter().enumerate() {
-    //         println!("  [{}] {}", i, val.format(&vm.heap));
-    //     }
-    // }
-
-    // println!("\n[Call Stack] (len={}):", vm.call_stack.len());
-    // for (i, frame) in vm.call_stack.iter().enumerate() {
-    //     let vars_str: Vec<String> = frame.local_variables.iter()
-    //         .map(|v| v.0.format(&vm.heap))
-    //         .collect();
-    //     println!("  [{}] Return Addr: {}, Locals: [{}]", i, frame.ip, vars_str.join(", "));
-    // }
-
-    let heap = &vm.heap;
-    let objects = unsafe {&*heap.objects.get()};
-    let free_list = unsafe {&*heap.free_list.get()};
-    
-    println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
-    let mut active_count = 0;
-    for (idx, obj) in objects.iter().enumerate() {
-        match obj {
-            vm::HeapObject::Free => {}
-            vm::HeapObject::String(s) => {
-                println!("  Heap[{}] String: \"{}\"", idx, s);
-                active_count += 1;
-            }
-            vm::HeapObject::Object(map) => {
-                let mut parts = Vec::new();
-                for (k, v) in map {
-                    parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
-                }
-                parts.sort();
-                println!("  Heap[{}] Object: {{ {} }}", idx, parts.join(", "));
-                active_count += 1;
-            }
-            vm::HeapObject::ByteArray(bytes) => {
-                println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
-                active_count += 1;
-            }
-            vm::HeapObject::Closure(closure) => {
-                println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
-                active_count += 1;
-            }
-            _ => {
-                println!("  Heap[{}] Other: {:?}", idx, obj);
-                active_count += 1;
-            }
-        }
-    }
-    if active_count == 0 {
-        println!("  (none)");
-    }
-    println!("================================================\n");
-}

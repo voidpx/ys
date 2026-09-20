@@ -735,15 +735,6 @@ impl CallFrame {
         })
     }
 
-    pub fn get_closure<'a>(&self, heap: &'a Heap) -> Option<&'a Closure> {
-        if let Value::ClosureRef(idx) = self.closure {
-            let r = heap.get_closure(idx).ok();
-            r.map(|c| &*c)
-        } else {
-            None
-        }
-    }
-
     pub fn close_upvalues(&self, heap: &Heap) {
         self.local_variables.iter().filter(|(v, i)| *i >= 0)
             .map(|(v, i)| (v, heap.get_upvalue(*i as usize)))
@@ -975,6 +966,7 @@ thread_local! {
 pub struct YsVMConfig {
     pub debug: bool,
     pub sched_quota: u32,
+    pub enable_gc: bool,
 }
 
 impl YsVMConfig {
@@ -982,6 +974,7 @@ impl YsVMConfig {
         Self {
             debug,
             sched_quota: 50,
+            enable_gc: false,
         }
     }
 }
@@ -1190,6 +1183,9 @@ impl YsVM {
             builtin::register(m);
             // TODO: register other native modules
         });
+        if self.config.enable_gc {
+            self.start_gc();
+        }
     }
 
     fn handle_mod_err(self: &Arc<Self>, e: YsError) {
@@ -2269,16 +2265,9 @@ impl YsVM {
                         upvalues.push(uv_idx);
                     } else {
                         // Capture an upvalue already held by the current frame's closure.
-                        match frame.closure {
-                            Value::ClosureRef(closure_idx) => {
-                                let parent_closure = self.heap.get_closure(closure_idx)?;
-                                let parent_uv_idx = parent_closure.upvalues[index];
-                                upvalues.push(parent_uv_idx);
-                            }
-                            _ => {
-                                return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("CLOSURE: cannot capture upvalue {} in non-closure frame", index)));
-                            }
-                        }
+                        let c = self.get_closure(frame.closure)?;
+                        let parent_uv_idx = c.upvalues[index];
+                        upvalues.push(parent_uv_idx);
                     }
                 }
 
@@ -2293,12 +2282,7 @@ impl YsVM {
             }
             OpCode::LOAD_UPVALUE => {
                 let uv_slot = Self::fetch_next_u32(frame, func)? as usize;
-                let closure_idx = match frame.closure {
-                    Value::ClosureRef(idx) => idx,
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, "LOAD_UPVALUE caller must be closure".to_string())),
-                };
-
-                let closure = self.heap.get_closure(closure_idx)?;
+                let closure = self.get_closure(frame.closure)?;
                 let uv_idx = closure.upvalues[uv_slot];
 
                 let val = match self.heap.get_upvalue(uv_idx)? {
@@ -2313,12 +2297,7 @@ impl YsVM {
             OpCode::STORE_UPVALUE => {
                 let uv_slot = Self::fetch_next_u32(frame, func)? as usize;
                 let val = stack.pop()?;
-                let closure_idx = match frame.closure {
-                    Value::ClosureRef(idx) => idx,
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, "STORE_UPVALUE caller must be closure".to_string())),
-                };
-
-                let closure = self.heap.get_closure(closure_idx)?;
+                let closure = self.get_closure(frame.closure)?;
                 let uv_idx = closure.upvalues[uv_slot];
 
                 match self.heap.get_upvalue(uv_idx)? {
