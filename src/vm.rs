@@ -1,146 +1,21 @@
 use std::{
-    cell::{RefCell, UnsafeCell}, collections::{HashMap, HashSet, VecDeque}, ops::{Deref, DerefMut}, sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Release}}}, thread::{self, JoinHandle},
+    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, 
+    sync::{Arc, Condvar, Mutex, RwLock, atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Release}}}, 
+    thread::{self, JoinHandle},
 };
 
 use crate::{
-    builtin, mloader::{ModuleLoader, YS_MLOADER}, module::{CallResult, Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, utility::Monitored, vm::{
-        Value::ClosureRef, YrState::{RUNNABLE, STOPPED, WAITING}, YsErrorKind::{CustomError, DivisionByZero, IndexOutOfBounds, RuntimeError, StackUnderflow, TypeError, VMError},
-    },
+    builtin, error::{YsError, YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError}}, 
+    heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, 
+    module::{CallResult, Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, 
+    opcodes::OpCode, rt::{CallFrame, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue, Value::{self, ClosureRef}},
+     utility::Monitored, yr::{YrExecState, YrState::{self, RUNNABLE, STOPPED, WAITING}, YsRoutine},
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum YsErrorKind {
-    CompileError,
-    RuntimeError,
-    VMError,
-    TypeError,
-    ReferenceError,
-    DivisionByZero,
-    StackUnderflow,
-    IndexOutOfBounds,
-    IllegalArgument,
-    NullPointer,
-    CustomError(String),
-}
-
-impl From<&str> for YsErrorKind {
-    fn from(value: &str) -> Self {
-        match value {
-            "CompileError" => Self::CompileError,
-            "RuntimeError" => Self::RuntimeError,
-            "VMError" => Self::VMError,
-            "TypeError" => Self::TypeError,
-            "ReferenceError" => Self::ReferenceError,
-            "DivisionByZero" => Self::DivisionByZero,
-            "StackUnderflow" => Self::StackUnderflow,
-            "IndexOutOfBounds" => Self::IndexOutOfBounds,
-            "IllegalArgument" => Self::IllegalArgument,
-            "NullPointer" => Self::NullPointer,
-            _ => Self::CustomError(value.to_string())
-        }
-    }
-}
-
-impl Deref for YsErrorKind {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::CompileError => "CompileError",
-            Self::RuntimeError => "RuntimeError",
-            Self::VMError => "VMError",
-            Self::TypeError => "TypeError",
-            Self::ReferenceError => "ReferenceError",
-            Self::DivisionByZero => "DivisionByZero",
-            Self::StackUnderflow => "StackUnderflow",
-            Self::IndexOutOfBounds => "IndexOutOfBounds",
-            Self::IllegalArgument => "IllegalArgument",
-            Self::NullPointer => "NullPointer",
-            Self::CustomError(s) => s.as_str()
-        
-        }
-    }
-}
-
-impl ToString for YsErrorKind {
-    fn to_string(&self) -> String {
-        (**self).to_owned()
-    }
-}
-
-/// Ys runtime error
-#[derive(Debug, Clone)]
-pub struct YsError {
-    pub kind: String,
-    pub message: Option<String>,
-    pub cause: Value, // cause YsError
-    pub stack_trace: StackTrace
-}
-
-#[derive(Debug, Clone)]
-pub struct StackTrace {
-    frames: Vec<StackFrame>
-}
-
-impl StackTrace {
-    pub fn new(frames: Vec<StackFrame>) -> Self {
-        Self { frames }
-    }
-
-    pub fn format(&self) -> String {
-        let mut result = String::new();
-        for frame in self.frames.iter().by_ref().rev() {
-            result.push_str(&frame.format());
-            result.push('\n');
-        }
-        result
-    }
-}
-
-impl YsError {
-
-    fn capture_stack_trace(vm: &YsVM) -> StackTrace {
-       let mut st = Vec::new();
-        if let Some(ref cur_yr) = cur_yr() {
-            vm.capture_stack_trace(&mut st, &cur_yr.state().call_stack);
-        }
-        StackTrace::new(st) 
-    }
-
-    pub fn with_kind(vm: &YsVM, kind: YsErrorKind) -> Self {
-        Self{kind: kind.to_string(), message:None, cause: Value::Null, stack_trace: Self::capture_stack_trace(vm)}
-    }
-
-    pub fn with_message(vm: &YsVM, message: String) -> Self {
-        Self{kind: YsErrorKind::RuntimeError.to_string(), message: Some(message),
-             cause: Value::Null, stack_trace: Self::capture_stack_trace(vm)}
-    }
-
-    pub fn with_kind_message(vm: &YsVM, kind: YsErrorKind, message: String) -> Self {
-        Self{kind: kind.to_string(), message: Some(message), cause: Value::Null, stack_trace: Self::capture_stack_trace(vm)}
-    }
-
-    pub fn get_kind(&self, vm: &YsVM) -> Value {
-        Value::StringRef(vm.heap.alloc_string(self.kind.clone()))
-    }
-
-    pub fn get_message(&self, vm: &YsVM) -> Value {
-        self.message.clone().map_or(Value::Null, |msg| Value::StringRef(vm.heap.alloc_string(msg)))
-    }
-
-    pub fn get_cause(&self, _vm: &YsVM) -> Value {
-        self.cause
-    }
-
-    pub fn get_stack_trace(&self, vm: &YsVM) -> Value {
-        Value::StringRef(vm.heap.alloc_string(self.stack_trace.format()))
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedModule {
-    module: &'static Module,
-    exports: &'static UnsafeCell<HashMap<String, Value>>,
+    pub module: &'static Module,
+    pub exports: &'static UnsafeCell<HashMap<String, Value>>,
 }
 
 impl LoadedModule {
@@ -178,664 +53,6 @@ impl ModuleList {
             path_refs: HashMap::new(),
         }
     }
-}
-
-/// Stack frame information for debugging
-#[derive(Debug, Clone)]
-pub struct StackFrame {
-    pub mod_name: String,
-    pub function_name: String,
-    pub instruction_pointer: usize,
-    pub source_line: Option<u32>,
-}
-
-impl StackFrame {
-    pub fn new(
-        mod_name: String,
-        function_name: String,
-        instruction_pointer: usize,
-        source_line: Option<u32>,
-    ) -> Self {
-        StackFrame {
-            mod_name,
-            function_name,
-            instruction_pointer,
-            source_line,
-        }
-    }
-
-    pub fn format(&self) -> String {
-        if let Some(line) = self.source_line {
-            format!("  at {}:{}() [line {}]", self.mod_name, self.function_name, line)
-        } else {
-            format!(
-                "  at {}:{}() [ip: 0x{:x}]", self.mod_name,
-                self.function_name, self.instruction_pointer
-            )
-        }
-    }
-}
-
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Value {
-    Null,
-    Integer(i64),
-    Float(f64),
-    Bool(bool),
-    StringRef(usize),    // Index into Heap
-    ObjectRef(usize),    // Index into Heap
-    ArrayRef(usize),     // Index into Heap
-    ByteArrayRef(usize), // Index into Heap
-    ClosureRef(usize),   // Index into Heap (Closure object)
-    ModuleRef(usize),    // Index into vm loaded modules
-    RangeRef(usize), // Index into Heap (Range object)
-    IteratorRef(usize), // Index into Heap (Iterator object)
-    ErrorRef(usize),
-    YrRef(u64) // yr id
-}
-
-impl Value {
-
-    pub fn getInt(&self) -> Result<i64, YsError> {
-        match self {
-            Value::Integer(i) => Ok(*i),
-            Value::Bool(b) => Ok(*b as i64),
-            _ => {return Err(YsError::with_kind_message(&cur_vm(), TypeError, "Value is not an integer".to_string()));}
-        }
-    }
-
-    pub fn getFloat(&self) -> Result<f64, YsError> {
-        match self {
-            Value::Float(f) => Ok(*f),
-            Value::Integer(i) => Ok(*i as f64),
-            Value::Bool(b) => Ok(*b as i64 as f64),
-            _ => {return Err(YsError::with_kind_message(&cur_vm(), TypeError, "Value is not an float".to_string()));}
-        }
-    }
-
-    pub fn getBool(&self) -> Result<bool, YsError> {
-        match self {
-            Value::Bool(b) => Ok(*b),
-            _ => {return Err(YsError::with_kind_message(&cur_vm(), TypeError, "Value is not an bool".to_string()));}
-        }
-    }
-
-    pub fn format(&self, heap: &Heap) -> String {
-        let mut visited = HashSet::new();
-        self.format_recursive(heap, &mut visited)
-    }
-
-    fn format_recursive(&self, heap: &Heap, visited: &mut HashSet<usize>) -> String {
-        match self {
-            Value::Null => "null".to_string(),
-            Value::Integer(i) => i.to_string(),
-            Value::Float(f) => f.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::StringRef(idx) => match heap.get_string(*idx) {
-                Ok(s) => format!("\"{}\"", s),
-                Err(_) => format!("StringRef(<invalid index {}>)", idx),
-            },
-            Value::ArrayRef(idx) => match heap.get_array(*idx) {
-                Ok(array) => {
-                    let mut parts = Vec::new();
-                    for v in array {
-                        parts.push(v.format_recursive(heap, visited));
-                    }
-                    format!("[ {} ]", parts.join(", "))
-                }
-                Err(_) => format!("ArrayRef(<invalid index {}>)", idx),
-            },
-            Value::ByteArrayRef(idx) => match heap.get_byte_array(*idx) {
-                Ok(bytes) => format!("ByteArrayRef(<{} bytes>)", bytes.len()),
-                Err(_) => format!("ByteArrayRef(<invalid index {}>)", idx),
-            },
-            Value::ObjectRef(idx) => {
-                if !visited.insert(*idx) {
-                    return format!("<Ref Cycle ObjectRef({})>", idx);
-                }
-                match heap.get_object(*idx) {
-                    Ok(map) => {
-                        let mut parts = Vec::new();
-                        for (k, v) in map {
-                            let v_str = v.format_recursive(heap, visited);
-                            parts.push(format!("\"{}\": {}", k, v_str));
-                        }
-                        parts.sort(); // Deterministic output
-                        format!("{{ {} }}", parts.join(", "))
-                    }
-                    Err(_) => format!("ObjectRef(<invalid index {}>)", idx),
-                }
-            }
-            Value::ClosureRef(idx) => {
-                format!("<closure at {}>", idx)
-            }
-            Value::ModuleRef(idx) => {
-                format!("<module at {}>", idx)
-            }
-            Value::ErrorRef(idx) => {
-                format!("<error at {}>", idx)
-            }
-            Value::RangeRef(idx) => {
-                match heap.get_range(*idx) {
-                    Ok(range) => {
-                        if range.is_empty() {
-                            return "Range(EMPTY)".to_string();
-                        }
-                        let step_str = if range.step == 1 { "".to_string() } else { format!(", step: {}", range.step) };
-                        let inclusive_str = if range.inclusive { ", inclusive" } else { "" };
-                        format!("Range(first: {}, last: {}{}{})", range.first, range.last, step_str, inclusive_str)
-                    }
-                    Err(_) => format!("RangeRef(<invalid index {}>)", idx),
-                }
-            }
-            Value::IteratorRef(idx) => {
-                match heap.get_iterator(*idx) {
-                    Ok(iter) => {
-                        format!("Iterator(source: {:?}, pos: {}, keys: {:?})", iter.source, iter.pos, iter.keys)
-                    }
-                    Err(_) => format!("IteratorRef(<invalid index {}>)", idx),
-                }
-            }
-            Value::YrRef(id) => {
-               format!("Y routine(id: {})", id)
-            }
-
-        }
-    }
-}
-
-/// A canonical integer range. It yields `first, first+step, ...` for as long as
-/// the current value is inside `first..=last` (inclusive of `last`). `step` is
-/// +1 (ascending) or -1 (descending). `inclusive` records whether the range was
-/// written with `..=` (true) or `..` (false) so values can be displayed
-/// faithfully. `RangeValue::EMPTY` has no elements.
-#[derive(Debug, Clone, Copy)]
-pub struct RangeValue {
-    pub first: i64,
-    pub last: i64,
-    pub step: i64,
-    pub inclusive: bool,
-}
-
-impl RangeValue {
-    pub const EMPTY: RangeValue = RangeValue { first: 0, last: -1, step: 1, inclusive: false };
-
-    /// `start .. end` (exclusive upper bound).
-    pub fn new_exclusive(start: i64, end: i64) -> Self {
-        if start < end {
-            RangeValue { first: start, last: end - 1, step: 1, inclusive: false }
-        } else {
-            Self::EMPTY
-        }
-    }
-
-    /// `start ..= end` (inclusive upper bound).
-    pub fn new_inclusive(start: i64, end: i64) -> Self {
-        if start <= end {
-            RangeValue { first: start, last: end, step: 1, inclusive: true }
-        } else {
-            Self::EMPTY
-        }
-    }
-
-    /// Reversed copy (empty ranges stay empty).
-    pub fn reversed(&self) -> Self {
-        if self.is_empty() {
-            return Self::EMPTY;
-        }
-        RangeValue {
-            first: self.last,
-            last: self.first,
-            step: -self.step,
-            inclusive: self.inclusive,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        if self.step > 0 { self.last < self.first } else { self.last > self.first }
-    }
-
-    /// Is `pos` a value we should still yield?
-    pub fn in_range(&self, pos: i64) -> bool {
-        if self.step > 0 { pos <= self.last } else { pos >= self.last }
-    }
-}
-
-/// Runtime iterator over an iterable (array / string / range / object).
-/// The source is kept as a `Value`; `pos` is the next element index for
-/// arrays/strings/objects, or the next integer to yield for ranges.
-#[derive(Debug, Clone)]
-pub struct IteratorValue {
-    pub source: Value,
-    pub pos: i64,
-    /// Snapshot of keys when iterating an object (`for k, v in obj`).
-    pub keys: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum UpValue {
-    Open {
-        frame_index: usize,
-        slot_index: usize,
-    },
-    Closed(Value),
-}
-
-impl UpValue {
-    pub fn new(frame_index: usize, slot_index: usize) -> Self {
-        UpValue::Open {
-            frame_index,
-            slot_index,
-        }
-    }
-
-    pub fn close(&mut self, value: Value) {
-        *self = UpValue::Closed(value);
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Closure {
-    pub module_idx: usize, // Index into VM.modules
-    pub func_idx: usize,   // Index into Module.functions
-    pub upvalues: Vec<usize>,
-    pub this: Option<Value>,
-}
-
-#[derive(Debug, Clone)]
-pub enum HeapObject {
-    Free,
-    String(String),
-    Object(HashMap<String, Value>),
-    Array(Vec<Value>),
-    ByteArray(Vec<u8>),
-    Closure(Closure),
-    UpValue(UpValue),
-    Range(RangeValue),
-    Iterator(IteratorValue),
-    Error(YsError),
-}
-
-#[derive(Debug)]
-pub struct Heap {
-    lock: RwLock<()>,
-    pub objects: UnsafeCell<Vec<HeapObject>>,
-    pub free_list: UnsafeCell<Vec<usize>>,
-    pub allocations_since_gc: AtomicU64,
-}
-unsafe impl Send for Heap {}
-unsafe impl Sync for Heap {}
-
-impl Heap {
-
-    pub fn get_vm(&self) -> Arc<YsVM> {
-        cur_vm()
-    }
-
-    pub fn new() -> Self {
-        Heap {
-            lock: RwLock::new(()),
-            objects: UnsafeCell::new(Vec::new()),
-            free_list: UnsafeCell::new(Vec::new()),
-            allocations_since_gc: AtomicU64::new(0),
-        }
-    }
-
-    pub fn alloc_error(&self, error: YsError) -> usize {
-        self.alloc(HeapObject::Error(error))
-    }
-
-    pub fn alloc_upvalue(&self, s: UpValue) -> usize {
-        self.alloc(HeapObject::UpValue(s))
-    }
-
-    pub fn alloc_string(&self, s: String) -> usize {
-        self.alloc(HeapObject::String(s))
-    }
-
-    pub fn alloc_object(&self) -> usize {
-        self.alloc(HeapObject::Object(HashMap::new()))
-    }
-
-    pub fn alloc_array(&self, array: Vec<Value>) -> usize {
-        self.alloc(HeapObject::Array(array))
-    }
-
-    pub fn alloc_byte_array(&self, bytes: Vec<u8>) -> usize {
-        self.alloc(HeapObject::ByteArray(bytes))
-    }
-
-    pub fn alloc_closure(&self, closure: Closure) -> usize {
-        self.alloc(HeapObject::Closure(closure))
-    }
-
-    pub fn alloc_range(&self, range: RangeValue) -> usize {
-        self.alloc(HeapObject::Range(range))
-    }
-
-    pub fn alloc_iterator(&self, iter: IteratorValue) -> usize {
-        self.alloc(HeapObject::Iterator(iter))
-    }
-
-    fn alloc(&self, obj: HeapObject) -> usize {
-        let _lock = self.lock.write().unwrap();
-        let objects = unsafe { &mut *self.objects.get() };
-        let free_list = unsafe { &mut *self.free_list.get() };
-        self.allocations_since_gc
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(idx) = free_list.pop() {
-            objects[idx] = obj;
-            idx
-        } else {
-            let idx = objects.len();
-            objects.push(obj);
-            idx
-        }
-    }
-
-    fn get_heap_object(&self, idx: usize) -> Result<&mut HeapObject, YsError> {
-        unsafe { &mut *self.objects.get() }
-            .get_mut(idx)
-            .ok_or_else(|| YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is out of bounds", idx)))
-    }
-
-
-    pub fn get_error(&self, idx: usize) -> Result<&mut YsError, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Error(e) => Ok(e),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Error", idx))),
-        }
-    }
-
-    pub fn get_upvalue(&self, idx: usize) -> Result<&mut UpValue, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::UpValue(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an UpValue", idx))),
-        }
-    }
-
-    pub fn get_string(&self, idx: usize) -> Result<&mut String, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::String(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
-        }
-    }
-
-    pub fn get_string_mut(&mut self, idx: usize) -> Result<&mut String, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::String(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
-        }
-    }
-
-    pub fn get_object(&self, idx: usize) -> Result<&mut HashMap<String, Value>, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Object(map) => Ok(map),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Object", idx))),
-        }
-    }
-
-    pub fn get_byte_array(&self, idx: usize) -> Result<&mut Vec<u8>, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::ByteArray(bytes) => Ok(bytes),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a ByteArray", idx))),
-        }
-    }
-
-    pub fn get_array(&self, idx: usize) -> Result<&mut Vec<Value>, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Array(array) => Ok(array),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Array", idx))),
-        }
-    }
-
-    pub fn get_closure(&self, idx: usize) -> Result<&mut Closure, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Closure(closure) => Ok(closure),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a Closure", idx))),
-        }
-    }
-
-    pub fn get_range(&self, idx: usize) -> Result<&mut RangeValue, YsError> {
-         match self.get_heap_object(idx)? {
-            HeapObject::Range(closure) => Ok(closure),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not a Range", idx))),
-        }
-    }
-
-    pub fn get_iterator(&self, idx: usize) -> Result<&mut IteratorValue, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Iterator(it) => Ok(it),
-            _ => Err(YsError::with_kind_message(&self.get_vm(), IndexOutOfBounds, format!("Heap index {} is not an Iterator", idx))),
-        }
-    }
-
-}
-
-#[derive(Debug, Clone)]
-pub struct Stack {
-    pub data: Vec<Value>,
-}
-
-impl Stack {
-    pub fn new() -> Self {
-        Stack { data: Vec::new() }
-    }
-
-    pub fn push(&mut self, val: Value) {
-        self.data.push(val);
-    }
-
-    pub fn pop(&mut self) -> Result<Value, YsError> {
-        self.data.pop().ok_or_else(|| YsError::with_kind(&cur_vm(), StackUnderflow))
-    }
-
-    pub fn peek(&self) -> Result<Value, YsError> {
-        self.data
-            .last()
-            .cloned()
-            .ok_or_else(|| YsError::with_kind_message(&cur_vm(), VMError, "Stack is empty".to_string()))
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CallStack {
-    pub frames: Vec<CallFrame>,
-    pub current_exception: Option<YsError>,
-    pub pending_rethrow: Option<YsError>,
-    pub stack_trace: Vec<StackFrame>,
-}
-
-impl CallStack {
-    pub fn new() -> Self {
-        CallStack {
-            frames: Vec::new(),
-            current_exception: None,
-            pending_rethrow: None,
-            stack_trace: Vec::new(),
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    #[inline]
-    pub fn get_current_frame(&self) -> Option<&CallFrame> {
-        self.frames.last()
-    }
-
-    pub fn get_current_frame_index(&self) -> Option<usize> {
-        if self.frames.len() > 0 {
-            Some(self.frames.len() - 1)
-        } else {
-            None
-        }
-    }
-
-    pub fn get_frame_local_var(&self, frame_idx: usize, slot_idx: usize) -> Option<Value> {
-        if frame_idx >= self.frames.len() {
-            return None;
-        }
-        let frame = &self.frames[frame_idx];
-        if slot_idx >= frame.local_variables.len() {
-            return None;
-        }
-        Some(frame.local_variables[slot_idx].0)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CallFrame {
-    pub module_idx: usize,
-    pub func_index: usize,
-    module: &'static Module,
-    func: &'static Function,
-    pub ip: usize,
-    pub local_variables: Vec<(Value, i64)>,
-    pub closure: Value,
-    pub function_name: String,
-}
-
-impl CallFrame {
-    pub fn new(
-        vm: &YsVM,
-        module_idx: usize,
-        func_idx: usize,
-        ip: usize,
-        locals: Vec<Value>,
-        closure: Value,
-    ) -> Result<Self, YsError> {
-        let mut loc = Vec::with_capacity(locals.len());
-        for v in &locals {
-            loc.push((*v, -1 as i64)); // not referenced by any inner closure initially
-        }
-        let module = vm.get_module(module_idx)?;
-        let func = module.module.get_function(func_idx).ok_or_else(|| {
-            YsError::with_kind_message(&cur_vm(), VMError, format!("Function not found, index: {}, module: {}", func_idx, module.module.name))
-        })?;
-        Ok(CallFrame {
-            module_idx: module_idx,
-            func_index: func_idx,
-            module: &module.module,
-            func: func,
-            ip: ip,
-            local_variables: loc,
-            closure: closure,
-            function_name: func.name.clone(),
-        })
-    }
-
-    pub fn close_upvalues(&self, heap: &Heap) {
-        self.local_variables.iter().filter(|(v, i)| *i >= 0)
-            .map(|(v, i)| (v, heap.get_upvalue(*i as usize)))
-            .filter(|(_, u)| u.is_ok())
-            .for_each(|(v, r)|r.unwrap().close(*v));
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum YrState {
-    RUNNABLE,
-    RUNNING,
-    WAITING,
-    STOPPED,
-}
-
-#[derive(Debug, Clone)]
-pub struct YrExecState {
-    state: YrState,
-    stack: Stack,
-    call_stack: CallStack,
-    ret_value: Option<Value>,
-    error: Option<YsError>, // unhandled error
-
-    exec_thread_id: i64, // -1 means any thread can execute this
-    watchers: Vec<Arc<YsRoutine>>,
-}
-
-impl YrExecState {
-    pub fn new() -> Self {
-        Self {
-            state: RUNNABLE,
-            stack: Stack::new(),
-            call_stack: CallStack::new(),
-            ret_value: None,
-            error: None,
-            // stack_trace: Vec::new(),
-            exec_thread_id: -1,
-            watchers: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct YsRoutine {
-    pub id: u64,
-    pub vm: Arc<YsVM>,
-    closure: Value,
-    args: Vec<Value>,
-
-    lock: Mutex<()>, // protect exec_state
-    exec_state: UnsafeCell<YrExecState>,
-}
-
-unsafe impl Sync for YsRoutine {}
-
-impl YsRoutine {
-    fn new(vm: Arc<YsVM>, id: u64, closure: Value, args: Vec<Value>) -> Self {
-        Self {
-            id: id,
-            vm: vm.clone(),
-            closure: closure,
-            args,
-            lock: Mutex::new(()),
-            exec_state: UnsafeCell::new(YrExecState::new()),
-        }
-    }
-
-    pub fn lock(&self) -> MutexGuard<'_, ()> {
-        self.lock.lock().unwrap()
-    }
-
-    pub fn unlock(&self, lock: MutexGuard<()>) {
-        drop(lock);
-    }
-
-    pub fn state(&self) -> &mut YrExecState {
-        unsafe { &mut *self.exec_state.get() }
-    }
-
-    pub fn add_watcher(&self, w: Arc<YsRoutine>) {
-        let s = self.state();
-        s.watchers.push(w);
-    }
-
-    pub fn wake_up(self: &Arc<Self>) {
-        {
-            let _lock = self.lock();
-            assert!(self.state().state == WAITING);
-        }
-        self.vm.runq.enqueue(self.clone());
-    }
-
-    /// lock() was held when entering
-    pub fn exit(self: &Arc<Self>) {
-        let s = self.state();
-        s.watchers.iter().for_each(|w| w.wake_up());
-        s.watchers.clear();
-    }
-
 }
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -988,7 +205,7 @@ enum StepResult {
 
 impl YsVM {
     pub fn new(config: YsVMConfig) -> Arc<YsVM> {
-        let mut vm = Arc::new(YsVM {
+        let vm = Arc::new(YsVM {
             _lock: Mutex::new(()),
             heap: Heap::new(),
             modules: RwLock::new(ModuleList::new()),
@@ -1018,7 +235,7 @@ impl YsVM {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let r = Arc::new(YsRoutine::new(self.clone(), id, closure, args.clone()));
+        let r = Arc::new(YsRoutine::new(id, closure, args.clone()));
         let c = self.get_closure(closure)?;
 
         // close upvalues of the closure
@@ -1065,7 +282,7 @@ impl YsVM {
         if module.ex_module.is_none() {
             let f = module
                 .load_function("__init__@0")
-                .ok_or_else(|| YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, format!("Module init function not found: {}", &module.name)))?;
+                .ok_or_else(|| YsError::with_kind_message( YsErrorKind::RuntimeError, format!("Module init function not found: {}", &module.name)))?;
             let r = self.call_func(module_idx, f.0, Vec::new())?;
             match r {
                 CallResult::Return(ret) => {ret_value = ret;}
@@ -1117,7 +334,7 @@ impl YsVM {
         if let Some(e) = err {
             return Err(e);
         } else {
-            return Err(YsError::with_kind_message(self, VMError, "No module loader".to_string()));
+            return Err(YsError::with_kind_message(VMError, "No module loader".to_string()));
         }
     } 
 
@@ -1304,7 +521,7 @@ impl YsVM {
         let idx = match c {
             ClosureRef(i) => i,
             _ => {
-                return Err(YsError::with_kind_message(self, RuntimeError, "Invalid closure reference".to_string()));
+                return Err(YsError::with_kind_message(RuntimeError, "Invalid closure reference".to_string()));
             }
         };
         return self.heap.get_closure(idx);
@@ -1361,42 +578,7 @@ impl YsVM {
         );
     }
 
-    fn capture_stack_trace(&self, stack_trace: &mut Vec<StackFrame>, call_stack: &CallStack) {
-        stack_trace.clear();
-        for frame in &call_stack.frames {
-            let source_line = self.lookup_source_line(frame.module_idx, frame.func_index, frame.ip);
-            stack_trace.push(StackFrame::new(
-                frame.module.name.clone(),
-                frame.function_name.clone(),
-                frame.ip,
-                source_line,
-            ));
-        }
-    }
-
-    /// Look up the source line for a given IP in a function's line table.
-    /// Returns the line whose offset is the greatest <= ip, or None if the
-    /// table is empty or ip is before the first entry.
-    fn lookup_source_line(&self, module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
-        let func = self
-            .get_module(module_idx)
-            .unwrap()
-            .module
-            .get_function(func_idx)?;
-        let ip = ip as u32;
-        // line_table is sorted by offset; find the last entry with offset <= ip.
-        let mut best: Option<u32> = None;
-        for entry in &func.line_table {
-            if entry.offset <= ip {
-                best = Some(entry.line);
-            } else {
-                break;
-            }
-        }
-        best
-    }
-
-        // advances the ys routine until either it returns/yields or it's time to reschedule
+    // advances the ys routine until either it returns/yields or it's time to reschedule
     pub fn run_yroutine(
         self: &Arc<Self>,
         yr: Arc<YsRoutine>,
@@ -1511,12 +693,12 @@ impl YsVM {
         false
     }
 
-    fn get_module(&self, idx: usize) -> Result<LoadedModule, YsError> {
+    pub fn get_module(&self, idx: usize) -> Result<LoadedModule, YsError> {
         let mlist = &*self.modules.read().unwrap();
         let m = *mlist
             .modules
             .get(idx)
-            .ok_or_else(|| YsError::with_kind_message(&cur_vm(), VMError, format!("Module not found, idx: {}", idx)))?;
+            .ok_or_else(|| YsError::with_kind_message(VMError, format!("Module not found, idx: {}", idx)))?;
         Ok(m)
     }
 
@@ -1532,7 +714,7 @@ impl YsVM {
 
     fn fetch_next_u32(frame: &mut CallFrame, func: &Function) -> Result<u32, YsError> {
         if frame.ip + 4 > func.instructions.len() {
-            return Err(YsError::with_kind_message(&cur_vm(), VMError, "Unexpected EOF reading u32 operand".to_string()));
+            return Err(YsError::with_kind_message(VMError, "Unexpected EOF reading u32 operand".to_string()));
         }
         let bytes = &func.instructions[frame.ip..frame.ip + 4];
         frame.ip += 4;
@@ -1557,10 +739,10 @@ impl YsVM {
             callee_mod = m.0.module;
             callee_func = callee_mod
                 .load_function(&func.name)
-                .ok_or_else(|| YsError::with_kind_message(&cur_vm(), RuntimeError, format!("No builtin function found: {}", &func.name)))?
+                .ok_or_else(|| YsError::with_kind_message(RuntimeError, format!("No builtin function found: {}", &func.name)))?
                 .1;
             if callee_mod.ex_module.is_none() {
-                return Err(YsError::with_kind_message(self, VMError, format!("No interpreter for native function: {}", func.name.as_str())));
+                return Err(YsError::with_kind_message(VMError, format!("No interpreter for native function: {}", func.name.as_str())));
             }
         }
         if let Some(m) = callee_mod.ex_module {
@@ -1624,7 +806,7 @@ impl YsVM {
                 let const_idx = Self::fetch_next_u32(frame, func)? as usize;
                 let constant = module
                     .get_constant(const_idx)
-                    .ok_or_else(|| YsError::with_kind_message(&cur_vm(), VMError, format!("Invalid constant index {}", const_idx)))?;
+                    .ok_or_else(|| YsError::with_kind_message(VMError, format!("Invalid constant index {}", const_idx)))?;
                 match constant {
                     Constant::Null => stack.push(Value::Null),
                     Constant::Integer(i) => stack.push(Value::Integer(*i)),
@@ -1680,7 +862,7 @@ impl YsVM {
             OpCode::LOAD => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
                 if idx >= frame.local_variables.len() {
-                    return Err(YsError::with_kind_message(&cur_vm(), VMError, format!("Local variable index {} out of bounds", idx)));
+                    return Err(YsError::with_kind_message(VMError, format!("Local variable index {} out of bounds", idx)));
                 }
                 stack.push(frame.local_variables[idx].0);
             }
@@ -1726,7 +908,7 @@ impl YsVM {
                             let new_idx = self.heap.alloc_string(new_s);
                             stack.push(Value::StringRef(new_idx));
                         }
-                        _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for ADD: {:?} and {:?}", a, b))),
+                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for ADD: {:?} and {:?}", a, b))),
                     },
                 }
             }
@@ -1749,7 +931,7 @@ impl YsVM {
                         (Value::Bool(x), Value::Float(y)) => {
                             stack.push(Value::Float(if *x { 1.0 } else { 0.0 } - y))
                         }
-                        _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for SUB: {:?} and {:?}", a, b))),
+                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for SUB: {:?} and {:?}", a, b))),
                     },
                 }
             }
@@ -1772,7 +954,7 @@ impl YsVM {
                         (Value::Bool(x), Value::Float(y)) => {
                             stack.push(Value::Float(if *x { 1.0 } else { 0.0 } * y))
                         }
-                        _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for MUL: {:?} and {:?}", a, b))),
+                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for MUL: {:?} and {:?}", a, b))),
                     },
                 }
             }
@@ -1782,7 +964,7 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => {
                         if y == 0 {
-                            return Err(YsError::with_kind_message(&cur_vm(), DivisionByZero, "Division by zero".to_string()));
+                            return Err(YsError::with_kind_message(DivisionByZero, "Division by zero".to_string()));
                         }
                         stack.push(Value::Integer(x / y));
                     }
@@ -1807,7 +989,7 @@ impl YsVM {
                         (Value::Bool(x), Value::Float(y)) => {
                             stack.push(Value::Float(if *x { 1.0 } else { 0.0 } / y));
                         }
-                        _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for DIV: {:?} and {:?}", a, b))),
+                        _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid types for DIV: {:?} and {:?}", a, b))),
                     },
                 }
             }
@@ -1817,7 +999,7 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => {
                         if y == 0 {
-                            return Err(YsError::with_kind_message(&cur_vm(), DivisionByZero, "Modulo by zero".to_string()));
+                            return Err(YsError::with_kind_message(DivisionByZero, "Modulo by zero".to_string()));
                         }
                         stack.push(Value::Integer(x % y));
                     }
@@ -1831,7 +1013,7 @@ impl YsVM {
                         (Value::Float(x), Value::Integer(y)) => {
                             stack.push(Value::Float(x % *y as f64));
                         }
-                        _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for MOD: {:?} and {:?}", a, b))),
+                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for MOD: {:?} and {:?}", a, b))),
                     },
                 }
             }
@@ -1890,7 +1072,7 @@ impl YsVM {
                         }
                         Value::Integer(i) => (module_idx, i as usize, None),
                         _ => {
-                            return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("CALL target must be closure or function index, got {:?}", closure_val)));
+                            return Err(YsError::with_kind_message( RuntimeError, format!("CALL target must be closure or function index, got {:?}", closure_val)));
                         }
                     };
 
@@ -1919,7 +1101,7 @@ impl YsVM {
                     Value::YrRef(i) => {
                         let cur = cur_yr().unwrap();
                         if i == cur_yr().unwrap().id {
-                            return Err(YsError::with_kind_message(self, VMError, "A Y routine cannot wait on itself".to_owned()));
+                            return Err(YsError::with_kind_message(VMError, "A Y routine cannot wait on itself".to_owned()));
                         }
                         let r = self.ys_routines.do_read(|m| {
                             let r = m.get(&i);
@@ -1951,7 +1133,7 @@ impl YsVM {
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message(self, VMError, "Not an awaitable".to_owned()));
+                        return Err(YsError::with_kind_message(VMError, "Not an awaitable".to_owned()));
                     }
                 }
             }
@@ -1973,7 +1155,7 @@ impl YsVM {
                 let key = match key_val {
                     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("GET_ATTR attribute name must be a string, got {:?}", key_val)));
+                        return Err(YsError::with_kind_message( TypeError, format!("GET_ATTR attribute name must be a string, got {:?}", key_val)));
                     }
                 };
                 let obj_val = stack.pop()?;
@@ -1990,13 +1172,13 @@ impl YsVM {
                         match func {
                             Some(f) => stack.push(*f),
                             None => {
-                                return Err(YsError::with_kind_message(&cur_vm(), TypeError, 
+                                return Err(YsError::with_kind_message( TypeError, 
                                 format!("Module {:?} does not export {:?}", &callee_mod.module.name, &key)));
                             }
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("GET_ATTR target must be an object or module, got {:?}", obj_val)));
+                        return Err(YsError::with_kind_message( TypeError, format!("GET_ATTR target must be an object or module, got {:?}", obj_val)));
                     }
                 }
             }
@@ -2006,14 +1188,14 @@ impl YsVM {
                 let key = match key_val {
                     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("SET_ATTR attribute name must be a string, got {:?}", key_val)));
+                        return Err(YsError::with_kind_message( TypeError, format!("SET_ATTR attribute name must be a string, got {:?}", key_val)));
                     }
                 };
                 let obj_val = stack.pop()?;
                 let obj_idx = match obj_val {
                     Value::ObjectRef(idx) => idx,
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("SET_ATTR target must be an object, got {:?}", obj_val)));
+                        return Err(YsError::with_kind_message( TypeError, format!("SET_ATTR target must be an object, got {:?}", obj_val)));
                     }
                 };
                 let obj_map = self.heap.get_object(obj_idx)?;
@@ -2025,7 +1207,7 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x & y)),
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for bitwise AND: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise AND: {:?} and {:?}", a, b)));
                     }
                 }
             }
@@ -2034,7 +1216,7 @@ impl YsVM {
                 let a = stack.pop()?;
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x | y)),
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for bitwise OR: {:?} and {:?}", a, b))),
+                    _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise OR: {:?} and {:?}", a, b))),
                 }
             }
             OpCode::XOR => {
@@ -2043,7 +1225,7 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x ^ y)),
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for bitwise XOR: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise XOR: {:?} and {:?}", a, b)));
                     }
                 }
             }
@@ -2051,7 +1233,7 @@ impl YsVM {
                 let a = stack.pop()?;
                 match Self::as_int(&a) {
                     Some(x) => stack.push(Value::Integer(!x)),
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid type for bitwise NOT: {:?}", a))),
+                    _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid type for bitwise NOT: {:?}", a))),
                 }
             }
             OpCode::SHL => {
@@ -2060,7 +1242,7 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x << y)),
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for bitwise SHL: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise SHL: {:?} and {:?}", a, b)));
                     }
                 }
             }
@@ -2070,7 +1252,7 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x >> y)),
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b)));
                     }
                 }
             }
@@ -2084,22 +1266,22 @@ impl YsVM {
                         let res = if y < 0 || y >= 64 { 0 } else { (x as u64) >> y };
                         stack.push(Value::Integer(res as i64));
                     }
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b))),
+                    _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b))),
                 }
             }
             OpCode::RANGE => {
                 let end = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message(&cur_vm(), TypeError, format!("Range bounds must be integers, got end: {:?}", stack.peek().ok())))?;
+                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got end: {:?}", stack.peek().ok())))?;
                 let start = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message(&cur_vm(), TypeError, format!("Range bounds must be integers, got non-integer start")))?;
+                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got non-integer start")))?;
                 let idx = self.heap.alloc_range(RangeValue::new_exclusive(start, end));
                 stack.push(Value::RangeRef(idx));
             }
             OpCode::RANGE_INC => {
                 let end = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message(&cur_vm(), TypeError, format!("Range bounds must be integers, got non-integer end")))?;
+                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got non-integer end")))?;
                 let start = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message(&cur_vm(), TypeError, format!("Range bounds must be integers, got non-integer start")))?;
+                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got non-integer start")))?;
                 let idx = self.heap.alloc_range(RangeValue::new_inclusive(start, end));
                 stack.push(Value::RangeRef(idx));
             }
@@ -2118,7 +1300,7 @@ impl YsVM {
                         let new_idx = self.heap.alloc_array(rev);
                         stack.push(Value::ArrayRef(new_idx));
                     }
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("'.rev()' requires a range or an array, got {:?}", val))),
+                    _ => return Err(YsError::with_kind_message( TypeError, format!("'.rev()' requires a range or an array, got {:?}", val))),
                 }
             }
             OpCode::ITER_NEW => {
@@ -2136,7 +1318,7 @@ impl YsVM {
                 // Validate iterable type up-front.
                 match val {
                     Value::ArrayRef(_) | Value::StringRef(_) | Value::RangeRef(_) | Value::ObjectRef(_) => {}
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("Cannot iterate over {:?}: not an array, string, range, or object", val))),
+                    _ => return Err(YsError::with_kind_message( TypeError, format!("Cannot iterate over {:?}: not an array, string, range, or object", val))),
                 }
                 // Ranges advance from their `first` value; everything else from 0.
                 let pos = match val {
@@ -2151,7 +1333,7 @@ impl YsVM {
                 let it = stack.pop()?;
                 let it_idx = match it {
                     Value::IteratorRef(idx) => idx,
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), TypeError, format!("ITER_NEXT requires an iterator, got {:?}", it))),
+                    _ => return Err(YsError::with_kind_message( TypeError, format!("ITER_NEXT requires an iterator, got {:?}", it))),
                 };
                 // Snapshot the iterator state so we never hold both an
                 // immutable and a mutable borrow of `heap`.
@@ -2215,24 +1397,24 @@ impl YsVM {
                     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
                     _ => format!("{:?}", msg_val),
                 };
-                return Err(YsError::with_kind_message(&cur_vm(), CustomError("CUSTOM ERROR".to_string()), msg));
+                return Err(YsError::with_kind_message( CustomError("CUSTOM ERROR".to_string()), msg));
             }
             OpCode::CLOSURE => {
                 let func_const_idx = Self::fetch_next_u32(frame, func)? as usize;
                 let callee_func_idx = match module.constants.get(func_const_idx) {
                     Some(Constant::Function(idx)) => *idx as usize,
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("CLOSURE target constant {} is not a function", func_const_idx)));
+                        return Err(YsError::with_kind_message( RuntimeError, format!("CLOSURE target constant {} is not a function", func_const_idx)));
                     }
                 };
 
                 // Closures over native functions are not supported
                 let callee_func = module
                     .functions
-                    .get(callee_func_idx).ok_or(YsError::with_kind_message(&self, RuntimeError,
+                    .get(callee_func_idx).ok_or(YsError::with_kind_message(RuntimeError,
                         format!("Couldn't find function in module '{}', index: '{}'", module.name.as_str(), callee_func_idx)))?;
                 if callee_func.is_native() {
-                    return Err(YsError::with_kind_message(&self, RuntimeError,
+                    return Err(YsError::with_kind_message(RuntimeError,
                         format!("Cannot create closure over native function '{}'", func.name.as_str())));
                 }
 
@@ -2335,7 +1517,7 @@ impl YsVM {
                     .get(module_path_idx)
                 {
                     Some(Constant::String(s)) => s.clone(),
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, "LOAD_MODULE arg must be a string constant".to_string())),
+                    _ => return Err(YsError::with_kind_message( RuntimeError, "LOAD_MODULE arg must be a string constant".to_string())),
                 };
                 let m = self.load_module(&module_path)?;
                 stack.push(Value::ModuleRef(m.1));
@@ -2347,7 +1529,7 @@ impl YsVM {
                         let len = self.heap.get_array(idx)?.len() as i64;
                         stack.push(Value::Integer(len));
                     }
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_LEN target must be an array, got {:?}", arr))),
+                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_LEN target must be an array, got {:?}", arr))),
                 }
             }
             OpCode::ARRAY_GET => {
@@ -2362,7 +1544,7 @@ impl YsVM {
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_GET index must be integer, got {:?}", index_val)));
+                        return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_GET index must be integer, got {:?}", index_val)));
                     }
                 };
                 let arr = stack.pop()?;
@@ -2370,11 +1552,11 @@ impl YsVM {
                     Value::ArrayRef(idx) => {
                         let array = self.heap.get_array(idx)?;
                         if index >= array.len() {
-                            return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_GET index {} out of bounds (len {})", index, array.len())));
+                            return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_GET index {} out of bounds (len {})", index, array.len())));
                         }
                         stack.push(array[index]);
                     }
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_GET target must be an array, got {:?}", arr))),
+                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_GET target must be an array, got {:?}", arr))),
                 }
             }
             OpCode::ARRAY_PUSH => {
@@ -2385,7 +1567,7 @@ impl YsVM {
                         self.heap.get_array(idx)?.push(value);
                         stack.push(Value::ArrayRef(idx));
                     }
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_PUSH target must be an array, got {:?}", arr))),
+                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_PUSH target must be an array, got {:?}", arr))),
                 }
             }
             OpCode::ARRAY_SET => {
@@ -2401,7 +1583,7 @@ impl YsVM {
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_SET index must be integer, got {:?}", index_val)));
+                        return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_SET index must be integer, got {:?}", index_val)));
                     }
                 };
                 let arr = stack.pop()?;
@@ -2409,11 +1591,11 @@ impl YsVM {
                     Value::ArrayRef(idx) => {
                         let array = self.heap.get_array(idx)?;
                         if index >= array.len() {
-                            return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_SET index {} out of bounds (len {})", index, array.len())));
+                            return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_SET index {} out of bounds (len {})", index, array.len())));
                         }
                         array[index] = value;
                     }
-                    _ => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("ARRAY_SET target must be an array, got {:?}", arr))),
+                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_SET target must be an array, got {:?}", arr))),
                 }
             }
             OpCode::TOSTR => {
@@ -2424,7 +1606,7 @@ impl YsVM {
                     Value::Float(f) => f.to_string(),
                     Value::Bool(b) => b.to_string(),
                     Value::Null => "null".to_string(),
-                    other => return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("TOSTR target must be a string, got {:?}", other))),
+                    other => return Err(YsError::with_kind_message( RuntimeError, format!("TOSTR target must be a string, got {:?}", other))),
                 };
                 let idx = self.heap.alloc_string(s);
                 stack.push(Value::StringRef(idx));
@@ -2450,7 +1632,7 @@ impl YsVM {
                         stack.push(Value::ArrayRef(arr_idx));
                     }
                     _ => {
-                        return Err(YsError::with_kind_message(&cur_vm(), RuntimeError, format!("OBJECT_KEYS target must be an object, got {:?}", obj)));
+                        return Err(YsError::with_kind_message( RuntimeError, format!("OBJECT_KEYS target must be an object, got {:?}", obj)));
                     }
                 }
             }
@@ -2500,7 +1682,7 @@ impl YsVM {
             (Value::Bool(x), Value::Bool(y)) => Ok(!x && *y), // false < true
             (Value::Bool(x), Value::Integer(y)) => Ok(if *x { 1 } else { 0 } < *y),
             (Value::Integer(x), Value::Bool(y)) => Ok(*x < if *y { 1 } else { 0 }),
-            _ => Err(YsError::with_kind_message(self, TypeError, format!("Invalid comparison between {:?} and {:?}", a, b))),
+            _ => Err(YsError::with_kind_message(TypeError, format!("Invalid comparison between {:?} and {:?}", a, b))),
         }
     }
 }

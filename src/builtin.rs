@@ -2,7 +2,9 @@ use std::{collections::HashMap, sync::{Arc, LazyLock}};
 
 use ys_macros::native_module;
 
-use crate::{module::*, native::NATIVE_MODULE_INTERPRETER, vm::{HeapObject, Value, YsError, YsErrorKind::IllegalArgument, YsVM}};
+use crate::{error::{YsError, YsErrorKind::IllegalArgument}, 
+    module::*, native::NATIVE_MODULE_INTERPRETER, 
+    rt::{HeapObject, Value}, vm::YsVM};
 
 struct Builtin;
 
@@ -89,9 +91,9 @@ impl Builtin {
         if args.len() < 1 {
             b = Vec::new();
         } else {
-            let n = args[0].getInt()?;
+            let n = args[0].get_int()?;
             if n <= 0 {
-                return Err(YsError::with_kind_message(&vm, IllegalArgument, "ByteArray(len): len must be > 0".to_string()));
+                return Err(YsError::with_kind_message(IllegalArgument, "ByteArray(len): len must be > 0".to_string()));
             }
             b = Vec::with_capacity(n as usize);
         }

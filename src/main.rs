@@ -2,6 +2,10 @@ mod lexer;
 mod parser;
 mod codegen;
 mod compiler;
+mod rt;
+mod error;
+mod heap;
+mod yr;
 mod vm;
 mod assembler;
 mod module;
@@ -13,9 +17,6 @@ mod opcodes;
 mod utility;
 mod event;
 
-
-
-use std::sync::Arc;
 use std::fs;
 use std::path::PathBuf;
 use std::process;

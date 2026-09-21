@@ -1,5 +1,4 @@
 
-use std::fs::create_dir_all;
 use std::path::Path;
 
 use crate::lexer::{Lexer};
@@ -72,7 +71,7 @@ pub fn compile_file(path: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::opcodes::OpCode;
+    use crate::{error::{YsError, YsErrorKind}, opcodes::OpCode, vm::{YsVM, YsVMConfig}};
     use std::io::Read;
 
 use super::*;
@@ -107,25 +106,23 @@ use super::*;
         fn load_module(
             &self,
             bc: &mut dyn Read,
-        ) -> Result<crate::module::Module, crate::vm::YsError> {
+        ) -> Result<crate::module::Module, YsError> {
             let mut buf = Vec::new();
             bc.read_to_end(&mut buf)
-                .map_err(|e| crate::vm::YsError::with_message(&crate::vm::cur_vm(), e.to_string()))?;
+                .map_err(|e| YsError::with_message(e.to_string()))?;
             crate::module::Module::from_bytes(&buf).map_err(|e| {
-                crate::vm::YsError::with_kind_message(
-                    &crate::vm::cur_vm(),
-                    crate::vm::YsErrorKind::RuntimeError,
+                YsError::with_kind_message(
+                    YsErrorKind::RuntimeError,
                     format!("Invalid module bytecode: {}", e),
                 )
             })
         }
 
-        fn resolve(&self, path: &str) -> Result<Box<dyn Read>, crate::vm::YsError> {
+        fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError> {
             match self.modules.iter().find(|(name, _)| name == path) {
                 Some((_, bytes)) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
-                None => Err(crate::vm::YsError::with_kind_message(
-                    &crate::vm::cur_vm(),
-                    crate::vm::YsErrorKind::RuntimeError,
+                None => Err(YsError::with_kind_message(
+                    YsErrorKind::RuntimeError,
                     format!("TestModuleLoader: unknown module '{}'", path),
                 )),
             }
@@ -148,7 +145,7 @@ use super::*;
     ) -> Result<i64, String> {
         let bytecode = compile_to_bytes("main", source)?;
 
-        let mut vm = crate::vm::YsVM::new(crate::vm::YsVMConfig::new(false));
+        let mut vm = YsVM::new(YsVMConfig::new(false));
         if !modules.is_empty() {
             let loader: &'static TestModuleLoader =
                 Box::leak(Box::new(TestModuleLoader::new(modules)));

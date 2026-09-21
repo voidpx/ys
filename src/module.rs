@@ -1,6 +1,8 @@
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
-use crate::vm::{Value, YsError, YsVM};
+use crate::error::YsError;
+use crate::rt::Value;
+use crate::vm::{YsVM};
 use crate::utility::Monitored;
 
 /// Function not implemented in YS, e.g. native

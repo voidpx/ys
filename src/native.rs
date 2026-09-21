@@ -1,7 +1,8 @@
 use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}};
 
-use crate::{mloader::ModuleLoader, module::{CallResult, Constant, ExModule, ExceptionTable, FUNC_NATIVE,
-     Function, Module, ModuleInterpreter}, vm::{Value, YsError, YsErrorKind, YsVM, cur_vm}};
+use crate::{error::{YsError, YsErrorKind::RuntimeError}, mloader::ModuleLoader,
+    module::{CallResult, Constant, ExModule, ExceptionTable, FUNC_NATIVE,
+    Function, Module, ModuleInterpreter}, rt::Value, vm::YsVM};
 
 #[derive(Debug, Copy, Clone)]
 pub struct NativeModuleInterpreter {
@@ -17,7 +18,7 @@ impl ModuleInterpreter for NativeModuleInterpreter {
             return it.call(vm, module, func, args);
         }
         let func = m.func_table.get(name).ok_or_else(||
-             YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, format!("Function not found: {}", name)))?;
+             YsError::with_kind_message(RuntimeError, format!("Function not found: {}", name)))?;
         func(vm, args)
     }
 }
@@ -41,17 +42,17 @@ impl ModuleLoader for NativeModuleLoader {
     }
 
     fn load_module(&self, _: &mut dyn std::io::prelude::Read) -> Result<Module, YsError> {
-        Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "builtin module doesn't support explicit loading, call resolve_load() instead".to_string()))
+        Err(YsError::with_kind_message(RuntimeError, "builtin module doesn't support explicit loading, call resolve_load() instead".to_string()))
     }
 
     fn resolve(&self, _: &str) -> Result<Box<dyn std::io::prelude::Read>, YsError> {
-        Err(YsError::with_kind_message(&cur_vm(), YsErrorKind::RuntimeError, "builtin module doesn't support explicit resolving, call resolve_load() instead".to_string()))
+        Err(YsError::with_kind_message(RuntimeError, "builtin module doesn't support explicit resolving, call resolve_load() instead".to_string()))
     }
     
     fn resolve_load(&self, path: &str) -> Result<Module, YsError> {
         let l = NATIVE_MODULES.lock().unwrap();
-        let em = l.get(path).ok_or_else(|| YsError::with_kind_message(&cur_vm(), 
-            YsErrorKind::RuntimeError, format!("Couldn't load module: {}", path)))?;
+        let em = l.get(path).ok_or_else(|| YsError::with_kind_message(
+            RuntimeError, format!("Couldn't load module: {}", path)))?;
         let mut m = Module::new(self.name().to_string(), 0 as u16);
         let mut i = 0u32;
         for f in em.func_table.iter() {

@@ -1,5 +1,4 @@
 use std::sync::{Condvar, Mutex};
-use libc;
 
 #[derive(Debug)]
 pub struct Monitored<T> {

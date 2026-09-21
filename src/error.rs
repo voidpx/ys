@@ -1,0 +1,183 @@
+use std::{cell::Cell, ops::Deref};
+
+use crate::{rt::{CallStack, StackFrame, StackTrace, Value}, vm::{cur_vm, cur_yr}};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YsErrorKind {
+    CompileError,
+    RuntimeError,
+    VMError,
+    TypeError,
+    ReferenceError,
+    DivisionByZero,
+    StackUnderflow,
+    IndexOutOfBounds,
+    IllegalArgument,
+    NullPointer,
+    CustomError(String),
+}
+
+impl From<&str> for YsErrorKind {
+    fn from(value: &str) -> Self {
+        match value {
+            "CompileError" => Self::CompileError,
+            "RuntimeError" => Self::RuntimeError,
+            "VMError" => Self::VMError,
+            "TypeError" => Self::TypeError,
+            "ReferenceError" => Self::ReferenceError,
+            "DivisionByZero" => Self::DivisionByZero,
+            "StackUnderflow" => Self::StackUnderflow,
+            "IndexOutOfBounds" => Self::IndexOutOfBounds,
+            "IllegalArgument" => Self::IllegalArgument,
+            "NullPointer" => Self::NullPointer,
+            _ => Self::CustomError(value.to_string())
+        }
+    }
+}
+
+impl Deref for YsErrorKind {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::CompileError => "CompileError",
+            Self::RuntimeError => "RuntimeError",
+            Self::VMError => "VMError",
+            Self::TypeError => "TypeError",
+            Self::ReferenceError => "ReferenceError",
+            Self::DivisionByZero => "DivisionByZero",
+            Self::StackUnderflow => "StackUnderflow",
+            Self::IndexOutOfBounds => "IndexOutOfBounds",
+            Self::IllegalArgument => "IllegalArgument",
+            Self::NullPointer => "NullPointer",
+            Self::CustomError(s) => s.as_str()
+        
+        }
+    }
+}
+
+impl ToString for YsErrorKind {
+    fn to_string(&self) -> String {
+        (**self).to_owned()
+    }
+}
+
+/// Ys runtime error
+#[derive(Debug, Clone)]
+pub struct YsError {
+    pub kind: String,
+    pub kind_value: Cell<Option<Value>>,
+    pub message: Option<String>,
+    pub message_value: Cell<Option<Value>>,
+    pub cause: Value, // cause YsError
+    pub stack_trace: StackTrace,
+    pub stack_trace_value: Cell<Option<Value>>,
+}
+
+impl YsError {
+
+    /// Look up the source line for a given IP in a function's line table.
+    /// Returns the line whose offset is the greatest <= ip, or None if the
+    /// table is empty or ip is before the first entry.
+    fn lookup_source_line(module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
+        let func = cur_vm()
+            .get_module(module_idx)
+            .unwrap()
+            .module
+            .get_function(func_idx)?;
+        let ip = ip as u32;
+        // line_table is sorted by offset; find the last entry with offset <= ip.
+        let mut best: Option<u32> = None;
+        for entry in &func.line_table {
+            if entry.offset <= ip {
+                best = Some(entry.line);
+            } else {
+                break;
+            }
+        }
+        best
+    }
+    fn capture_stack_trace0(stack_trace: &mut Vec<StackFrame>, call_stack: &CallStack) {
+        stack_trace.clear();
+        for frame in &call_stack.frames {
+            // TODO: only lookup source lines when needed
+            let source_line = Self::lookup_source_line(frame.module_idx, frame.func_index, frame.ip);
+            stack_trace.push(StackFrame::new(
+                frame.module.name.clone(),
+                frame.function_name.clone(),
+                frame.ip,
+                source_line,
+            ));
+        }
+    }
+
+    fn capture_stack_trace() -> StackTrace {
+       let mut st = Vec::new();
+        if let Some(ref cur_yr) = cur_yr() {
+            Self::capture_stack_trace0(&mut st, &cur_yr.state().call_stack);
+        }
+        StackTrace::new(st) 
+    }
+
+    pub fn with_kind(kind: YsErrorKind) -> Self {
+        Self{kind: kind.to_string(), 
+            message:None, 
+            cause: Value::Null, 
+            stack_trace: Self::capture_stack_trace(),
+            kind_value: Cell::new(None),
+            message_value: Cell::new(None),
+            stack_trace_value: Cell::new(None),
+        }
+    }
+
+    pub fn with_message(message: String) -> Self {
+        Self{kind: YsErrorKind::RuntimeError.to_string(), 
+            message: Some(message),
+            cause: Value::Null, 
+            stack_trace: Self::capture_stack_trace(),
+            kind_value: Cell::new(None),
+            message_value: Cell::new(None),
+            stack_trace_value: Cell::new(None),
+        }
+    }
+
+    pub fn with_kind_message(kind: YsErrorKind, message: String) -> Self {
+        Self{kind: kind.to_string(), 
+            message: Some(message), 
+            cause: Value::Null, 
+            stack_trace: 
+            Self::capture_stack_trace(),
+            kind_value: Cell::new(None),
+            message_value: Cell::new(None),
+            stack_trace_value: Cell::new(None),
+        }
+    }
+
+    pub fn get_kind(&self) -> Value {
+        if self.kind_value.get().is_none() {
+            self.kind_value.set(Some(Value::StringRef(cur_vm().heap.alloc_string(self.kind.clone()))));
+        }
+        self.kind_value.get().unwrap()
+    }
+
+    pub fn get_message(&self) -> Value {
+        if self.message_value.get().is_none() {
+            self.message_value.set(Some(self.message.clone().map_or(Value::Null, 
+                |msg| Value::StringRef(cur_vm().heap.alloc_string(msg)))));
+        }
+        self.message_value.get().unwrap()
+        
+    }
+
+    pub fn get_cause(&self) -> Value {
+        self.cause
+    }
+
+    pub fn get_stack_trace(&self) -> Value {
+        if self.stack_trace_value.get().is_none() {
+            self.stack_trace_value.set(Some(Value::StringRef(cur_vm().heap.alloc_string(self.stack_trace.format()))));
+        }
+        self.stack_trace_value.get().unwrap()
+        
+    }
+}
