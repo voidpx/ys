@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}};
 
-use crate::{error::{YsError, YsErrorKind::RuntimeError}, mloader::ModuleLoader, module::{CallResult, Constant, ExModule, ExceptionTable, FUNC_NATIVE, Function, MOD_EXT, Module, ModuleInterpreter}, rt::Value, vm::YsVM};
+use crate::{error::{YsError, YsErrorKind::RuntimeError}, mloader::ModuleLoader, module::{CallResult, Constant, ExFunction, ExModule, ExceptionTable, FUNC_NATIVE, Function, MOD_EXT, Module, ModuleInterpreter}, rt::Value, vm::YsVM};
 
 #[derive(Debug, Copy, Clone)]
 pub struct NativeModuleInterpreter {
@@ -10,17 +10,18 @@ pub struct NativeModuleInterpreter {
 impl ModuleInterpreter for NativeModuleInterpreter {
     fn call(&self, vm: Arc<YsVM>, module: &Module, func: &Function, args: &[Value]) -> Result<CallResult, YsError> {
         let m = &module.ex_module.unwrap();
-        let name: &str = func.name.as_ref();
         let it = m.interpreter;
         let ita = it as *const dyn ModuleInterpreter as *const ();
         let nita = &NATIVE_MODULE_INTERPRETER as *const NativeModuleInterpreter as *const ();
-    
+        
         if !std::ptr::eq(ita,  nita) {
             return it.call(vm, module, func, args);
         }
-        let func = m.func_table.get(name).ok_or_else(||
-             YsError::with_kind_message(RuntimeError, format!("Function not found: {}", name)))?;
-        func(vm, args)
+        let a = unsafe { &*(u64::from_le_bytes(func.instructions[0..8].try_into().unwrap()) as *const ExFunction) };
+        // let name: &str = func.name.as_ref();
+        // let func = m.func_table.get(name).ok_or_else(||
+        //      YsError::with_kind_message(RuntimeError, format!("Function not found: {}", name)))?;
+        a(vm, args)
     }
 }
 
@@ -59,7 +60,8 @@ impl ModuleLoader for NativeModuleLoader {
         let mut i = 0u32;
         for f in em.func_table.iter() {
             m.add_constant(Constant::Function(i));
-            let a = *f.1 as usize as u64;
+            let fa = f.1;
+            let a = fa as *const ExFunction as usize as u64;
             
             let func = Function::new(f.0.to_string(), 
             0, 0,  a.to_le_bytes().to_vec(), ExceptionTable::new()).with_flags(FUNC_NATIVE);
