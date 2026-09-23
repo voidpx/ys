@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, fs::File};
 
-use crate::{error::{YsError, YsErrorKind::{StackUnderflow, TypeError, VMError}}, heap::Heap, module::{Function, Module}, vm::YsVM};
+use crate::{error::{YsError, YsErrorKind::{StackUnderflow, TypeError, VMError}}, heap::Heap, module::{Function, Module}, vm::{YsVM, cur_vm}};
 
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -18,7 +18,7 @@ pub enum Value {
     RangeRef(usize), // Index into Heap (Range object)
     IteratorRef(usize), // Index into Heap (Iterator object)
     ErrorRef(usize), // Index into heap
-    YrRef(u64) // yr id
+    YrRef(u64), // yr id
 }
 
 impl Value {
@@ -57,6 +57,19 @@ impl Value {
     pub fn get_bool(&self) -> Result<bool, YsError> {
         match self {
             Value::Bool(b) => Ok(*b),
+            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an bool".to_string()));}
+        }
+    }
+
+    pub fn get_string(&self) -> Result<&String, YsError> {
+        match self {
+            Value::StringRef(b) => {
+                let r = cur_vm().heap.get_string(*b)? as *const String;
+                let sr = unsafe {
+                    &*r
+                };
+                Ok(sr)
+            },
             _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an bool".to_string()));}
         }
     }
@@ -243,7 +256,7 @@ pub struct Closure {
     pub this: Option<Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum HeapObject {
     Free,
     String(String),
@@ -255,6 +268,7 @@ pub enum HeapObject {
     Range(RangeValue),
     Iterator(IteratorValue),
     Error(YsError),
+    File(File),
 }
 
 

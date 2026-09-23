@@ -93,4 +93,20 @@ impl YsRoutine {
         s.watchers.clear();
     }
 
+    pub fn wait(self: &Arc<Self>) -> YrWait {
+        self.state().state = WAITING;
+        YrWait{yr: self.clone()}
+    }   
+
+
+}
+
+pub struct YrWait {
+    yr: Arc<YsRoutine>,
+}
+
+impl YrWait {
+    pub fn wakeup(self) {
+        cur_vm().runq.enqueue(self.yr);
+    }
 }

@@ -5,11 +5,7 @@ use std::{
 };
 
 use crate::{
-    builtin, error::{YsError, YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError}}, 
-    heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, 
-    module::{CallResult, Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, 
-    opcodes::OpCode, rt::{CallFrame, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue, Value::{self, ClosureRef}},
-     utility::Monitored, yr::{YrExecState, YrState::{self, RUNNABLE, STOPPED, WAITING}, YsRoutine},
+    builtin, error::{YsError, YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError}}, event::{EvManager, start_event_poller}, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{CallResult, Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{CallFrame, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue, Value::{self, ClosureRef}}, utility::Monitored, yr::{YrExecState, YrState::{self, RUNNABLE, STOPPED, WAITING}, YsRoutine},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -87,7 +83,6 @@ pub struct YsVM {
     pub mloaders: UnsafeCell<Vec<&'static dyn ModuleLoader>>,
     
     pub runq: RunQueue,
-
     pub ys_routines: Monitored<HashMap<u64, Arc<YsRoutine>>>,
     pub config: YsVMConfig,
 
@@ -150,6 +145,7 @@ impl RunQueue {
                 .filter(|&tid| tid < 0 || tid as u64 == ctid).is_some());
             if let Some(i) = found {
                 let yr = l.remove(i).unwrap();
+                // println!("thread: {} picked yr: {}", ctid, yr.id);
                 return yr;
             } else if !l.is_empty() {
                 // there are tasks in the queue, but they all belong to other threads, wake up one
@@ -164,8 +160,8 @@ impl RunQueue {
     pub fn enqueue(&self, r: Arc<YsRoutine>) {
         r.state().state = RUNNABLE;
         let mut l = self.q.lock().unwrap();
+        // println!("enqueueing yr: {}", r.id);
         l.push_back(r);
-
         if self.waiters.load(Acquire) == 0 && cur_vm().workers.read().unwrap().len() < thread::available_parallelism().unwrap().get() {
             // no one is waiting
             cur_vm().new_worker();
@@ -395,9 +391,14 @@ impl YsVM {
     fn init(self: &Arc<Self>) {
         // set the thread for the vm
         CUR_THREAD.set(Some(Arc::new(Mutex::new(YsThread::new(self.clone())))));
+        start_event_poller(|f|{
+            self.new_thread(f);
+        });
         self.register_std();
+
         native::register_native_modules(|m| {
             builtin::register(m);
+            file::register(m);
             // TODO: register other native modules
         });
         if self.config.enable_gc {
@@ -481,7 +482,9 @@ impl YsVM {
             let jh = thread::spawn(move || {
                 CUR_THREAD.set(Some(t2.clone()));
                 {
-                    // wait until the parent returns to continue
+                    // wait until the parent returns to continue so that
+                    // YsThread is fully initialized (by the parent) when any of the code
+                    // run in this thread gets to see it
                     let _wait = t2.lock().unwrap();
                 }
                 f();
@@ -732,27 +735,14 @@ impl YsVM {
         let module = frame.module;
         let func = frame.func;
 
-        let mut callee_mod = module;
-        let mut callee_func = func;
-        if func.is_native() { // native == builtin
-            let m = self.load_module("builtin")?;
-            callee_mod = m.0.module;
-            callee_func = callee_mod
-                .load_function(&func.name)
-                .ok_or_else(|| YsError::with_kind_message(RuntimeError, format!("No builtin function found: {}", &func.name)))?
-                .1;
-            if callee_mod.ex_module.is_none() {
-                return Err(YsError::with_kind_message(VMError, format!("No interpreter for native function: {}", func.name.as_str())));
-            }
-        }
-        if let Some(m) = callee_mod.ex_module {
+        if let Some(m) = module.ex_module {
             // not YS code
             let mut args = Vec::new();
             args.extend(frame.local_variables.iter().map(|(v, _)| *v));
             let r = m.interpreter.call(
                 self.clone(),
-                callee_mod,
-                callee_func,
+                module,
+                func,
                 &args,
             )?;
             match r {
@@ -765,6 +755,13 @@ impl YsVM {
                     return Ok(StepResult::Return);
                 }
                 CallResult::Yield => {
+                    // this function call has finished, but the yr maybe 
+                    stack.push(Value::Null);
+                    self.pop_frame(call_stack);
+                    return Ok(StepResult::Yield);
+                }
+                CallResult::Restart => {
+                    // has to be restarted next time
                     return Ok(StepResult::Yield);
                 }
             }
@@ -772,6 +769,7 @@ impl YsVM {
         }
 
         if frame.ip >= func.instructions.len() {
+            // shouldn't happen for a properly compiled function
             return Ok(StepResult::Return);
         }
         
@@ -1076,8 +1074,28 @@ impl YsVM {
                         }
                     };
 
-                    let target_module_idx = call.0;
-                    let target_func_idx = call.1;
+                    let mut target_module_idx = call.0;
+                    let mut target_func_idx = call.1;
+                    
+                    let callee_mod = self.get_module(target_module_idx)?;
+                    let callee_func = callee_mod.module.get_function(target_func_idx)
+                        .ok_or_else(||YsError::with_kind_message(RuntimeError, format!("Function found, module: {}, index: {}", 
+                        &callee_mod.module.name, target_func_idx)))?;
+                    if callee_func.is_native() && callee_mod.module.ex_module.is_none() {
+                        // only builtin functions called without the module prefix go here
+                        let m = self.load_module("builtin")?;
+                        let bm = m.0.module;
+                        let pos = bm
+                            .load_function(&callee_func.name)
+                            .ok_or_else(|| YsError::with_kind_message(RuntimeError, 
+                                format!("No builtin function found: {}", &callee_func.name)))?
+                            .0;
+                        if bm.ex_module.is_none() {
+                            return Err(YsError::with_kind_message(VMError, format!("No interpreter for native function: {}", callee_func.name.as_str())));
+                        }
+                        target_module_idx = m.1;
+                        target_func_idx = pos;
+                    }
 
                     if call.2.is_some() {
                         args.push(call.2.unwrap());
@@ -1167,11 +1185,20 @@ impl YsVM {
                     }
                     Value::ModuleRef(mod_idx) => {
                         let callee_mod = &self.get_module(mod_idx)?;
-                        let func = callee_mod.get_exports().get(&key);
+                        let attr = callee_mod.get_exports().get(&key);
                         
-                        match func {
-                            Some(f) => stack.push(*f),
+                        match attr {
+                            Some(a) => stack.push(*a),
                             None => {
+                                let m = callee_mod.module;
+                                if let Some(e) = m.ex_module {
+                                    if let Some(i) = m.functions.iter().position(|f| f.name.eq(&key)) {
+                                        let closure = Closure{module_idx: mod_idx, func_idx: i, upvalues: Vec::new(), this: None};
+                                        stack.push(Value::ClosureRef(self.heap.alloc_closure(closure)));
+                                        return Ok(StepResult::Continue);
+                                    }
+                                }
+    
                                 return Err(YsError::with_kind_message( TypeError, 
                                 format!("Module {:?} does not export {:?}", &callee_mod.module.name, &key)));
                             }

@@ -1,10 +1,8 @@
-use std::{collections::HashMap, sync::{Arc, LazyLock}};
+use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
 
 use ys_macros::native_module;
 
-use crate::{error::{YsError, YsErrorKind::IllegalArgument}, 
-    module::*, native::NATIVE_MODULE_INTERPRETER, 
-    rt::{HeapObject, Value}, vm::YsVM};
+use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{HeapObject, Value}, vm::{YsVM, cur_yr}, yr::{YrState::WAITING, YrWait}};
 
 struct Builtin;
 
@@ -99,5 +97,34 @@ impl Builtin {
         }
         let i = vm.heap.alloc_byte_array(b);
         Ok(CallResult::Return(Some(Value::ByteArrayRef(i))))
+    }
+
+    #[native]
+    fn sleep(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+        let r = cur_yr().ok_or(YsError::with_kind_message(crate::error::YsErrorKind::RuntimeError, 
+            "sleep() called outside a Y routine".to_string()))?;
+        if args.len() < 1 {
+            return Err(YsError::with_kind_message(crate::error::YsErrorKind::RuntimeError, 
+            "sleep() required a time duration".to_string()));
+        }
+        let i = args[0].get_int()? as u64;
+        if i == 0 {
+            return Ok(CallResult::Return(None));
+        }
+        let w = r.wait();
+        let p = Box::leak(Box::new(w)) as *const YrWait as *const ();
+        get_event_manager().register_oneshot_timer(Duration::from_millis(i), p, |e| {
+            let w = e.data as *const YrWait as *mut YrWait;
+            
+            let wt = unsafe {
+                Box::from_raw(w)   
+            };
+            wt.wakeup();
+        }).map_err(|e| YsError::with_kind_message(crate::error::YsErrorKind::RuntimeError, e.to_string()))?;
+
+        // vm.ev_mgr.register_oneshot_timer(Duration::from_millis(i), std::ptr::null(), |e| {
+            
+        // });
+        Ok(CallResult::Yield)
     }
 }

@@ -16,7 +16,8 @@ pub struct ExModule {
 
 pub enum CallResult {
     Return(Option<Value>),
-    Yield
+    Restart, // restart the call when it's ready next time
+    Yield, // continue with next instructions when it's ready next time
 }
 
 pub trait ModuleInterpreter: Debug + Sync + Send {
@@ -166,6 +167,8 @@ pub const FUNC_EXPORTED: u8 = 0x02; // Exported from this module
 pub const FUNC_IMPORTED: u8 = 0x04; // Imported from another module
 pub const FUNC_ASYNC: u8   = 0x08; // Async function (can use await/yield)
 
+pub const MOD_EXT: u8 = 0x1;
+
 /// Maps a bytecode offset to a source line number (1-based).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineEntry {
@@ -217,6 +220,7 @@ impl Function {
 pub struct Module {
     pub name: String,
     pub version: u16,
+    pub flags: u8,
     pub constants: ConstantPool,
     pub functions: Vec<Function>,
     pub exports: Vec<u32>, // point to constant pool Strings that specify the identifiers to exports
@@ -230,6 +234,7 @@ impl Module {
         Module {
             name,
             version,
+            flags: 0,
             constants: ConstantPool::new(),
             functions: Vec::new(),
             exports: Vec::new(),
@@ -237,6 +242,10 @@ impl Module {
 
             initialized: Monitored::new(false)
         }
+    }
+
+    pub fn is_ext_mode(&self) -> bool {
+        self.flags & MOD_EXT > 0
     }
 
     pub fn wait_for_init(&self) {
@@ -277,6 +286,8 @@ impl Module {
 
         // 2. Version (2 bytes u16 LE)
         buf.extend_from_slice(&self.version.to_le_bytes());
+
+        buf.extend_from_slice(&self.flags.to_le_bytes());
 
         // 3. Module Name string
         write_string(&mut buf, &self.name);
@@ -389,7 +400,9 @@ impl Module {
         // 2. Version
         let version = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
         cursor += 2;
-
+        
+        let flags = bytes[cursor];
+        cursor += 1;
         // 3. Module Name
         let name = read_string(bytes, &mut cursor)?;
 
@@ -511,6 +524,7 @@ impl Module {
         Ok(Module {
             name,
             version,
+            flags,
             constants,
             functions,
             exports,

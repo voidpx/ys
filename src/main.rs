@@ -16,6 +16,7 @@ mod disassembler;
 mod opcodes;
 mod utility;
 mod event;
+mod file;
 
 use std::fs;
 use std::path::PathBuf;

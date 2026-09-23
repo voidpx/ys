@@ -1,4 +1,4 @@
-use std::{cell::UnsafeCell, collections::HashMap, sync::{Arc, RwLock, atomic::AtomicU64}};
+use std::{cell::UnsafeCell, collections::HashMap, fs::File, sync::{Arc, RwLock, atomic::AtomicU64}};
 
 use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, 
     rt::{Closure, HeapObject, IteratorValue, RangeValue, UpValue, Value}, 
@@ -43,6 +43,10 @@ impl Heap {
 
     pub fn alloc_object(&self) -> usize {
         self.alloc(HeapObject::Object(HashMap::new()))
+    }
+
+    pub fn alloc_file(&self, file: File) -> usize {
+        self.alloc(HeapObject::File(file))
     }
 
     pub fn alloc_array(&self, array: Vec<Value>) -> usize {
@@ -109,10 +113,10 @@ impl Heap {
         }
     }
 
-    pub fn get_string_mut(&mut self, idx: usize) -> Result<&mut String, YsError> {
+    pub fn get_file(&self, idx: usize) -> Result<&mut File, YsError> {
         match self.get_heap_object(idx)? {
-            HeapObject::String(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
+            HeapObject::File(s) => Ok(s),
+            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a File", idx))),
         }
     }
 
