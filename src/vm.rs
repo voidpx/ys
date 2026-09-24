@@ -1167,6 +1167,9 @@ impl YsVM {
                     Value::ObjectRef(obj_idx) => {
                         let obj_map = self.heap.get_object(obj_idx)?;
                         let val = obj_map.get(&key).cloned().unwrap_or(Value::Null);
+                        if let ClosureRef(c) = val {
+                            self.heap.get_closure(c)?.this = Some(obj_val);
+                        }
                         stack.push(val);
                     }
                     Value::ModuleRef(mod_idx) => {

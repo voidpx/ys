@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex}};
+use std::{collections::HashMap, mem::transmute, sync::{Arc, LazyLock, Mutex}};
 
 use crate::{error::{YsError, YsErrorKind::RuntimeError}, mloader::ModuleLoader, module::{CallResult, Constant, ExFunction, ExModule, ExceptionTable, FUNC_NATIVE, Function, MOD_EXT, Module, ModuleInterpreter}, rt::Value, vm::YsVM};
 
@@ -25,7 +25,7 @@ impl ModuleInterpreter for NativeModuleInterpreter {
         if !self.is_module_loaded_by_me(module) {
             return it.call(vm, module, func, args);
         }
-        let a = unsafe { &*(u64::from_le_bytes(func.instructions[0..8].try_into().unwrap()) as *const ExFunction) };
+        let a: ExFunction = unsafe { transmute(u64::from_le_bytes(func.instructions[0..8].try_into().unwrap())) };
         a(vm, args)
     }
     
@@ -66,9 +66,8 @@ impl ModuleLoader for NativeModuleLoader {
         let mut i = 0u32;
         for f in em.func_table.iter() {
             m.add_constant(Constant::Function(i));
-            let fa = f.1;
-            let a = fa as *const ExFunction as usize as u64;
-            
+            let fa = *f.1;
+            let a = fa as u64;
             let func = Function::new(f.0.to_string(), 
             0, 0,  a.to_le_bytes().to_vec(), ExceptionTable::new()).with_flags(FUNC_NATIVE);
             m.add_function(func);

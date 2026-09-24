@@ -1,8 +1,7 @@
-use std::{cell::UnsafeCell, collections::HashMap, fs::File, sync::{Arc, RwLock, atomic::AtomicU64}};
+use std::{cell::UnsafeCell, collections::HashMap, fs::File, sync::{RwLock, atomic::AtomicU64}};
 
 use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, 
-    rt::{Closure, HeapObject, IteratorValue, RangeValue, UpValue, Value}, 
-    vm::{YsVM, cur_vm}};
+    rt::{Closure, HeapObject, IteratorValue, RangeValue, UpValue, Value}};
 
 #[derive(Debug)]
 pub struct Heap {
@@ -15,10 +14,6 @@ unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
 impl Heap {
-
-    pub fn get_vm(&self) -> Arc<YsVM> {
-        cur_vm()
-    }
 
     pub fn new() -> Self {
         Heap {

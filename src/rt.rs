@@ -248,12 +248,34 @@ impl UpValue {
     }
 }
 
+pub enum CallableObject {
+    Closure(Closure),
+    MethodCall(ObjectMethod)
+}
+
+pub struct Callable {
+    this: Option<Value>,
+    call: CallableObject
+}
+
 #[derive(Debug, Clone)]
 pub struct Closure {
     pub module_idx: usize, // Index into VM.modules
     pub func_idx: usize,   // Index into Module.functions
     pub upvalues: Vec<usize>,
     pub this: Option<Value>,
+}
+
+pub type ObjectMethod = fn(Value, &[Value]) -> Option<Value>;
+
+pub trait YsObjectType {
+    fn methods(&self) -> HashMap<&str, ObjectMethod>;
+    fn get_property(&self, key: &str) -> Option<Value>;
+
+}
+
+pub struct YsObject {
+    __type: &'static dyn YsObjectType
 }
 
 #[derive(Debug)]
