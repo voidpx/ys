@@ -284,6 +284,12 @@ impl YsVM {
                 CallResult::Return(ret) => {ret_value = ret;}
                 _ => {panic!("unreachable");}
             }
+        } else {
+            let lm = self.get_module(module_idx)?;
+            module.functions.iter().enumerate().for_each(|f|{
+                let closure = self.make_closure(module_idx, f.0, Vec::new(), None);
+                lm.add_export(f.1.name.clone(), closure);
+            }); 
         }
         module.init_done();
         Ok(ret_value)
@@ -1076,27 +1082,7 @@ impl YsVM {
 
                     let mut target_module_idx = call.0;
                     let mut target_func_idx = call.1;
-                    
-                    let callee_mod = self.get_module(target_module_idx)?;
-                    let callee_func = callee_mod.module.get_function(target_func_idx)
-                        .ok_or_else(||YsError::with_kind_message(RuntimeError, format!("Function found, module: {}, index: {}", 
-                        &callee_mod.module.name, target_func_idx)))?;
-                    if callee_func.is_native() && callee_mod.module.ex_module.is_none() {
-                        // only builtin functions called without the module prefix go here
-                        let m = self.load_module("builtin")?;
-                        let bm = m.0.module;
-                        let pos = bm
-                            .load_function(&callee_func.name)
-                            .ok_or_else(|| YsError::with_kind_message(RuntimeError, 
-                                format!("No builtin function found: {}", &callee_func.name)))?
-                            .0;
-                        if bm.ex_module.is_none() {
-                            return Err(YsError::with_kind_message(VMError, format!("No interpreter for native function: {}", callee_func.name.as_str())));
-                        }
-                        target_module_idx = m.1;
-                        target_func_idx = pos;
-                    }
-
+                   
                     if call.2.is_some() {
                         args.push(call.2.unwrap());
                     }
@@ -1190,15 +1176,6 @@ impl YsVM {
                         match attr {
                             Some(a) => stack.push(*a),
                             None => {
-                                let m = callee_mod.module;
-                                if let Some(e) = m.ex_module {
-                                    if let Some(i) = m.functions.iter().position(|f| f.name.eq(&key)) {
-                                        let closure = Closure{module_idx: mod_idx, func_idx: i, upvalues: Vec::new(), this: None};
-                                        stack.push(Value::ClosureRef(self.heap.alloc_closure(closure)));
-                                        return Ok(StepResult::Continue);
-                                    }
-                                }
-    
                                 return Err(YsError::with_kind_message( TypeError, 
                                 format!("Module {:?} does not export {:?}", &callee_mod.module.name, &key)));
                             }

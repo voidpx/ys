@@ -7,22 +7,28 @@ pub struct NativeModuleInterpreter {
     _unused: u8
 }
 
+impl NativeModuleInterpreter {
+
+    fn is_module_loaded_by_me(&self, module: &Module) -> bool {
+        let it = module.ex_module.unwrap().interpreter;
+        let ita = it as *const dyn ModuleInterpreter as *const ();
+        let nita = &NATIVE_MODULE_INTERPRETER as *const NativeModuleInterpreter as *const ();
+        return std::ptr::eq(ita,  nita);
+    }
+}
+
 impl ModuleInterpreter for NativeModuleInterpreter {
+    
     fn call(&self, vm: Arc<YsVM>, module: &Module, func: &Function, args: &[Value]) -> Result<CallResult, YsError> {
         let m = &module.ex_module.unwrap();
         let it = m.interpreter;
-        let ita = it as *const dyn ModuleInterpreter as *const ();
-        let nita = &NATIVE_MODULE_INTERPRETER as *const NativeModuleInterpreter as *const ();
-        
-        if !std::ptr::eq(ita,  nita) {
+        if !self.is_module_loaded_by_me(module) {
             return it.call(vm, module, func, args);
         }
         let a = unsafe { &*(u64::from_le_bytes(func.instructions[0..8].try_into().unwrap()) as *const ExFunction) };
-        // let name: &str = func.name.as_ref();
-        // let func = m.func_table.get(name).ok_or_else(||
-        //      YsError::with_kind_message(RuntimeError, format!("Function not found: {}", name)))?;
         a(vm, args)
     }
+    
 }
 
 static NATIVE_MODULES: LazyLock<Mutex<HashMap<&'_ str, ExModule>>> = LazyLock::new(|| Mutex::new(HashMap::new()));

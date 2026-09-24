@@ -1,6 +1,6 @@
-use std::{collections::{HashMap, HashSet}, fs::File};
+use std::{collections::{HashMap, HashSet}, fs::File, sync::Arc};
 
-use crate::{error::{YsError, YsErrorKind::{StackUnderflow, TypeError, VMError}}, heap::Heap, module::{Function, Module}, vm::{YsVM, cur_vm}};
+use crate::{error::{YsError, YsErrorKind::{RuntimeError, StackUnderflow, TypeError, VMError}}, heap::Heap, module::{Function, Module}, vm::{YsVM, cur_vm}};
 
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -368,7 +368,7 @@ pub struct CallFrame {
 
 impl CallFrame {
     pub fn new(
-        vm: &YsVM,
+        vm: &Arc<YsVM>,
         module_idx: usize,
         func_idx: usize,
         ip: usize,
@@ -379,13 +379,34 @@ impl CallFrame {
         for v in &locals {
             loc.push((*v, -1 as i64)); // not referenced by any inner closure initially
         }
-        let module = vm.get_module(module_idx)?;
-        let func = module.module.get_function(func_idx).ok_or_else(|| {
-            YsError::with_kind_message(VMError, format!("Function not found, index: {}, module: {}", func_idx, module.module.name))
+ 
+        let mut module = vm.get_module(module_idx)?;
+        let mut func = module.module.get_function(func_idx).ok_or_else(|| {
+            YsError::with_kind_message(VMError, format!("Function not found, index: {}, module: {}", func_idx, &module.module.name))
         })?;
+
+        let mut m_idx = module_idx;
+        let mut f_idx = func_idx;
+        if func.is_native() && module.module.ex_module.is_none() {
+            // only builtin functions called without the module prefix go here
+            let m = vm.load_module("builtin")?;
+            let bm = m.0.module;
+            let bf = bm
+                .load_function(&func.name)
+                .ok_or_else(|| YsError::with_kind_message(RuntimeError, 
+                    format!("No builtin function found: {}", &func.name)))?;
+            if bm.ex_module.is_none() {
+                return Err(YsError::with_kind_message(VMError, format!("No interpreter for native function: {}", &func.name)));
+            }
+            m_idx = m.1;
+            f_idx = bf.0;
+            module = m.0;
+            func = bf.1;
+        }
+
         Ok(CallFrame {
-            module_idx: module_idx,
-            func_index: func_idx,
+            module_idx: m_idx,
+            func_index: f_idx,
             module: &module.module,
             func: func,
             ip: ip,
