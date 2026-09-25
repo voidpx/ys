@@ -1,8 +1,9 @@
-use std::{collections::HashMap, fs::{self, File}, io::Read, sync::{Arc, LazyLock}};
+use std::{collections::HashMap, fs::{File}, io::Read, sync::{Arc, LazyLock}};
 
 use ys_macros::native_module;
 
-use crate::{error::{YsError, YsErrorKind::{IllegalArgument, RuntimeError}}, module::*, native::{self, NATIVE_MODULE_INTERPRETER}, rt::{HeapObject, Value}, vm::{YsVM, cur_yr}, yr::{YrState::WAITING, YrWait}};
+use crate::{error::{YsError, YsErrorKind::{IllegalArgument, RuntimeError}}, 
+module::*, native::{NATIVE_MODULE_INTERPRETER}, rt::{CallResult, Value}, vm::{YsVM}};
 
 
 struct Fs;

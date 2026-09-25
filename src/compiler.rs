@@ -35,7 +35,6 @@ pub fn compile(name: &str, source: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Compile a source file to text assembly (legacy).
 pub fn compile_file(path: &str) -> Result<String, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;

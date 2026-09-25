@@ -1,6 +1,7 @@
 use std::{collections::HashMap, mem::transmute, sync::{Arc, LazyLock, Mutex}};
 
-use crate::{error::{YsError, YsErrorKind::RuntimeError}, mloader::ModuleLoader, module::{CallResult, Constant, ExFunction, ExModule, ExceptionTable, FUNC_NATIVE, Function, MOD_EXT, Module, ModuleInterpreter}, rt::Value, vm::YsVM};
+use crate::{error::{YsError, YsErrorKind::RuntimeError}, mloader::ModuleLoader, module::{Constant, ExFunction, ExModule, 
+    ExceptionTable, FUNC_NATIVE, Function, MOD_EXT, Module, ModuleInterpreter}, rt::{CallResult, Value}, vm::YsVM};
 
 #[derive(Debug, Copy, Clone)]
 pub struct NativeModuleInterpreter {
@@ -83,5 +84,4 @@ where F: FnOnce(&mut HashMap<&'static str, ExModule>)
 {
     let mut lock = NATIVE_MODULES.lock().unwrap();
     register(&mut *lock);
-    // register native modules
 }

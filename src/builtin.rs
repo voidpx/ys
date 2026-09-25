@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
 
 use ys_macros::native_module;
 
-use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{HeapObject, Value}, vm::{YsVM, cur_yr}, yr::{YrState::WAITING, YrWait}};
+use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, HeapObject, Value}, vm::{YsVM, cur_yr}, yr::{YrState::WAITING, YrWait}};
 
 struct Builtin;
 

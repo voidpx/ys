@@ -2,6 +2,11 @@ use std::{collections::{HashMap, HashSet}, fs::File, sync::Arc};
 
 use crate::{error::{YsError, YsErrorKind::{RuntimeError, StackUnderflow, TypeError, VMError}}, heap::Heap, module::{Function, Module}, vm::{YsVM, cur_vm}};
 
+pub enum CallResult {
+    Return(Option<Value>),
+    Restart, // restart the call when it's ready next time
+    Yield, // continue with next instructions when it's ready next time
+}
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Value {
@@ -266,16 +271,19 @@ pub struct Closure {
     pub this: Option<Value>,
 }
 
-pub type ObjectMethod = fn(Value, &[Value]) -> Option<Value>;
+pub type ObjectMethod = fn(Value, &[Value]) -> Result<CallResult, YsError>;
 
 pub trait YsObjectType {
+    fn new_object(&self, args: &[Value]) -> Result<YsObject, YsError>;
     fn methods(&self) -> HashMap<&str, ObjectMethod>;
-    fn get_property(&self, key: &str) -> Option<Value>;
+    fn properties(&self) -> HashMap<&str, Value>;
+    fn get_property(&self, obj: Value, key: &str) -> Option<Value>;
 
 }
 
 pub struct YsObject {
-    __type: &'static dyn YsObjectType
+    __type: &'static dyn YsObjectType,
+    object: *const ()
 }
 
 #[derive(Debug)]

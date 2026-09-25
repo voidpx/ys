@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
 use crate::error::YsError;
-use crate::rt::Value;
+use crate::rt::{CallResult, Value};
 use crate::vm::{YsVM};
 use crate::utility::Monitored;
 
@@ -12,12 +12,6 @@ pub type ExFunction = fn(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, Ys
 pub struct ExModule {
     pub interpreter: &'static dyn ModuleInterpreter,
     pub func_table: &'static HashMap<&'static str, ExFunction>
-}
-
-pub enum CallResult {
-    Return(Option<Value>),
-    Restart, // restart the call when it's ready next time
-    Yield, // continue with next instructions when it's ready next time
 }
 
 pub trait ModuleInterpreter: Debug + Sync + Send {
