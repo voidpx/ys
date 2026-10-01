@@ -2,7 +2,9 @@ use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
 
 use ys_macros::native_module;
 
-use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, HeapObject, Value}, vm::{YsVM, cur_yr}, yr::{YrState::WAITING, YrWait}};
+use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, 
+    get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, HeapObject, Value}, vm::{YsVM, cur_yr}, 
+    yr::{YrWait}};
 
 struct Builtin;
 
@@ -83,7 +85,7 @@ impl Builtin {
         Ok(CallResult::Return(None))
     }
 
-    #[native("ByteArray")]
+    #[native(ByteArray)]
     fn new_byte_array(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let b: Vec<u8>;
         if args.len() < 1 {

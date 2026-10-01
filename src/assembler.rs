@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use crate::module::{Constant, ExceptionEntry, ExceptionTable, Function, LineEntry, Module};
 use crate::opcodes::OpCode;
 
-/// XXX: not working properly for now
-
 // ============================================================================
 // Public ByteCode Builder API
 // ============================================================================
@@ -89,9 +87,6 @@ impl ByteCodeBuilder {
     pub fn shr(&mut self)       { self.emit_op_code(OpCode::SHR as u8); }
     pub fn lshr(&mut self)      { self.emit_op_code(OpCode::LSHR as u8); }
     pub fn throw(&mut self)     { self.emit_op_code(OpCode::THROW as u8); }
-    // pub fn yield_(&mut self)    { self.emit_u8(OpCode::YIELD as u8); }
-    // pub fn async_call(&mut self, nargs: u32) { self.emit_u8(OpCode::ASYNC_CALL as u8); self.emit_u32(nargs); }
-    // pub fn await_(&mut self)   { self.emit_u8(OpCode::AWAIT as u8); }
 
     pub fn halt(&mut self, code: u8) {
         self.emit_op_code(OpCode::HALT as u8);

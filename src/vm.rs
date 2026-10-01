@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    builtin, error::{YsError, YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError}}, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{CallFrame, CallResult, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue, Value::{self, ClosureRef}}, utility::Monitored, yr::{YrExecState, YrState::{self, RUNNABLE, STOPPED, WAITING}, YsRoutine},
+    builtin, error::{YsError, YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError}}, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{CallFrame, CallResult, CallStack, Closure, INTEGER_TYPE, IteratorValue, RangeValue, Stack, UpValue, Value::{self, ClosureRef}}, utility::Monitored, yr::{YrExecState, YrState::{self, RUNNABLE, STOPPED, WAITING}, YsRoutine},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -417,7 +417,7 @@ impl YsVM {
     }
 
     /// Find & load the module from mod_path and run
-    pub fn run(self: Arc<Self>, mod_path: &str) -> u8 {
+    pub fn run(self: Arc<Self>, mod_path: &str) -> u8{ 
         self.init();
         // load executes the module
         let r = self.load_module(mod_path);

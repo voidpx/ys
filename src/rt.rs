@@ -1,12 +1,24 @@
-use std::{collections::{HashMap, HashSet}, fs::File, sync::Arc};
+use std::{any::{TypeId, type_name}, collections::{HashMap, HashSet}, fs::File, marker::PhantomData, sync::{Arc, LazyLock}};
 
-use crate::{error::{YsError, YsErrorKind::{RuntimeError, StackUnderflow, TypeError, VMError}}, heap::Heap, module::{Function, Module}, vm::{YsVM, cur_vm}};
+use ys_macros::ys_type;
 
-pub enum CallResult {
+use crate::{error::{YsError, YsErrorKind::{IllegalArgument, RuntimeError, StackUnderflow, TypeError, VMError}}, 
+heap::Heap, module::{Function, Module}, 
+vm::{YsVM, cur_vm}};
+
+pub enum CallResult{ 
     Return(Option<Value>),
     Restart, // restart the call when it's ready next time
     Yield, // continue with next instructions when it's ready next time
 }
+
+pub type FuncCallResult = Result<CallResult, YsError>;
+
+// pub enum CallResult {
+//     Return(Option<Value>),
+//     Restart, // restart the call when it's ready next time
+//     Yield, // continue with next instructions when it's ready next time
+// }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Value {
@@ -27,6 +39,28 @@ pub enum Value {
 }
 
 impl Value {
+    // pub fn get<T>(&self) -> Result<&T, YsError> {
+    //     let h = cur_vm().heap;
+    //     match self {
+    //         Value::StringRef(i) => {
+    //             let s = h.get_string(*i)?;
+    //             return Ok(s as &mut T);
+
+    //         }  
+    //         Value::ObjectRef(i) |
+    //         Value::ArrayRef(i) |
+    //         Value::ByteArrayRef(i) |
+    //         Value::ClosureRef(i) |
+    //         Value::RangeRef(i) |
+    //         Value::IteratorRef(i) |
+    //         Value::ErrorRef(i) => {
+    //             todo!()
+    //         }
+
+    //         _ => todo!()
+
+    //     }
+    // }
 
     // pub fn get<T: 'static>(&self) -> Result<T, YsError> {
     //     let id = TypeId::of::<T>(); 
@@ -45,39 +79,39 @@ impl Value {
     pub fn get_int(&self) -> Result<i64, YsError> {
         match self {
             Value::Integer(i) => Ok(*i),
-            Value::Bool(b) => Ok(*b as i64),
-            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an integer".to_string()));}
+            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an Integer".to_string()));}
         }
     }
 
     pub fn get_float(&self) -> Result<f64, YsError> {
         match self {
             Value::Float(f) => Ok(*f),
-            Value::Integer(i) => Ok(*i as f64),
-            Value::Bool(b) => Ok(*b as i64 as f64),
-            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an float".to_string()));}
+            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not a Float".to_string()));}
         }
     }
 
     pub fn get_bool(&self) -> Result<bool, YsError> {
         match self {
             Value::Bool(b) => Ok(*b),
-            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an bool".to_string()));}
+            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not a Bool".to_string()));}
         }
     }
 
-    pub fn get_string(&self) -> Result<&String, YsError> {
+    pub fn get_string(&self) -> Result<&mut String, YsError> {
         match self {
             Value::StringRef(b) => {
-                let r = cur_vm().heap.get_string(*b)? as *const String;
+                let r = cur_vm().heap.get_string(*b)? as *mut String;
                 let sr = unsafe {
-                    &*r
+                    &mut *r
                 };
                 Ok(sr)
             },
-            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not an bool".to_string()));}
+            _ => {return Err(YsError::with_kind_message(TypeError, "Value is not a String".to_string()));}
         }
     }
+
+
+
 
     pub fn format(&self, heap: &Heap) -> String {
         let mut visited = HashSet::new();
@@ -271,20 +305,302 @@ pub struct Closure {
     pub this: Option<Value>,
 }
 
+pub type Constructor = fn(&[Value]) -> Result<Value, YsError>;
+pub type Destructor = fn(Value);
+
 pub type ObjectMethod = fn(Value, &[Value]) -> Result<CallResult, YsError>;
 
-pub trait YsObjectType {
-    fn new_object(&self, args: &[Value]) -> Result<YsObject, YsError>;
-    fn methods(&self) -> HashMap<&str, ObjectMethod>;
-    fn properties(&self) -> HashMap<&str, Value>;
-    fn get_property(&self, obj: Value, key: &str) -> Option<Value>;
+// pub trait YsObjectType {
+//     fn name(&self) -> String;
+//     fn new_object(&self, args: &[Value]) -> Result<YsObject, YsError>;
+//     fn methods(&self) -> HashMap<&str, ObjectMethod>;
+//     fn properties(&self) -> HashMap<&str, &str>;
+//     fn get_property(&self, obj: Value, key: &str) -> Option<Value>;
 
+// }
+
+// pub struct YsObjectTypeType {
+//     base: YsObjectType,
+// }
+
+// impl YsObjectTypeType {
+//     pub fn new() -> YsObjectTypeType {
+//         let mut b = YsObjectType::new("type".to_string());
+        
+
+
+//         YsObjectTypeType { base: b }
+//     }
+// }
+
+pub struct YsObjectType<T: Sized + 'static> {
+    obj: YsObject<()>,
+    name: &'static str,
+    constructor: Option<Constructor>,
+    destructor: Option<Destructor>,
+    methods: HashMap<&'static str, ObjectMethod>,
+    properties: HashMap<&'static str, &'static YsObjectType<()>>,
+    value: Option<Value>, // type value
+    _mark: PhantomData<T>,
+    
 }
 
-pub struct YsObject {
-    __type: &'static dyn YsObjectType,
-    object: *const ()
+unsafe impl<T> Sync for YsObjectType<T> {}
+unsafe impl<T> Send for YsObjectType<T> {}
+
+fn as_int(this: Value, _args: &[Value]) -> FuncCallResult {
+    match this {
+        Value::Null => Ok(CallResult::Return(Some(Value::Integer(0)))),
+        Value::Integer(_) => Ok(CallResult::Return(Some(this))),
+        Value::Float(f) => Ok(CallResult::Return(Some(Value::Integer(f as i64)))),
+        Value::Bool(b) => Ok(CallResult::Return(Some(Value::Integer(b as i64)))),
+        _ => Err(YsError::with_kind_message(RuntimeError, format!("{:?} cannot be converted to an Integer", this)))
+    }
 }
+
+
+pub struct I64 {
+}
+
+impl I64 {
+    pub fn as_float(this:Value, _args: &[Value]) -> FuncCallResult {
+        todo!()
+    }
+}
+
+
+
+static YS_TYPE_TYPE: LazyLock<&'static YsObjectType<()>> = LazyLock::new(|| {
+    let t = init_ys_object_root_type();
+    Box::leak(t)
+});
+
+static INT_TYPE: LazyLock<&'static YsObjectType<i64>> = LazyLock::new(|| {
+    let mut t = YsObjectType::<i64>::new("Integer");
+    t.methods.insert("as_int", as_int);
+    
+    Box::leak(t)
+});
+
+static BOOL_TYPE: LazyLock<&'static YsObjectType<bool>> = LazyLock::new(|| {
+    let t = YsObjectType::<bool>::new("Bool");
+    Box::leak(t)
+});
+
+static FLOAT_TYPE: LazyLock<&'static YsObjectType<f64>> = LazyLock::new(|| {
+    let t = YsObjectType::<f64>::new("Float");
+    Box::leak(t)
+});
+
+static STRING_TYPE: LazyLock<&'static YsObjectType<String>> = LazyLock::new(|| {
+    let t = YsObjectType::<String>::new("String");
+    Box::leak(t)
+});
+
+fn ys_object_type_ctor(args: &[Value]) -> Result<Value, YsError> {
+    todo!()
+}
+
+fn init_ys_object_root_type() -> Box<YsObjectType<()>> {
+    let t = YsObjectType {obj: YsObject { __type: std::ptr::null(), 
+            object: std::ptr::null() },
+            name: "Type",
+            constructor: None,
+            destructor: None,
+            methods: HashMap::new(),
+            properties: HashMap::new(),
+            value: None,
+            _mark: PhantomData,
+        };
+    let mut p = Box::new(t);
+    let mp = p.as_mut();
+    mp.obj.__type = mp as *const YsObjectType<()>;
+    mp.obj.object = mp as *const YsObjectType<()> as *const ();
+    p
+    
+}
+
+impl<T: Sized + 'static> YsObjectType<T> {
+
+    pub fn get_type(obj: Value) -> &'static YsObjectType<T> {
+        todo!()
+    }
+
+    pub fn alloc_object(t: T, tp: &'static YsObjectType<T>) -> YsObject<T> 
+        where T: Sized
+    {
+        let p = Box::new(t);
+        let obj = YsObject{__type: tp as *const YsObjectType<T>, object: Box::leak(p) as *const T};
+        obj
+    }
+
+    pub fn new(name: &'static str) -> Box<YsObjectType<T>> {
+        let t = Self{obj: YsObject { __type: std::ptr::null(), 
+            object: std::ptr::null() },
+            name,
+            constructor: None,
+            destructor: None,
+            methods: HashMap::new(),
+            properties: HashMap::new(),
+            value: None,
+            _mark: PhantomData
+        };
+        let mut p = Box::new(t);
+        let mp = p.as_mut();
+        mp.obj.__type = *YS_TYPE_TYPE as *const YsObjectType<()>; // every type is a type object whose type is type
+        mp.obj.object = mp as *const YsObjectType<T> as *const ();
+        p
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn methods(&self) -> &HashMap<&str, ObjectMethod> {
+        &self.methods
+    }
+
+    
+    pub fn drop(&self, obj: Value) {
+        if let Some(d) = self.destructor {
+            d(obj);
+        }
+
+    } 
+    
+}
+
+#[derive(Debug)]
+pub struct YsObject<T: Sized + 'static> {
+    __type: *const YsObjectType<T>,
+    object: *const T,
+}
+
+impl<T: Sized> YsObject<T> {
+
+    pub fn get_type(&self) -> &YsObjectType<T> {
+        unsafe { &*self.__type }
+    }
+
+    pub fn get_object(&self) -> &mut T {
+        unsafe { &mut *(self.object as *mut T) }
+    }
+
+    pub fn get_as<R>(&self) -> &mut R {
+        unsafe { &mut *(self.object as *mut R) }
+    }
+
+    pub fn as_raw(&self) -> &YsObject<()> {
+        unsafe { &*(self as *const YsObject<T> as *const YsObject<()>) }
+    }
+
+    pub fn as_raw_mut(&mut self) -> &mut YsObject<()> {
+        unsafe { &mut *(self as *mut YsObject<T> as *mut YsObject<()>) }
+    }
+
+    pub fn from_raw(o: &YsObject<()>) -> &YsObject<T> {
+        unsafe { &*(o as *const YsObject<()> as *const YsObject<T>) }
+    }
+
+    pub fn from_raw_mut(o: &mut YsObject<()>) -> &YsObject<T> {
+        unsafe { &mut *(o as *mut YsObject<()> as *mut YsObject<T>) }
+    }
+}
+
+#[derive(Debug)]
+pub enum HeapObj {
+    Free,
+    String(YsObject<String>),
+    Object(YsObject<HashMap<String, Value>>),
+    Array(YsObject<Vec<Value>>),
+    ByteArray(YsObject<Vec<u8>>),
+    Closure(YsObject<Closure>),
+    UpValue(YsObject<UpValue>),
+    Range(YsObject<RangeValue>),
+    Iterator(YsObject<IteratorValue>),
+    Error(YsObject<YsError>),
+    Opaque(YsObject<()>),
+}
+
+// impl HeapObj {
+
+//     fn error(&self, msg: String) -> YsError {
+//         YsError::with_kind_message(IllegalArgument, msg)
+//     }
+
+//     pub fn get_string(&self) -> Result<&mut String, YsError> {
+//         match self {
+//             HeapObj::String(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not a String", self)))
+//         }
+//     }
+
+//     pub fn get_object(&self) -> Result<&mut HashMap<String, Value>, YsError> {
+//         match self {
+//             HeapObj::Object(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not an Object", self)))
+//         }
+//     }
+
+//     pub fn get_array(&self) -> Result<&mut Vec<Value>, YsError> {
+//         match self {
+//             HeapObj::Array(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not an Array", self)))
+//         }
+//     }
+
+//     pub fn get_byte_array(&self) -> Result<&mut Vec<u8>, YsError> {
+//         match self {
+//             HeapObj::ByteArray(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not a ByteArray", self)))
+//         }
+//     }
+
+//     pub fn get_closure(&self) -> Result<&mut Closure, YsError> {
+//         match self {
+//             HeapObj::Closure(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not a ByteArray", self)))
+//         }
+//     }
+
+//     pub fn get_upvalue(&self) -> Result<&mut UpValue, YsError> {
+//         match self {
+//             HeapObj::UpValue(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not a ByteArray", self)))
+//         }
+//     }
+
+//     pub fn get_range(&self) -> Result<&mut RangeValue, YsError> {
+//         match self {
+//             HeapObj::Range(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not a ByteArray", self)))
+//         }
+//     }
+
+//     pub fn get_iterator(&self) -> Result<&mut IteratorValue, YsError> {
+//         match self {
+//             HeapObj::Iterator(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not an Iterator", self)))
+//         }
+//     }
+
+//     pub fn get_error(&self) -> Result<&mut YsError, YsError> {
+//         match self {
+//             HeapObj::Error(o) => Ok(o.get_object()),
+//             _ => Err(self.error(format!("{:?} is not an Error", self)))
+//         }
+//     }
+
+//     pub fn get_as<T>(&self) -> Result<&mut T, YsError> {
+//         match self {
+//             HeapObj::Opaque(o) => Ok(o.get_as::<T>()),
+//             _ => Err(self.error(format!("{:?} couldn't be converted as {}", self, type_name::<T>())))
+//         }
+//     }
+
+
+
+// }
 
 #[derive(Debug)]
 pub enum HeapObject {
@@ -341,7 +657,6 @@ pub struct CallStack {
     pub frames: Vec<CallFrame>,
     pub current_exception: Option<YsError>,
     pub pending_rethrow: Option<YsError>,
-    pub stack_trace: Vec<StackFrame>,
 }
 
 impl CallStack {
@@ -350,7 +665,6 @@ impl CallStack {
             frames: Vec::new(),
             current_exception: None,
             pending_rethrow: None,
-            stack_trace: Vec::new(),
         }
     }
 
@@ -508,4 +822,80 @@ impl StackTrace {
         }
         result
     }
+}
+
+pub fn new_value<T: 'static>(v: T) -> Value {
+
+    let t = TypeId::of::<T>();
+    todo!();
+    // match type_name::<T>() {
+    //     type_name::<i32>() => {
+
+    //     }
+    //     _ todo!()
+    // }
+}
+
+macro_rules! value_error {
+    ($($arg:tt)*) => {
+        YsError::with_kind_message(IllegalArgument, format!($($arg)*))
+    };
+}
+
+#[ys_type(i64, "Integer")]
+impl Integer {
+
+    #[method]
+    pub fn as_float(this: Value, args: &[Value]) -> FuncCallResult {
+        match this {
+            Value::Integer(i) => Ok(CallResult::Return(Some(Value::Float(i as f64)))),
+            _ => Err(value_error!("{:?} is not an Integer", this))
+        }
+        
+    }
+
+    #[method]
+    pub fn as_bool(this: Value, args: &[Value]) -> FuncCallResult {
+        match this {
+            Value::Integer(i) => {
+                let b = if i == 0 { false } else { true };
+                Ok(CallResult::Return(Some(Value::Bool(b))))
+            },
+            _ => Err(value_error!("{:?} is not an Integer", this))
+        }
+        
+    }
+    
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+use crate::{error::YsError, rt::{Closure, Value, YsObject, YsObjectType}};
+
+    fn test_ctor(v: &[Value]) -> Result<Value, YsError> {
+        todo!()
+    }
+    #[test]
+    fn test_object_types() {
+        let mut tp = YsObjectType::<i64>::new("Integer");
+        tp.methods.extend(HashMap::new().iter());
+        let t = YsObjectType::<i64>::alloc_object(1i64, Box::leak(tp));
+        
+
+        let i = t.get_type();
+        
+        struct A {a: i32}
+        let a = A{a:33};
+        let oa = YsObjectType::alloc_object(a, Box::leak(YsObjectType::<A>::new("A")));
+
+        let aa = YsObject::<A>::from_raw((&oa).as_raw()).get_object();
+
+        // YsObjectType::<i64>::alloc_object(1i64, Box::leak(tp));
+        
+        // i.methods.get(k)
+
+    }
+
 }
