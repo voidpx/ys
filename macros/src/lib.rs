@@ -146,30 +146,42 @@ pub fn ys_type(
 
     }
 
-    let tp_obj = format!("{}_TYPE", ty.to_uppercase());
+    let tp_obj = format!("{}", ty.to_uppercase());
     let tp_obj_id = Ident::new(&tp_obj, Span::call_site());
     let tp = Ident::new(&ty, Span::call_site());
 
-    let expanded = quote! {
+    let md = if !entries.is_empty() {
+                quote! {
+                    t.methods.extend(HashMap::from([
+                        #(#entries),*
+                    ]));
+                }
+            } else {
+                quote! {}
+            };
+
+    let def = quote! {
         pub struct #tp {}
 
         #input_tok
-        
+
         pub static #tp_obj_id: LazyLock<&'static YsObjectType<#vt>> = LazyLock::new(|| {
             let mut t = YsObjectType::<#vt>::new(#tn);
-            // let m: HashMap<&'static str, fn(Value, &[Value]) -> FuncCallResult> = HashMap::from([
-            //     #(#entries),*
-            // ]);
-            t.methods.extend(HashMap::from([
-                #(#entries),*
-            ]));
-            Box::leak(t)
+            #md
+            t
         });
-
-        // pub fn register(registry: &mut HashMap<&'static str, ExModule>) {
-        //     registry.insert(#tp_name, ExModule{interpreter: &NATIVE_MODULE_INTERPRETER, func_table: &#table_ident});
-        // }
     };
+    def.into()
 
-    expanded.into()
+
+    // let te = quote! {
+    //         t
+    //     });
+    // };
+
+    // quote! {
+    //     #def
+    //     #td
+    //     #te
+    // }.into()
 }

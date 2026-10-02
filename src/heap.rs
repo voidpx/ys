@@ -1,7 +1,8 @@
-use std::{cell::UnsafeCell, collections::HashMap, fs::File, sync::{RwLock, atomic::AtomicU64}};
+use std::{cell::UnsafeCell, collections::HashMap, sync::{RwLock, atomic::AtomicU64}};
 
-use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, 
-    rt::{Closure, HeapObject, IteratorValue, RangeValue, UpValue, Value}};
+use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, rt::{ARRAYTYPE, BYTEARRAYTYPE, CLOSURETYPE, Closure, 
+    HeapObject, ITERATORTYPE, IteratorValue, OBJECTTYPE, RANGETYPE, RangeValue, STRINGTYPE, UPVALUETYPE, UpValue, Value,
+    YSERRORTYPE, YsObject}};
 
 #[derive(Debug)]
 pub struct Heap {
@@ -12,6 +13,13 @@ pub struct Heap {
 }
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
+
+
+macro_rules! heap_ref_error {
+    ($($arg:tt)*) => {
+        YsError::with_kind_message(IndexOutOfBounds, format!($($arg)*))
+    };
+}
 
 impl Heap {
 
@@ -24,44 +32,81 @@ impl Heap {
         }
     }
 
-    pub fn alloc_error(&self, error: YsError) -> usize {
-        self.alloc(HeapObject::Error(error))
+    pub fn alloc_error_value(&self, error: YsError) -> Value {
+        Value::ErrorRef(self.alloc_error(error))
     }
 
-    pub fn alloc_upvalue(&self, s: UpValue) -> usize {
-        self.alloc(HeapObject::UpValue(s))
+    pub fn alloc_error(&self, error: YsError) -> usize {
+        let e = YSERRORTYPE.alloc_object(error);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(e)))
+    }
+
+    pub fn alloc_upvalue(&self, v: UpValue) -> usize {
+        let o = UPVALUETYPE.alloc_object(v);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))  
+    }
+
+    pub fn alloc_string_value(&self, s: String) -> Value {
+        Value::StringRef(self.alloc_string(s))
     }
 
     pub fn alloc_string(&self, s: String) -> usize {
-        self.alloc(HeapObject::String(s))
+        let o = STRINGTYPE.alloc_object(s);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
+    }
+
+    pub fn alloc_object_value(&self) -> Value {
+        Value::ObjectRef(self.alloc_object())
     }
 
     pub fn alloc_object(&self) -> usize {
-        self.alloc(HeapObject::Object(HashMap::new()))
+        let o = OBJECTTYPE.alloc_object(HashMap::new());
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
     }
 
-    pub fn alloc_file(&self, file: File) -> usize {
-        self.alloc(HeapObject::File(file))
+    pub fn alloc_array_value(&self, array: Vec<Value>) -> Value {
+        Value::ArrayRef(self.alloc_array(array))
     }
-
     pub fn alloc_array(&self, array: Vec<Value>) -> usize {
-        self.alloc(HeapObject::Array(array))
+        let o = ARRAYTYPE.alloc_object(array);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
+    }
+
+    pub fn alloc_byte_array_value(&self, bytes: Vec<u8>) -> Value {
+        Value::ByteArrayRef(self.alloc_byte_array(bytes))
+
     }
 
     pub fn alloc_byte_array(&self, bytes: Vec<u8>) -> usize {
-        self.alloc(HeapObject::ByteArray(bytes))
+        let o = BYTEARRAYTYPE.alloc_object(bytes);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
+    }
+
+    pub fn alloc_closure_value(&self, closure: Closure) -> Value {
+        Value::ClosureRef(self.alloc_closure(closure))
     }
 
     pub fn alloc_closure(&self, closure: Closure) -> usize {
-        self.alloc(HeapObject::Closure(closure))
+        let o = CLOSURETYPE.alloc_object(closure);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
+    }
+
+    pub fn alloc_range_value(&self, range: RangeValue) -> Value {
+        Value::RangeRef(self.alloc_range(range))
     }
 
     pub fn alloc_range(&self, range: RangeValue) -> usize {
-        self.alloc(HeapObject::Range(range))
+        let o = RANGETYPE.alloc_object(range);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
+    }
+
+    pub fn alloc_iterator_value(&self, iter: IteratorValue) -> Value {
+        Value::IteratorRef(self.alloc_iterator(iter))
     }
 
     pub fn alloc_iterator(&self, iter: IteratorValue) -> usize {
-        self.alloc(HeapObject::Iterator(iter))
+        let o = ITERATORTYPE.alloc_object(iter);
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
     }
 
     fn alloc(&self, obj: HeapObject) -> usize {
@@ -80,81 +125,52 @@ impl Heap {
         }
     }
 
-    fn get_heap_object(&self, idx: usize) -> Result<&mut HeapObject, YsError> {
-        unsafe { &mut *self.objects.get() }
+    pub fn get_heap_object<T>(&self, idx: usize) -> Result<&mut YsObject<T>, YsError> {
+        let o = unsafe { &mut *self.objects.get() }
             .get_mut(idx)
-            .ok_or_else(|| YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is out of bounds", idx)))
+            .ok_or_else(|| heap_ref_error!("Heap index {} is out of bounds", idx))?;
+        o.get_as_object()
+        // match o {
+        //     HeapObject::Object(obj) => Ok(YsObject::<T>::from_raw(obj)),
+        //     _ => Err(heap_ref_error!("UAF error: {}", idx)),
+        // }
     }
 
 
     pub fn get_error(&self, idx: usize) -> Result<&mut YsError, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Error(e) => Ok(e),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not an Error", idx))),
-        }
+        Ok(self.get_heap_object::<YsError>(idx)?.get_object())
     }
 
     pub fn get_upvalue(&self, idx: usize) -> Result<&mut UpValue, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::UpValue(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not an UpValue", idx))),
-        }
+        Ok(self.get_heap_object::<UpValue>(idx)?.get_object())
     }
 
     pub fn get_string(&self, idx: usize) -> Result<&mut String, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::String(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a String", idx))),
-        }
-    }
-
-    pub fn get_file(&self, idx: usize) -> Result<&mut File, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::File(s) => Ok(s),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a File", idx))),
-        }
+        Ok(self.get_heap_object::<String>(idx)?.get_object())
     }
 
     pub fn get_object(&self, idx: usize) -> Result<&mut HashMap<String, Value>, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Object(map) => Ok(map),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not an Object", idx))),
-        }
+        Ok(self.get_heap_object::<HashMap<String, Value>>(idx)?.get_object())
     }
 
     pub fn get_byte_array(&self, idx: usize) -> Result<&mut Vec<u8>, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::ByteArray(bytes) => Ok(bytes),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a ByteArray", idx))),
-        }
+        Ok(self.get_heap_object::<Vec<u8>>(idx)?.get_object())
     }
 
     pub fn get_array(&self, idx: usize) -> Result<&mut Vec<Value>, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Array(array) => Ok(array),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not an Array", idx))),
-        }
+        Ok(self.get_heap_object::<Vec<Value>>(idx)?.get_object())
     }
 
     pub fn get_closure(&self, idx: usize) -> Result<&mut Closure, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Closure(closure) => Ok(closure),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a Closure", idx))),
-        }
+        Ok(self.get_heap_object::<Closure>(idx)?.get_object())
     }
 
     pub fn get_range(&self, idx: usize) -> Result<&mut RangeValue, YsError> {
-         match self.get_heap_object(idx)? {
-            HeapObject::Range(closure) => Ok(closure),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not a Range", idx))),
-        }
+         Ok(self.get_heap_object::<RangeValue>(idx)?.get_object())
     }
 
     pub fn get_iterator(&self, idx: usize) -> Result<&mut IteratorValue, YsError> {
-        match self.get_heap_object(idx)? {
-            HeapObject::Iterator(it) => Ok(it),
-            _ => Err(YsError::with_kind_message(IndexOutOfBounds, format!("Heap index {} is not an Iterator", idx))),
-        }
+        Ok(self.get_heap_object::<IteratorValue>(idx)?.get_object())
     }
 
 }
