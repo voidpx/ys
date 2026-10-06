@@ -118,7 +118,6 @@ pub fn ys_type(
             continue;
         };
 
-
         method.attrs.retain(|attr| {
             if !attr.path().is_ident("method") {
                 return true;
@@ -152,12 +151,14 @@ pub fn ys_type(
 
     let md = if !entries.is_empty() {
                 quote! {
-                    t.methods.extend(HashMap::from([
+                    HashMap::from([
                         #(#entries),*
-                    ]));
+                    ])
                 }
             } else {
-                quote! {}
+                quote! {
+                    HashMap::new()
+                }
             };
 
     let def = quote! {
@@ -166,22 +167,10 @@ pub fn ys_type(
         #input_tok
 
         pub static #tp_obj_id: LazyLock<&'static YsObjectType<#vt>> = LazyLock::new(|| {
-            let mut t = YsObjectType::<#vt>::new(#tn);
-            #md
+            let mut t = YsObjectType::<#vt>::new(#tn, #md);
+            // #md
             t
         });
     };
     def.into()
-
-
-    // let te = quote! {
-    //         t
-    //     });
-    // };
-
-    // quote! {
-    //     #def
-    //     #td
-    //     #te
-    // }.into()
 }

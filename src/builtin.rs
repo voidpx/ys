@@ -50,27 +50,28 @@ impl Builtin {
             for (idx, obj) in objects.iter().enumerate() {
                 match obj {
                     HeapObject::Free => {}
-                    HeapObject::String(s) => {
-                        println!("  Heap[{}] String: \"{}\"", idx, s);
+                    // HeapObject::String(s) => {
+                    //     println!("  Heap[{}] String: \"{}\"", idx, s);
+                    //     active_count += 1;
+                    // }
+                    HeapObject::Object(o) => {
+                        let  t = o.get_type();
+                        // let mut parts = Vec::new();
+                        // for (k, v) in o {
+                        //     parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
+                        // }
+                        // parts.sort();
+                        println!("  Heap[{}] Object: {}", idx, t.name());
                         active_count += 1;
                     }
-                    HeapObject::Object(map) => {
-                        let mut parts = Vec::new();
-                        for (k, v) in map {
-                            parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
-                        }
-                        parts.sort();
-                        println!("  Heap[{}] Object: {{ {} }}", idx, parts.join(", "));
-                        active_count += 1;
-                    }
-                    HeapObject::ByteArray(bytes) => {
-                        println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
-                        active_count += 1;
-                    }
-                    HeapObject::Closure(closure) => {
-                        println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
-                        active_count += 1;
-                    }
+                    // HeapObject::ByteArray(bytes) => {
+                    //     println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
+                    //     active_count += 1;
+                    // }
+                    // HeapObject::Closure(closure) => {
+                    //     println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
+                    //     active_count += 1;
+                    // }
                     _ => {
                         println!("  Heap[{}] Other: {:?}", idx, obj);
                         active_count += 1;

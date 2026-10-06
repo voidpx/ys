@@ -1,8 +1,6 @@
 use std::{cell::UnsafeCell, collections::HashMap, sync::{RwLock, atomic::AtomicU64}};
 
-use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, rt::{ARRAYTYPE, BYTEARRAYTYPE, CLOSURETYPE, Closure, 
-    HeapObject, ITERATORTYPE, IteratorValue, OBJECTTYPE, RANGETYPE, RangeValue, STRINGTYPE, UPVALUETYPE, UpValue, Value,
-    YSERRORTYPE, YsObject}};
+use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, rt::{ARRAYTYPE, BYTEARRAYTYPE, CLOSURETYPE, Closure, HeapObject, ITERATORTYPE, IteratorValue, OBJECTTYPE, RANGETYPE, RangeValue, STRINGTYPE, UPVALUETYPE, UpValue, Value, YSERRORTYPE, YsObject, YsResult}};
 
 #[derive(Debug)]
 pub struct Heap {
@@ -108,6 +106,14 @@ impl Heap {
         let o = ITERATORTYPE.alloc_object(iter);
         self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
     }
+    
+    pub fn alloc_opaque_value(&self, o: YsObject<()>) -> Value {
+        Value::OpaqueRef(self.alloc_opaque(o))
+    }
+
+    pub fn alloc_opaque(&self, o: YsObject<()>) -> usize {
+        self.alloc(HeapObject::Object(o))
+    }
 
     fn alloc(&self, obj: HeapObject) -> usize {
         let _lock = self.lock.write().unwrap();
@@ -125,15 +131,21 @@ impl Heap {
         }
     }
 
-    pub fn get_heap_object<T>(&self, idx: usize) -> Result<&mut YsObject<T>, YsError> {
+    pub fn get_heap_object_raw(&self, idx: usize) -> Result<&mut YsObject<()>, YsError> {
+        let o = self.get_heap_obj(idx)?;
+        o.get_object_raw()
+    }
+
+    fn get_heap_obj(&self, idx: usize) -> YsResult<&mut HeapObject> {
         let o = unsafe { &mut *self.objects.get() }
             .get_mut(idx)
             .ok_or_else(|| heap_ref_error!("Heap index {} is out of bounds", idx))?;
-        o.get_as_object()
-        // match o {
-        //     HeapObject::Object(obj) => Ok(YsObject::<T>::from_raw(obj)),
-        //     _ => Err(heap_ref_error!("UAF error: {}", idx)),
-        // }
+        Ok(o)
+    }
+
+    pub fn get_heap_object<T>(&self, idx: usize) -> Result<&mut YsObject<T>, YsError> {
+        let o = self.get_heap_obj(idx)?;
+        o.get_object()
     }
 
 

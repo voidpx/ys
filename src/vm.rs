@@ -1,11 +1,29 @@
 use std::{
-    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, 
-    sync::{Arc, Condvar, Mutex, RwLock, atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Release}}}, 
+    cell::{RefCell, UnsafeCell},
+    collections::{HashMap, VecDeque},
+    ops::DerefMut,
+    sync::{
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{
+            AtomicU32, AtomicU64,
+            Ordering::{Acquire, Release},
+        },
+    },
     thread::{self, JoinHandle},
 };
 
 use crate::{
-    builtin, error::{YsError, YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError}}, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{CallFrame, CallResult, CallStack, Closure, INTEGER_TYPE, IteratorValue, RangeValue, Stack, UpValue, Value::{self, ClosureRef}}, utility::Monitored, yr::{YrExecState, YrState::{self, RUNNABLE, STOPPED, WAITING}, YsRoutine},
+    builtin, error::{
+        YsError,
+        YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError},
+    }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
+        CallFrame, CallResult, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue,
+        Value::{self, ClosureRef},
+    }, utility::Monitored, vm_error, yr::{
+        YrExecState,
+        YrState::{self, RUNNABLE, STOPPED, WAITING},
+        YsRoutine,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -16,20 +34,19 @@ pub struct LoadedModule {
 
 impl LoadedModule {
     pub fn new(module: &'static Module) -> Self {
-        Self {module, exports: Box::leak(Box::new(UnsafeCell::new(HashMap::new())))}
+        Self {
+            module,
+            exports: Box::leak(Box::new(UnsafeCell::new(HashMap::new()))),
+        }
     }
 
     pub fn add_export(&self, name: String, v: Value) -> &Self {
-        let m = unsafe {
-            &mut *self.exports.get()
-        };
+        let m = unsafe { &mut *self.exports.get() };
         m.insert(name, v);
         self
     }
     pub fn get_exports(&self) -> &HashMap<String, Value> {
-        let m = unsafe {
-            &mut *self.exports.get()
-        };
+        let m = unsafe { &mut *self.exports.get() };
         m
     }
 }
@@ -78,10 +95,10 @@ pub struct YsVM {
 
     pub workers: RwLock<HashMap<u64, Arc<YsThread>>>,
     pub modules: RwLock<ModuleList>,
-    
+
     // mutate only before any new threads are started
     pub mloaders: UnsafeCell<Vec<&'static dyn ModuleLoader>>,
-    
+
     pub runq: RunQueue,
     pub ys_routines: Monitored<HashMap<u64, Arc<YsRoutine>>>,
     pub config: YsVMConfig,
@@ -115,7 +132,7 @@ pub fn cur_yr() -> Option<Arc<YsRoutine>> {
 
 pub fn cur_vm() -> Arc<YsVM> {
     do_with_cur_thread(|t| t.vm.clone())
-}   
+}
 
 pub fn set_cur_yr(yr: Option<Arc<YsRoutine>>) {
     do_with_cur_thread(|t| t.cur_yr = yr);
@@ -141,15 +158,18 @@ impl RunQueue {
         let ctid = cur_thread_id();
         let mut l = self.q.lock().unwrap();
         loop {
-            let found: Option<usize> = l.iter().position(|r| Some(r.state().exec_thread_id)
-                .filter(|&tid| tid < 0 || tid as u64 == ctid).is_some());
+            let found: Option<usize> = l.iter().position(|r| {
+                Some(r.state().exec_thread_id)
+                    .filter(|&tid| tid < 0 || tid as u64 == ctid)
+                    .is_some()
+            });
             if let Some(i) = found {
                 let yr = l.remove(i).unwrap();
                 // println!("thread: {} picked yr: {}", ctid, yr.id);
                 return yr;
             } else if !l.is_empty() {
                 // there are tasks in the queue, but they all belong to other threads, wake up one
-                self.cond.notify_one();              
+                self.cond.notify_one();
             }
             self.waiters.fetch_add(1, Acquire);
             l = self.cond.wait(l).unwrap();
@@ -162,7 +182,10 @@ impl RunQueue {
         let mut l = self.q.lock().unwrap();
         // println!("enqueueing yr: {}", r.id);
         l.push_back(r);
-        if self.waiters.load(Acquire) == 0 && cur_vm().workers.read().unwrap().len() < thread::available_parallelism().unwrap().get() {
+        if self.waiters.load(Acquire) == 0
+            && cur_vm().workers.read().unwrap().len()
+                < thread::available_parallelism().unwrap().get()
+        {
             // no one is waiting
             cur_vm().new_worker();
         }
@@ -217,9 +240,7 @@ impl YsVM {
     }
 
     pub fn get_module_loaders(&self) -> &'static Vec<&'static dyn ModuleLoader> {
-        unsafe {
-            &*self.mloaders.get()   
-        }
+        unsafe { &*self.mloaders.get() }
     }
 
     pub fn new_yr(
@@ -246,7 +267,7 @@ impl YsVM {
             a.push(this);
         }
         a.append(&mut args.clone());
-        
+
         // newly create, fine without locking
         r.state().call_stack.frames.push(CallFrame::new(
             self,
@@ -276,26 +297,37 @@ impl YsVM {
     ) -> Result<Option<Value>, YsError> {
         let mut ret_value: Option<Value> = None;
         if module.ex_module.is_none() {
-            let f = module
-                .load_function("__init__@0")
-                .ok_or_else(|| YsError::with_kind_message( YsErrorKind::RuntimeError, format!("Module init function not found: {}", &module.name)))?;
+            let f = module.load_function("__init__@0").ok_or_else(|| {
+                YsError::with_kind_message(
+                    YsErrorKind::RuntimeError,
+                    format!("Module init function not found: {}", &module.name),
+                )
+            })?;
             let r = self.call_func(module_idx, f.0, Vec::new())?;
             match r {
-                CallResult::Return(ret) => {ret_value = ret;}
-                _ => {panic!("unreachable");}
+                CallResult::Return(ret) => {
+                    ret_value = ret;
+                }
+                _ => {
+                    panic!("unreachable");
+                }
             }
         } else {
             let lm = self.get_module(module_idx)?;
-            module.functions.iter().enumerate().for_each(|f|{
+            module.functions.iter().enumerate().for_each(|f| {
                 let closure = self.make_closure(module_idx, f.0, Vec::new(), None);
                 lm.add_export(f.1.name.clone(), closure);
-            }); 
+            });
         }
         module.init_done();
         Ok(ret_value)
     }
 
-    fn init_add_module(self: &Arc<Self>, m: &'static Module, path: Option<&str>) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
+    fn init_add_module(
+        self: &Arc<Self>,
+        m: &'static Module,
+        path: Option<&str>,
+    ) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         let idx: usize;
         {
             let mut lock = self.modules.write().unwrap();
@@ -318,10 +350,14 @@ impl YsVM {
         return Ok((list.modules[idx], idx, ret_value));
     }
 
-    fn do_for_each_loader<P>(self: &Arc<Self>, p: P, f: impl Fn(&dyn ModuleLoader, P) 
-        -> Result<Module, YsError>) -> Result<&'static Module, YsError>
-        where P: Copy
-     {
+    fn do_for_each_loader<P>(
+        self: &Arc<Self>,
+        p: P,
+        f: impl Fn(&dyn ModuleLoader, P) -> Result<Module, YsError>,
+    ) -> Result<&'static Module, YsError>
+    where
+        P: Copy,
+    {
         let mut err: Option<YsError> = None;
 
         for m in self.get_module_loaders() {
@@ -336,17 +372,18 @@ impl YsVM {
         if let Some(e) = err {
             return Err(e);
         } else {
-            return Err(YsError::with_kind_message(VMError, "No module loader".to_string()));
+            return Err(YsError::with_kind_message(
+                VMError,
+                "No module loader".to_string(),
+            ));
         }
-    } 
+    }
 
     fn load_module_from_path(self: &Arc<Self>, path: &str) -> Result<&'static Module, YsError> {
-        let m = self.do_for_each_loader(path, |l, p| {
-            l.resolve_load(p)
-        })?;
+        let m = self.do_for_each_loader(path, |l, p| l.resolve_load(p))?;
         Ok(m)
     }
-    
+
     fn load_module_from_bc(self: &Arc<Self>, bc: &[u8]) -> Result<&'static Module, YsError> {
         let m = self.do_for_each_loader(bc, |l, b| {
             let mut r: &[u8] = b;
@@ -360,7 +397,10 @@ impl YsVM {
         module
     }
 
-    pub fn load_module(self: &Arc<Self>, path: &str) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
+    pub fn load_module(
+        self: &Arc<Self>,
+        path: &str,
+    ) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
@@ -374,13 +414,16 @@ impl YsVM {
         self.init_add_module(m, Some(path))
     }
 
-    pub fn load_module_bc(self: &Arc<Self>, bc: &[u8]) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
+    pub fn load_module_bc(
+        self: &Arc<Self>,
+        bc: &[u8],
+    ) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
         let m = self.load_module_from_bc(bc)?;
         self.init_add_module(m, None)
     }
 
     pub fn register_mloader(&self, mloader: &'static dyn ModuleLoader) {
-        let reg = unsafe {&mut *self.mloaders.get()};
+        let reg = unsafe { &mut *self.mloaders.get() };
         reg.push(mloader);
     }
 
@@ -397,7 +440,7 @@ impl YsVM {
     fn init(self: &Arc<Self>) {
         // set the thread for the vm
         CUR_THREAD.set(Some(Arc::new(Mutex::new(YsThread::new(self.clone())))));
-        start_event_poller(|f|{
+        start_event_poller(|f| {
             self.new_thread(f);
         });
         self.register_std();
@@ -413,11 +456,15 @@ impl YsVM {
     }
 
     fn handle_mod_err(self: &Arc<Self>, e: YsError) {
-        eprintln!("Error: {}. trace:\n{}", e.message.as_deref().unwrap_or(""), e.stack_trace.format());
+        eprintln!(
+            "Error: {}. trace:\n{}",
+            e.message.as_deref().unwrap_or(""),
+            e.stack_trace.format()
+        );
     }
 
     /// Find & load the module from mod_path and run
-    pub fn run(self: Arc<Self>, mod_path: &str) -> u8{ 
+    pub fn run(self: Arc<Self>, mod_path: &str) -> u8 {
         self.init();
         // load executes the module
         let r = self.load_module(mod_path);
@@ -471,14 +518,14 @@ impl YsVM {
     /// Block until every spawned Y routine has stopped. Returns immediately when
     /// no Y routine was ever spawned.
     fn wait_for_routines(&self) {
-        self.ys_routines.wait_until(|rs| {
-            rs.values().all(|r| r.state().state == STOPPED)
-        });
+        self.ys_routines
+            .wait_until(|rs| rs.values().all(|r| r.state().state == STOPPED));
     }
 
     fn new_thread<F>(self: &Arc<Self>, f: F) -> Arc<Mutex<YsThread>>
-        where F: FnOnce() -> () + Send + 'static
-     {
+    where
+        F: FnOnce() -> () + Send + 'static,
+    {
         let v = self.clone();
         let t = Arc::new(Mutex::new(YsThread::new(self.clone())));
         {
@@ -530,7 +577,10 @@ impl YsVM {
         let idx = match c {
             ClosureRef(i) => i,
             _ => {
-                return Err(YsError::with_kind_message(RuntimeError, "Invalid closure reference".to_string()));
+                return Err(YsError::with_kind_message(
+                    RuntimeError,
+                    "Invalid closure reference".to_string(),
+                ));
             }
         };
         return self.heap.get_closure(idx);
@@ -607,14 +657,14 @@ impl YsVM {
     ) -> Result<(), YsError> {
         let _lock = yr.lock();
         let r = yr.state();
-        
+
         r.state = YrState::RUNNING;
         let mut steps: u32 = 0;
         loop {
             {
                 let ret = self.step(&mut r.stack, &mut r.call_stack);
                 steps += 1;
-                
+
                 if let Ok(b) = ret {
                     match b {
                         StepResult::Return => {
@@ -704,10 +754,9 @@ impl YsVM {
 
     pub fn get_module(&self, idx: usize) -> Result<LoadedModule, YsError> {
         let mlist = &*self.modules.read().unwrap();
-        let m = *mlist
-            .modules
-            .get(idx)
-            .ok_or_else(|| YsError::with_kind_message(VMError, format!("Module not found, idx: {}", idx)))?;
+        let m = *mlist.modules.get(idx).ok_or_else(|| {
+            YsError::with_kind_message(VMError, format!("Module not found, idx: {}", idx))
+        })?;
         Ok(m)
     }
 
@@ -723,13 +772,17 @@ impl YsVM {
 
     fn fetch_next_u32(frame: &mut CallFrame, func: &Function) -> Result<u32, YsError> {
         if frame.ip + 4 > func.instructions.len() {
-            return Err(YsError::with_kind_message(VMError, "Unexpected EOF reading u32 operand".to_string()));
+            return Err(YsError::with_kind_message(
+                VMError,
+                "Unexpected EOF reading u32 operand".to_string(),
+            ));
         }
         let bytes = &func.instructions[frame.ip..frame.ip + 4];
         frame.ip += 4;
         Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
+    /// one step, one YS instruction, or a native function call.
     fn step(
         self: &Arc<Self>,
         stack: &mut Stack,
@@ -745,12 +798,7 @@ impl YsVM {
             // not YS code
             let mut args = Vec::new();
             args.extend(frame.local_variables.iter().map(|(v, _)| *v));
-            let r = m.interpreter.call(
-                self.clone(),
-                module,
-                func,
-                &args,
-            )?;
+            let r = m.interpreter.call(self.clone(), module, func, &args)?;
             match r {
                 CallResult::Return(val) => {
                     if let Some(result) = val {
@@ -761,7 +809,7 @@ impl YsVM {
                     return Ok(StepResult::Return);
                 }
                 CallResult::Yield => {
-                    // this function call has finished, but the yr maybe 
+                    // this function call has finished, but the yr maybe
                     stack.push(Value::Null);
                     self.pop_frame(call_stack);
                     return Ok(StepResult::Yield);
@@ -771,14 +819,13 @@ impl YsVM {
                     return Ok(StepResult::Yield);
                 }
             }
-
         }
 
         if frame.ip >= func.instructions.len() {
             // shouldn't happen for a properly compiled function
             return Ok(StepResult::Return);
         }
-        
+
         let this_ip = frame.ip; // save this
         let opcode_byte = func.instructions[frame.ip];
         frame.ip += 1;
@@ -808,17 +855,17 @@ impl YsVM {
             }
             OpCode::CONST => {
                 let const_idx = Self::fetch_next_u32(frame, func)? as usize;
-                let constant = module
-                    .get_constant(const_idx)
-                    .ok_or_else(|| YsError::with_kind_message(VMError, format!("Invalid constant index {}", const_idx)))?;
+                let constant = module.get_constant(const_idx).ok_or_else(|| {
+                    vm_error!("Invalid constant index {}", const_idx)
+                })?;
                 match constant {
                     Constant::Null => stack.push(Value::Null),
                     Constant::Integer(i) => stack.push(Value::Integer(*i)),
                     Constant::Float(f) => stack.push(Value::Float(*f)),
                     Constant::Bool(b) => stack.push(Value::Bool(*b)),
                     Constant::String(s) => {
-                        let idx = self.heap.alloc_string(s.clone());
-                        stack.push(Value::StringRef(idx));
+                        let v = self.heap.alloc_string_value(s.clone());
+                        stack.push(v);
                     }
                     Constant::Function(fn_idx) => {
                         let closure_val =
@@ -827,35 +874,10 @@ impl YsVM {
                     }
                 }
             }
-            OpCode::CONST_0 => {
-                stack.push(Value::Integer(0));
-            }
-            OpCode::CONST_1 => {
-                stack.push(Value::Integer(1));
-            }
-            OpCode::CONST_2 => {
-                stack.push(Value::Integer(2));
-            }
-            OpCode::CONST_3 => {
-                stack.push(Value::Integer(3));
-            }
-            OpCode::CONST_4 => {
-                stack.push(Value::Integer(4));
-            }
-            OpCode::CONST_5 => {
-                stack.push(Value::Integer(5));
-            }
-            OpCode::CONST_6 => {
-                stack.push(Value::Integer(6));
-            }
-            OpCode::CONST_7 => {
-                stack.push(Value::Integer(7));
-            }
-            OpCode::CONST_8 => {
-                stack.push(Value::Integer(8));
-            }
-            OpCode::CONST_9 => {
-                stack.push(Value::Integer(9));
+
+            OpCode::CONST_0 | OpCode::CONST_1 | OpCode::CONST_2  | OpCode::CONST_3 | OpCode::CONST_4 | 
+            OpCode::CONST_5 | OpCode::CONST_6 | OpCode::CONST_7 | OpCode::CONST_8 | OpCode::CONST_9 => {
+                stack.push(Value::Integer(opcode as i64 - OpCode::CONST_0 as i64));
             }
             OpCode::CONST_TRUE => {
                 stack.push(Value::Bool(true));
@@ -866,7 +888,7 @@ impl YsVM {
             OpCode::LOAD => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
                 if idx >= frame.local_variables.len() {
-                    return Err(YsError::with_kind_message(VMError, format!("Local variable index {} out of bounds", idx)));
+                    return Err(vm_error!("Local variable index {} out of bounds", idx));
                 }
                 stack.push(frame.local_variables[idx].0);
             }
@@ -886,141 +908,196 @@ impl YsVM {
                 let val = stack.peek()?;
                 stack.push(val);
             }
-            OpCode::ADD => {
+            OpCode::ADD | OpCode::SUB | OpCode::MUL | OpCode::DIV | OpCode::MOD => {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x + y)),
-                    _ => match (&a, &b) {
-                        (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x + y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            stack.push(Value::Float(*x as f64 + y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            stack.push(Value::Float(x + *y as f64))
-                        }
-                        (Value::Float(x), Value::Bool(y)) => {
-                            stack.push(Value::Float(x + if *y { 1.0 } else { 0.0 }))
-                        }
-                        (Value::Bool(x), Value::Float(y)) => {
-                            stack.push(Value::Float(if *x { 1.0 } else { 0.0 } + y))
-                        }
-                        (Value::StringRef(x), Value::StringRef(y)) => {
-                            let s1 = self.heap.get_string(*x)?.to_string();
-                            let s2 = self.heap.get_string(*y)?.to_string();
-                            let new_s = s1 + &s2;
-                            let new_idx = self.heap.alloc_string(new_s);
-                            stack.push(Value::StringRef(new_idx));
-                        }
-                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for ADD: {:?} and {:?}", a, b))),
-                    },
-                }
-            }
-            OpCode::SUB => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x - y)),
-                    _ => match (&a, &b) {
-                        (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x - y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            stack.push(Value::Float(*x as f64 - y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            stack.push(Value::Float(x - *y as f64))
-                        }
-                        (Value::Float(x), Value::Bool(y)) => {
-                            stack.push(Value::Float(x - if *y { 1.0 } else { 0.0 }))
-                        }
-                        (Value::Bool(x), Value::Float(y)) => {
-                            stack.push(Value::Float(if *x { 1.0 } else { 0.0 } - y))
-                        }
-                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for SUB: {:?} and {:?}", a, b))),
-                    },
-                }
-            }
-            OpCode::MUL => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x * y)),
-                    _ => match (&a, &b) {
-                        (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x * y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            stack.push(Value::Float(*x as f64 * y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            stack.push(Value::Float(x * *y as f64))
-                        }
-                        (Value::Float(x), Value::Bool(y)) => {
-                            stack.push(Value::Float(x * if *y { 1.0 } else { 0.0 }))
-                        }
-                        (Value::Bool(x), Value::Float(y)) => {
-                            stack.push(Value::Float(if *x { 1.0 } else { 0.0 } * y))
-                        }
-                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for MUL: {:?} and {:?}", a, b))),
-                    },
-                }
-            }
-            OpCode::DIV => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => {
-                        if y == 0 {
-                            return Err(YsError::with_kind_message(DivisionByZero, "Division by zero".to_string()));
-                        }
-                        stack.push(Value::Integer(x / y));
+                let t = a.get_type(&self.heap)?;
+                let op = match opcode {
+                    OpCode::ADD => t.operators.add,
+                    OpCode::SUB => t.operators.sub,
+                    OpCode::MUL => t.operators.mul,
+                    OpCode::DIV => t.operators.div,
+                    OpCode::MOD => t.operators.rem,
+                    _ => { return Err(vm_error!("unreachable"));}
+                };
+                if let Some(add) = op {
+                    let r = add(a, std::slice::from_ref(&b))?;
+                    if let CallResult::Return(Some(ret)) = r {
+                        stack.push(ret);
                     }
-                    _ => match (&a, &b) {
-                        (Value::Float(x), Value::Float(y)) => {
-                            stack.push(Value::Float(x / y));
-                        }
-                        (Value::Integer(x), Value::Float(y)) => {
-                            stack.push(Value::Float(*x as f64 / y));
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            stack.push(Value::Float(x / *y as f64));
-                        }
-                        (Value::Float(x), Value::Bool(y)) => {
-                            let d = if *y {
-                                1.0
-                            } else {
-                                0.0
-                            };
-                            stack.push(Value::Float(x / d));
-                        }
-                        (Value::Bool(x), Value::Float(y)) => {
-                            stack.push(Value::Float(if *x { 1.0 } else { 0.0 } / y));
-                        }
-                        _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid types for DIV: {:?} and {:?}", a, b))),
-                    },
                 }
             }
-            OpCode::MOD => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => {
-                        if y == 0 {
-                            return Err(YsError::with_kind_message(DivisionByZero, "Modulo by zero".to_string()));
-                        }
-                        stack.push(Value::Integer(x % y));
-                    }
-                    _ => match (&a, &b) {
-                        (Value::Float(x), Value::Float(y)) => {
-                            stack.push(Value::Float(x % y));
-                        }
-                        (Value::Integer(x), Value::Float(y)) => {
-                            stack.push(Value::Float(*x as f64 % y));
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            stack.push(Value::Float(x % *y as f64));
-                        }
-                        _ => return Err(YsError::with_kind_message(TypeError, format!("Invalid types for MOD: {:?} and {:?}", a, b))),
-                    },
-                }
-            }
+
+            // OpCode::ADD => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     let t = a.get_type(&self.heap)?;
+            //     if let Some(add) = t.operators.add {
+            //         let r = add(a, std::slice::from_ref(&b))?;
+            //         if let CallResult::Return(Some(ret)) = r {
+            //             stack.push(ret);
+            //         }
+            //     }
+                
+            //     match (Self::as_int(&a), Self::as_int(&b)) {
+            //         (Some(x), Some(y)) => stack.push(Value::Integer(x + y)),
+            //         _ => match (&a, &b) {
+            //             (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x + y)),
+            //             (Value::Integer(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(*x as f64 + y))
+            //             }
+            //             (Value::Float(x), Value::Integer(y)) => {
+            //                 stack.push(Value::Float(x + *y as f64))
+            //             }
+            //             (Value::Float(x), Value::Bool(y)) => {
+            //                 stack.push(Value::Float(x + if *y { 1.0 } else { 0.0 }))
+            //             }
+            //             (Value::Bool(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } + y))
+            //             }
+            //             (Value::StringRef(x), Value::StringRef(y)) => {
+            //                 let s1 = self.heap.get_string(*x)?.to_string();
+            //                 let s2 = self.heap.get_string(*y)?.to_string();
+            //                 let new_s = s1 + &s2;
+            //                 let new_idx = self.heap.alloc_string(new_s);
+            //                 stack.push(Value::StringRef(new_idx));
+            //             }
+            //             _ => {
+            //                 return Err(YsError::with_kind_message(
+            //                     TypeError,
+            //                     format!("Invalid types for ADD: {:?} and {:?}", a, b),
+            //                 ));
+            //             }
+            //         },
+            //     }
+            // }
+            // OpCode::SUB => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     match (Self::as_int(&a), Self::as_int(&b)) {
+            //         (Some(x), Some(y)) => stack.push(Value::Integer(x - y)),
+            //         _ => match (&a, &b) {
+            //             (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x - y)),
+            //             (Value::Integer(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(*x as f64 - y))
+            //             }
+            //             (Value::Float(x), Value::Integer(y)) => {
+            //                 stack.push(Value::Float(x - *y as f64))
+            //             }
+            //             (Value::Float(x), Value::Bool(y)) => {
+            //                 stack.push(Value::Float(x - if *y { 1.0 } else { 0.0 }))
+            //             }
+            //             (Value::Bool(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } - y))
+            //             }
+            //             _ => {
+            //                 return Err(YsError::with_kind_message(
+            //                     TypeError,
+            //                     format!("Invalid types for SUB: {:?} and {:?}", a, b),
+            //                 ));
+            //             }
+            //         },
+            //     }
+            // }
+            // OpCode::MUL => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     match (Self::as_int(&a), Self::as_int(&b)) {
+            //         (Some(x), Some(y)) => stack.push(Value::Integer(x * y)),
+            //         _ => match (&a, &b) {
+            //             (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x * y)),
+            //             (Value::Integer(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(*x as f64 * y))
+            //             }
+            //             (Value::Float(x), Value::Integer(y)) => {
+            //                 stack.push(Value::Float(x * *y as f64))
+            //             }
+            //             (Value::Float(x), Value::Bool(y)) => {
+            //                 stack.push(Value::Float(x * if *y { 1.0 } else { 0.0 }))
+            //             }
+            //             (Value::Bool(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } * y))
+            //             }
+            //             _ => {
+            //                 return Err(YsError::with_kind_message(
+            //                     TypeError,
+            //                     format!("Invalid types for MUL: {:?} and {:?}", a, b),
+            //                 ));
+            //             }
+            //         },
+            //     }
+            // }
+            // OpCode::DIV => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     match (Self::as_int(&a), Self::as_int(&b)) {
+            //         (Some(x), Some(y)) => {
+            //             if y == 0 {
+            //                 return Err(YsError::with_kind_message(
+            //                     DivisionByZero,
+            //                     "Division by zero".to_string(),
+            //                 ));
+            //             }
+            //             stack.push(Value::Integer(x / y));
+            //         }
+            //         _ => match (&a, &b) {
+            //             (Value::Float(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(x / y));
+            //             }
+            //             (Value::Integer(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(*x as f64 / y));
+            //             }
+            //             (Value::Float(x), Value::Integer(y)) => {
+            //                 stack.push(Value::Float(x / *y as f64));
+            //             }
+            //             (Value::Float(x), Value::Bool(y)) => {
+            //                 let d = if *y { 1.0 } else { 0.0 };
+            //                 stack.push(Value::Float(x / d));
+            //             }
+            //             (Value::Bool(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } / y));
+            //             }
+            //             _ => {
+            //                 return Err(YsError::with_kind_message(
+            //                     TypeError,
+            //                     format!("Invalid types for DIV: {:?} and {:?}", a, b),
+            //                 ));
+            //             }
+            //         },
+            //     }
+            // }
+            // OpCode::MOD => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     match (Self::as_int(&a), Self::as_int(&b)) {
+            //         (Some(x), Some(y)) => {
+            //             if y == 0 {
+            //                 return Err(YsError::with_kind_message(
+            //                     DivisionByZero,
+            //                     "Modulo by zero".to_string(),
+            //                 ));
+            //             }
+            //             stack.push(Value::Integer(x % y));
+            //         }
+            //         _ => match (&a, &b) {
+            //             (Value::Float(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(x % y));
+            //             }
+            //             (Value::Integer(x), Value::Float(y)) => {
+            //                 stack.push(Value::Float(*x as f64 % y));
+            //             }
+            //             (Value::Float(x), Value::Integer(y)) => {
+            //                 stack.push(Value::Float(x % *y as f64));
+            //             }
+            //             _ => {
+            //                 return Err(YsError::with_kind_message(
+            //                     TypeError,
+            //                     format!("Invalid types for MOD: {:?} and {:?}", a, b),
+            //                 ));
+            //             }
+            //         },
+            //     }
+            // }
             OpCode::EQ => {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
@@ -1060,7 +1137,8 @@ impl YsVM {
                     args.push(stack.pop()?);
                 }
 
-                if is_yr { // start another Y routine
+                if is_yr {
+                    // start another Y routine
                     args.reverse();
                     let r = self.new_yr(closure_val, args, true)?;
                     stack.push(Value::YrRef(r.id));
@@ -1076,13 +1154,19 @@ impl YsVM {
                         }
                         Value::Integer(i) => (module_idx, i as usize, None),
                         _ => {
-                            return Err(YsError::with_kind_message( RuntimeError, format!("CALL target must be closure or function index, got {:?}", closure_val)));
+                            return Err(YsError::with_kind_message(
+                                RuntimeError,
+                                format!(
+                                    "CALL target must be closure or function index, got {:?}",
+                                    closure_val
+                                ),
+                            ));
                         }
                     };
 
-                    let mut target_module_idx = call.0;
-                    let mut target_func_idx = call.1;
-                   
+                    let target_module_idx = call.0;
+                    let target_func_idx = call.1;
+
                     if call.2.is_some() {
                         args.push(call.2.unwrap());
                     }
@@ -1096,7 +1180,6 @@ impl YsVM {
                         args,
                         closure_val,
                     )?);
-
                 }
             }
             OpCode::AWAIT => {
@@ -1105,7 +1188,10 @@ impl YsVM {
                     Value::YrRef(i) => {
                         let cur = cur_yr().unwrap();
                         if i == cur_yr().unwrap().id {
-                            return Err(YsError::with_kind_message(VMError, "A Y routine cannot wait on itself".to_owned()));
+                            return Err(YsError::with_kind_message(
+                                VMError,
+                                "A Y routine cannot wait on itself".to_owned(),
+                            ));
                         }
                         let r = self.ys_routines.do_read(|m| {
                             let r = m.get(&i);
@@ -1133,11 +1219,13 @@ impl YsVM {
                                 frame.ip = this_ip;
                                 return Ok(StepResult::Yield); // yield to other yr until this is awoken
                             }
-
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message(VMError, "Not an awaitable".to_owned()));
+                        return Err(YsError::with_kind_message(
+                            VMError,
+                            "Not an awaitable".to_owned(),
+                        ));
                     }
                 }
             }
@@ -1151,61 +1239,56 @@ impl YsVM {
                 return Ok(StepResult::Return);
             }
             OpCode::NEW_OBJ => {
-                let idx = self.heap.alloc_object();
-                stack.push(Value::ObjectRef(idx));
+                let o = self.heap.alloc_object_value();
+                stack.push(o);
             }
             OpCode::GET_ATTR => {
                 let key_val = stack.pop()?;
-                let key = match key_val {
-                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                    _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("GET_ATTR attribute name must be a string, got {:?}", key_val)));
-                    }
-                };
+                let key = key_val.get_string(&self.heap)?;
                 let obj_val = stack.pop()?;
                 match obj_val {
-                    Value::ObjectRef(obj_idx) => {
-                        let obj_map = self.heap.get_object(obj_idx)?;
-                        let val = obj_map.get(&key).cloned().unwrap_or(Value::Null);
-                        if let ClosureRef(c) = val {
-                            self.heap.get_closure(c)?.this = Some(obj_val);
+                    Value::ObjectRef(_) => {
+                        let obj_map = obj_val.get_object(&self.heap)?;
+                        let val = obj_map.get(key).cloned().unwrap_or(Value::Null);
+                        if let ClosureRef(_) = val {
+                            val.get_closure(&self.heap)?.this = Some(obj_val);
                         }
                         stack.push(val);
                     }
                     Value::ModuleRef(mod_idx) => {
                         let callee_mod = &self.get_module(mod_idx)?;
-                        let attr = callee_mod.get_exports().get(&key);
-                        
+                        let attr = callee_mod.get_exports().get(key);
+
                         match attr {
                             Some(a) => stack.push(*a),
                             None => {
-                                return Err(YsError::with_kind_message( TypeError, 
-                                format!("Module {:?} does not export {:?}", &callee_mod.module.name, &key)));
+                                return Err(YsError::with_kind_message(
+                                    TypeError,
+                                    format!(
+                                        "Module {:?} does not export {:?}",
+                                        &callee_mod.module.name, key
+                                    ),
+                                ));
                             }
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("GET_ATTR target must be an object or module, got {:?}", obj_val)));
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!(
+                                "GET_ATTR target must be an object or module, got {:?}",
+                                obj_val
+                            ),
+                        ));
                     }
                 }
             }
             OpCode::SET_ATTR => {
                 let val = stack.pop()?;
                 let key_val = stack.pop()?;
-                let key = match key_val {
-                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                    _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("SET_ATTR attribute name must be a string, got {:?}", key_val)));
-                    }
-                };
+                let key = key_val.get_string(&self.heap)?.to_string();
                 let obj_val = stack.pop()?;
-                let obj_idx = match obj_val {
-                    Value::ObjectRef(idx) => idx,
-                    _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("SET_ATTR target must be an object, got {:?}", obj_val)));
-                    }
-                };
-                let obj_map = self.heap.get_object(obj_idx)?;
+                let obj_map = obj_val.get_object(&self.heap)?;
                 obj_map.insert(key, val);
             }
             OpCode::AND => {
@@ -1214,7 +1297,10 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x & y)),
                     _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise AND: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid types for bitwise AND: {:?} and {:?}", a, b),
+                        ));
                     }
                 }
             }
@@ -1223,7 +1309,12 @@ impl YsVM {
                 let a = stack.pop()?;
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x | y)),
-                    _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise OR: {:?} and {:?}", a, b))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid types for bitwise OR: {:?} and {:?}", a, b),
+                        ));
+                    }
                 }
             }
             OpCode::XOR => {
@@ -1232,7 +1323,10 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x ^ y)),
                     _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise XOR: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid types for bitwise XOR: {:?} and {:?}", a, b),
+                        ));
                     }
                 }
             }
@@ -1240,7 +1334,12 @@ impl YsVM {
                 let a = stack.pop()?;
                 match Self::as_int(&a) {
                     Some(x) => stack.push(Value::Integer(!x)),
-                    _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid type for bitwise NOT: {:?}", a))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid type for bitwise NOT: {:?}", a),
+                        ));
+                    }
                 }
             }
             OpCode::SHL => {
@@ -1249,7 +1348,10 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x << y)),
                     _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise SHL: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid types for bitwise SHL: {:?} and {:?}", a, b),
+                        ));
                     }
                 }
             }
@@ -1259,7 +1361,10 @@ impl YsVM {
                 match (Self::as_int(&a), Self::as_int(&b)) {
                     (Some(x), Some(y)) => stack.push(Value::Integer(x >> y)),
                     _ => {
-                        return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b)));
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b),
+                        ));
                     }
                 }
             }
@@ -1273,22 +1378,46 @@ impl YsVM {
                         let res = if y < 0 || y >= 64 { 0 } else { (x as u64) >> y };
                         stack.push(Value::Integer(res as i64));
                     }
-                    _ => return Err(YsError::with_kind_message( TypeError, format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b),
+                        ));
+                    }
                 }
             }
             OpCode::RANGE => {
-                let end = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got end: {:?}", stack.peek().ok())))?;
-                let start = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got non-integer start")))?;
+                let end = Self::as_int(&stack.pop()?).ok_or_else(|| {
+                    YsError::with_kind_message(
+                        TypeError,
+                        format!(
+                            "Range bounds must be integers, got end: {:?}",
+                            stack.peek().ok()
+                        ),
+                    )
+                })?;
+                let start = Self::as_int(&stack.pop()?).ok_or_else(|| {
+                    YsError::with_kind_message(
+                        TypeError,
+                        format!("Range bounds must be integers, got non-integer start"),
+                    )
+                })?;
                 let idx = self.heap.alloc_range(RangeValue::new_exclusive(start, end));
                 stack.push(Value::RangeRef(idx));
             }
             OpCode::RANGE_INC => {
-                let end = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got non-integer end")))?;
-                let start = Self::as_int(&stack.pop()?)
-                    .ok_or_else(|| YsError::with_kind_message( TypeError, format!("Range bounds must be integers, got non-integer start")))?;
+                let end = Self::as_int(&stack.pop()?).ok_or_else(|| {
+                    YsError::with_kind_message(
+                        TypeError,
+                        format!("Range bounds must be integers, got non-integer end"),
+                    )
+                })?;
+                let start = Self::as_int(&stack.pop()?).ok_or_else(|| {
+                    YsError::with_kind_message(
+                        TypeError,
+                        format!("Range bounds must be integers, got non-integer start"),
+                    )
+                })?;
                 let idx = self.heap.alloc_range(RangeValue::new_inclusive(start, end));
                 stack.push(Value::RangeRef(idx));
             }
@@ -1307,7 +1436,12 @@ impl YsVM {
                         let new_idx = self.heap.alloc_array(rev);
                         stack.push(Value::ArrayRef(new_idx));
                     }
-                    _ => return Err(YsError::with_kind_message( TypeError, format!("'.rev()' requires a range or an array, got {:?}", val))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("'.rev()' requires a range or an array, got {:?}", val),
+                        ));
+                    }
                 }
             }
             OpCode::ITER_NEW => {
@@ -1324,15 +1458,30 @@ impl YsVM {
                 };
                 // Validate iterable type up-front.
                 match val {
-                    Value::ArrayRef(_) | Value::StringRef(_) | Value::RangeRef(_) | Value::ObjectRef(_) => {}
-                    _ => return Err(YsError::with_kind_message( TypeError, format!("Cannot iterate over {:?}: not an array, string, range, or object", val))),
+                    Value::ArrayRef(_)
+                    | Value::StringRef(_)
+                    | Value::RangeRef(_)
+                    | Value::ObjectRef(_) => {}
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!(
+                                "Cannot iterate over {:?}: not an array, string, range, or object",
+                                val
+                            ),
+                        ));
+                    }
                 }
                 // Ranges advance from their `first` value; everything else from 0.
                 let pos = match val {
                     Value::RangeRef(idx) => self.heap.get_range(idx)?.first,
                     _ => 0,
                 };
-                let iter = IteratorValue { source: val, pos, keys };
+                let iter = IteratorValue {
+                    source: val,
+                    pos,
+                    keys,
+                };
                 let idx = self.heap.alloc_iterator(iter);
                 stack.push(Value::IteratorRef(idx));
             }
@@ -1340,7 +1489,12 @@ impl YsVM {
                 let it = stack.pop()?;
                 let it_idx = match it {
                     Value::IteratorRef(idx) => idx,
-                    _ => return Err(YsError::with_kind_message( TypeError, format!("ITER_NEXT requires an iterator, got {:?}", it))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            TypeError,
+                            format!("ITER_NEXT requires an iterator, got {:?}", it),
+                        ));
+                    }
                 };
                 // Snapshot the iterator state so we never hold both an
                 // immutable and a mutable borrow of `heap`.
@@ -1404,25 +1558,47 @@ impl YsVM {
                     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
                     _ => format!("{:?}", msg_val),
                 };
-                return Err(YsError::with_kind_message( CustomError("CUSTOM ERROR".to_string()), msg));
+                return Err(YsError::with_kind_message(
+                    CustomError("CUSTOM ERROR".to_string()),
+                    msg,
+                ));
             }
             OpCode::CLOSURE => {
                 let func_const_idx = Self::fetch_next_u32(frame, func)? as usize;
                 let callee_func_idx = match module.constants.get(func_const_idx) {
                     Some(Constant::Function(idx)) => *idx as usize,
                     _ => {
-                        return Err(YsError::with_kind_message( RuntimeError, format!("CLOSURE target constant {} is not a function", func_const_idx)));
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!(
+                                "CLOSURE target constant {} is not a function",
+                                func_const_idx
+                            ),
+                        ));
                     }
                 };
 
                 // Closures over native functions are not supported
-                let callee_func = module
-                    .functions
-                    .get(callee_func_idx).ok_or(YsError::with_kind_message(RuntimeError,
-                        format!("Couldn't find function in module '{}', index: '{}'", module.name.as_str(), callee_func_idx)))?;
+                let callee_func =
+                    module
+                        .functions
+                        .get(callee_func_idx)
+                        .ok_or(YsError::with_kind_message(
+                            RuntimeError,
+                            format!(
+                                "Couldn't find function in module '{}', index: '{}'",
+                                module.name.as_str(),
+                                callee_func_idx
+                            ),
+                        ))?;
                 if callee_func.is_native() {
-                    return Err(YsError::with_kind_message(RuntimeError,
-                        format!("Cannot create closure over native function '{}'", func.name.as_str())));
+                    return Err(YsError::with_kind_message(
+                        RuntimeError,
+                        format!(
+                            "Cannot create closure over native function '{}'",
+                            func.name.as_str()
+                        ),
+                    ));
                 }
 
                 let num_upvalues = Self::fetch_next_u32(frame, func)? as usize;
@@ -1520,11 +1696,14 @@ impl YsVM {
             }
             OpCode::LOAD_MODULE => {
                 let module_path_idx = Self::fetch_next_u32(frame, func)? as usize;
-                let module_path = match module.constants
-                    .get(module_path_idx)
-                {
+                let module_path = match module.constants.get(module_path_idx) {
                     Some(Constant::String(s)) => s.clone(),
-                    _ => return Err(YsError::with_kind_message( RuntimeError, "LOAD_MODULE arg must be a string constant".to_string())),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            "LOAD_MODULE arg must be a string constant".to_string(),
+                        ));
+                    }
                 };
                 let m = self.load_module(&module_path)?;
                 stack.push(Value::ModuleRef(m.1));
@@ -1536,7 +1715,12 @@ impl YsVM {
                         let len = self.heap.get_array(idx)?.len() as i64;
                         stack.push(Value::Integer(len));
                     }
-                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_LEN target must be an array, got {:?}", arr))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("ARRAY_LEN target must be an array, got {:?}", arr),
+                        ));
+                    }
                 }
             }
             OpCode::ARRAY_GET => {
@@ -1551,7 +1735,10 @@ impl YsVM {
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_GET index must be integer, got {:?}", index_val)));
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("ARRAY_GET index must be integer, got {:?}", index_val),
+                        ));
                     }
                 };
                 let arr = stack.pop()?;
@@ -1559,11 +1746,23 @@ impl YsVM {
                     Value::ArrayRef(idx) => {
                         let array = self.heap.get_array(idx)?;
                         if index >= array.len() {
-                            return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_GET index {} out of bounds (len {})", index, array.len())));
+                            return Err(YsError::with_kind_message(
+                                RuntimeError,
+                                format!(
+                                    "ARRAY_GET index {} out of bounds (len {})",
+                                    index,
+                                    array.len()
+                                ),
+                            ));
                         }
                         stack.push(array[index]);
                     }
-                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_GET target must be an array, got {:?}", arr))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("ARRAY_GET target must be an array, got {:?}", arr),
+                        ));
+                    }
                 }
             }
             OpCode::ARRAY_PUSH => {
@@ -1574,7 +1773,12 @@ impl YsVM {
                         self.heap.get_array(idx)?.push(value);
                         stack.push(Value::ArrayRef(idx));
                     }
-                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_PUSH target must be an array, got {:?}", arr))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("ARRAY_PUSH target must be an array, got {:?}", arr),
+                        ));
+                    }
                 }
             }
             OpCode::ARRAY_SET => {
@@ -1590,7 +1794,10 @@ impl YsVM {
                         }
                     }
                     _ => {
-                        return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_SET index must be integer, got {:?}", index_val)));
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("ARRAY_SET index must be integer, got {:?}", index_val),
+                        ));
                     }
                 };
                 let arr = stack.pop()?;
@@ -1598,11 +1805,23 @@ impl YsVM {
                     Value::ArrayRef(idx) => {
                         let array = self.heap.get_array(idx)?;
                         if index >= array.len() {
-                            return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_SET index {} out of bounds (len {})", index, array.len())));
+                            return Err(YsError::with_kind_message(
+                                RuntimeError,
+                                format!(
+                                    "ARRAY_SET index {} out of bounds (len {})",
+                                    index,
+                                    array.len()
+                                ),
+                            ));
                         }
                         array[index] = value;
                     }
-                    _ => return Err(YsError::with_kind_message( RuntimeError, format!("ARRAY_SET target must be an array, got {:?}", arr))),
+                    _ => {
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("ARRAY_SET target must be an array, got {:?}", arr),
+                        ));
+                    }
                 }
             }
             OpCode::TOSTR => {
@@ -1613,7 +1832,12 @@ impl YsVM {
                     Value::Float(f) => f.to_string(),
                     Value::Bool(b) => b.to_string(),
                     Value::Null => "null".to_string(),
-                    other => return Err(YsError::with_kind_message( RuntimeError, format!("TOSTR target must be a string, got {:?}", other))),
+                    other => {
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("TOSTR target must be a string, got {:?}", other),
+                        ));
+                    }
                 };
                 let idx = self.heap.alloc_string(s);
                 stack.push(Value::StringRef(idx));
@@ -1639,7 +1863,10 @@ impl YsVM {
                         stack.push(Value::ArrayRef(arr_idx));
                     }
                     _ => {
-                        return Err(YsError::with_kind_message( RuntimeError, format!("OBJECT_KEYS target must be an object, got {:?}", obj)));
+                        return Err(YsError::with_kind_message(
+                            RuntimeError,
+                            format!("OBJECT_KEYS target must be an object, got {:?}", obj),
+                        ));
                     }
                 }
             }
@@ -1689,7 +1916,10 @@ impl YsVM {
             (Value::Bool(x), Value::Bool(y)) => Ok(!x && *y), // false < true
             (Value::Bool(x), Value::Integer(y)) => Ok(if *x { 1 } else { 0 } < *y),
             (Value::Integer(x), Value::Bool(y)) => Ok(*x < if *y { 1 } else { 0 }),
-            _ => Err(YsError::with_kind_message(TypeError, format!("Invalid comparison between {:?} and {:?}", a, b))),
+            _ => Err(YsError::with_kind_message(
+                TypeError,
+                format!("Invalid comparison between {:?} and {:?}", a, b),
+            )),
         }
     }
 }
