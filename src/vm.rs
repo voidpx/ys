@@ -19,7 +19,7 @@ use crate::{
     }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
         CallFrame, CallResult, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue,
         Value::{self, ClosureRef},
-    }, utility::Monitored, vm_error, yr::{
+    }, type_error, utility::Monitored, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
         YsRoutine,
@@ -908,23 +908,28 @@ impl YsVM {
                 let val = stack.peek()?;
                 stack.push(val);
             }
-            OpCode::ADD | OpCode::SUB | OpCode::MUL | OpCode::DIV | OpCode::MOD => {
+            OpCode::ADD | OpCode::SUB | OpCode::MUL | OpCode::DIV | OpCode::MOD | OpCode::EQ | OpCode::LT => {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
                 let t = a.get_type(&self.heap)?;
+                
                 let op = match opcode {
                     OpCode::ADD => t.operators.add,
                     OpCode::SUB => t.operators.sub,
                     OpCode::MUL => t.operators.mul,
                     OpCode::DIV => t.operators.div,
                     OpCode::MOD => t.operators.rem,
+                    OpCode::EQ => t.operators.eq,
+                    OpCode::LT => t.operators.lt,
                     _ => { return Err(vm_error!("unreachable"));}
                 };
-                if let Some(add) = op {
-                    let r = add(a, std::slice::from_ref(&b))?;
+                if let Some(f) = op {
+                    let r = f(a, std::slice::from_ref(&b))?;
                     if let CallResult::Return(Some(ret)) = r {
                         stack.push(ret);
                     }
+                } else {
+                    return Err(type_error!("Invalid types for {}: {:?} and {:?}", opcode.to_string(), a, b));
                 }
             }
 
@@ -1098,18 +1103,18 @@ impl YsVM {
             //         },
             //     }
             // }
-            OpCode::EQ => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                let eq = self.values_equal(&a, &b);
-                stack.push(Value::Bool(if eq { true } else { false }));
-            }
-            OpCode::LT => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                let lt = self.values_less_than(&a, &b)?;
-                stack.push(Value::Bool(if lt { true } else { false }));
-            }
+            // OpCode::EQ => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     let eq = self.values_equal(&a, &b);
+            //     stack.push(Value::Bool(if eq { true } else { false }));
+            // }
+            // OpCode::LT => {
+            //     let b = stack.pop()?;
+            //     let a = stack.pop()?;
+            //     let lt = self.values_less_than(&a, &b)?;
+            //     stack.push(Value::Bool(if lt { true } else { false }));
+            // }
             OpCode::JMP => {
                 let addr = Self::fetch_next_u32(frame, func)? as usize;
                 frame.ip = addr;

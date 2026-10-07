@@ -493,11 +493,13 @@ pub struct Operators {
     pub mul: Option<ObjectMethod>,
     pub div: Option<ObjectMethod>,
     pub rem: Option<ObjectMethod>,
+    pub eq: Option<ObjectMethod>,
+    pub lt: Option<ObjectMethod>,
 }
 
 impl Operators {
     fn new() -> Self {
-        Self{add: None, sub: None, mul: None, div: None, rem: None}
+        Self{add: None, sub: None, mul: None, div: None, rem: None, eq: None, lt: None}
     }
 }
 
@@ -587,6 +589,8 @@ impl<T: Sized + 'static> YsObjectType<T> {
         t.operators.mul = t.methods.get("*").copied();
         t.operators.div = t.methods.get("/").copied();
         t.operators.rem = t.methods.get("%").copied();
+        t.operators.eq = t.methods.get("=").copied();
+        t.operators.lt = t.methods.get("<").copied();
         let p = Box::new(Object::new(t));
         let mp = Box::leak(p);
         mp.obj.obj.__type = *YS_TYPE_TYPE as *const YsObjectType<()>;
@@ -997,11 +1001,34 @@ macro_rules! numeric_binop {
     };
 }
 
+macro_rules! numeric_rel_op {
+    ($name:ident, $op:tt) => {
+        fn $name(a: Value, b: Value) -> YsResult<Value> {
+            match (a, b) {
+                (Value::Integer(x), Value::Integer(y)) => {
+                    Ok(Value::Bool(x $op y))}
+                (Value::Float(x), Value::Float(y)) =>
+                    Ok(Value::Bool(x $op y)),
+                (Value::Integer(x), Value::Float(y)) =>
+                    Ok(Value::Bool((x as f64) $op y)),
+                (Value::Float(x), Value::Integer(y)) =>
+                    Ok(Value::Bool(x $op y as f64)),
+                _ => Err(argument_error!(
+                    "Invalid types for {}: {:?} and {:?}",
+                    stringify!($op), a, b
+                )),
+            }
+        }
+    };
+}
+
 numeric_binop!(numeric_add, +);
 numeric_binop!(numeric_sub, -);
 numeric_binop!(numeric_mul, *);
 numeric_binop!(numeric_div, /);
 numeric_binop!(numeric_mod, %);
+numeric_rel_op!(numeric_equal, ==);
+numeric_rel_op!(numeric_less_than, <);
 
 #[ys_type(i64, "Integer")]
 impl BoolType {}
@@ -1038,8 +1065,20 @@ impl IntegerType {
         Ok(CallResult::Return(Some(numeric_mod(this, args[0])?)))
     }
 
+    #[method("=")]
+    pub fn equal(this: Value, args: &[Value]) -> FuncCallResult {
+        check_args(args, 1)?;
+        Ok(CallResult::Return(Some(numeric_equal(this, args[0])?)))
+    }
+
+    #[method("<")]
+    pub fn less_than(this: Value, args: &[Value]) -> FuncCallResult {
+        check_args(args, 1)?;
+        Ok(CallResult::Return(Some(numeric_less_than(this, args[0])?)))
+    }
+
     #[method]
-    pub fn as_float(this: Value, args: &[Value]) -> FuncCallResult {
+    pub fn as_float(this: Value, _args: &[Value]) -> FuncCallResult {
         match this {
             Value::Integer(i) => Ok(CallResult::Return(Some(Value::Float(i as f64)))),
             _ => Err(argument_error!("{:?} is not an Integer", this)),
@@ -1047,7 +1086,7 @@ impl IntegerType {
     }
 
     #[method]
-    pub fn as_bool(this: Value, args: &[Value]) -> FuncCallResult {
+    pub fn as_bool(this: Value, _args: &[Value]) -> FuncCallResult {
         match this {
             Value::Integer(i) => {
                 let b = if i == 0 { false } else { true };
