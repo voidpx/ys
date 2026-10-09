@@ -1087,7 +1087,7 @@ impl<'a> CodeGen<'a> {
                         self.bc.load(subject_slot);
                         self.gen_expr(start, scope)?;
                         self.bc.lt();
-                        self.emit_const(Constant::Integer(0));
+                        self.emit_const(Constant::Bool(false));
                         self.bc.eq();
                         self.emit_jz(&fail);
 
@@ -1097,7 +1097,7 @@ impl<'a> CodeGen<'a> {
                             self.gen_expr(end, scope)?;
                             self.bc.load(subject_slot);
                             self.bc.lt();
-                            self.emit_const(Constant::Integer(0));
+                            self.emit_const(Constant::Bool(false));
                             self.bc.eq();
                         } else {
                             // subject < end
@@ -1177,17 +1177,17 @@ impl<'a> CodeGen<'a> {
                     BinOp::Eq => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.eq(); }
                     BinOp::NotEq => {
                         self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
-                        self.bc.eq(); self.emit_const(Constant::Integer(0)); self.bc.eq();
+                        self.bc.eq(); self.emit_const(Constant::Bool(false)); self.bc.eq();
                     }
                     BinOp::Lt => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.lt(); }
                     BinOp::Gt => { self.gen_expr(right, scope)?; self.gen_expr(left, scope)?; self.bc.lt(); }
                     BinOp::GtEq => {
                         self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
-                        self.bc.lt(); self.emit_const(Constant::Integer(0)); self.bc.eq();
+                        self.bc.lt(); self.emit_const(Constant::Bool(false)); self.bc.eq();
                     }
                     BinOp::LtEq => {
                         self.gen_expr(right, scope)?; self.gen_expr(left, scope)?;
-                        self.bc.lt(); self.emit_const(Constant::Integer(0)); self.bc.eq();
+                        self.bc.lt(); self.emit_const(Constant::Bool(false)); self.bc.eq();
                     }
                     BinOp::BitAnd => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_and(); }
                     BinOp::BitOr  => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_or(); }
@@ -1236,7 +1236,7 @@ impl<'a> CodeGen<'a> {
                     }
                     UnOp::Not => {
                         self.gen_expr(operand, scope)?;
-                        self.emit_const(Constant::Integer(0));
+                        self.emit_const(Constant::Bool(false));
                         self.bc.eq();
                     }
                 }

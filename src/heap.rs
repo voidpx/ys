@@ -1,6 +1,17 @@
-use std::{cell::UnsafeCell, collections::HashMap, sync::{RwLock, atomic::AtomicU64}};
+use std::{
+    cell::UnsafeCell,
+    collections::HashMap,
+    sync::{RwLock, atomic::AtomicU64},
+};
 
-use crate::{error::{YsError, YsErrorKind::IndexOutOfBounds}, rt::{ARRAYTYPE, BYTEARRAYTYPE, CLOSURETYPE, Closure, HeapObject, ITERATORTYPE, IteratorValue, OBJECTTYPE, RANGETYPE, RangeValue, STRINGTYPE, UPVALUETYPE, UpValue, Value, YSERRORTYPE, YsObject, YsResult}};
+use crate::{
+    error::{YsError, YsErrorKind::IndexOutOfBounds},
+    rt::{
+        ARRAYTYPE, BYTEARRAYTYPE, CLOSURETYPE, Closure, HeapObject, ITERATORTYPE, IteratorValue,
+        OBJECTTYPE, RANGETYPE, RangeValue, STRINGTYPE, UPVALUETYPE, UpValue, Value, YSERRORTYPE,
+        YsObject, YsResult,
+    },
+};
 
 #[derive(Debug)]
 pub struct Heap {
@@ -12,7 +23,6 @@ pub struct Heap {
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
-
 macro_rules! heap_ref_error {
     ($($arg:tt)*) => {
         YsError::with_kind_message(IndexOutOfBounds, format!($($arg)*))
@@ -20,7 +30,6 @@ macro_rules! heap_ref_error {
 }
 
 impl Heap {
-
     pub fn new() -> Self {
         Heap {
             lock: RwLock::new(()),
@@ -41,7 +50,7 @@ impl Heap {
 
     pub fn alloc_upvalue(&self, v: UpValue) -> usize {
         let o = UPVALUETYPE.alloc_object(v);
-        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))  
+        self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
     }
 
     pub fn alloc_string_value(&self, s: String) -> Value {
@@ -72,7 +81,6 @@ impl Heap {
 
     pub fn alloc_byte_array_value(&self, bytes: Vec<u8>) -> Value {
         Value::ByteArrayRef(self.alloc_byte_array(bytes))
-
     }
 
     pub fn alloc_byte_array(&self, bytes: Vec<u8>) -> usize {
@@ -106,7 +114,7 @@ impl Heap {
         let o = ITERATORTYPE.alloc_object(iter);
         self.alloc(HeapObject::Object(YsObject::move_to_raw(o)))
     }
-    
+
     pub fn alloc_opaque_value(&self, o: YsObject<()>) -> Value {
         Value::OpaqueRef(self.alloc_opaque(o))
     }
@@ -148,7 +156,6 @@ impl Heap {
         o.get_object()
     }
 
-
     pub fn get_error(&self, idx: usize) -> Result<&mut YsError, YsError> {
         Ok(self.get_heap_object::<YsError>(idx)?.get_object())
     }
@@ -162,7 +169,9 @@ impl Heap {
     }
 
     pub fn get_object(&self, idx: usize) -> Result<&mut HashMap<String, Value>, YsError> {
-        Ok(self.get_heap_object::<HashMap<String, Value>>(idx)?.get_object())
+        Ok(self
+            .get_heap_object::<HashMap<String, Value>>(idx)?
+            .get_object())
     }
 
     pub fn get_byte_array(&self, idx: usize) -> Result<&mut Vec<u8>, YsError> {
@@ -178,11 +187,10 @@ impl Heap {
     }
 
     pub fn get_range(&self, idx: usize) -> Result<&mut RangeValue, YsError> {
-         Ok(self.get_heap_object::<RangeValue>(idx)?.get_object())
+        Ok(self.get_heap_object::<RangeValue>(idx)?.get_object())
     }
 
     pub fn get_iterator(&self, idx: usize) -> Result<&mut IteratorValue, YsError> {
         Ok(self.get_heap_object::<IteratorValue>(idx)?.get_object())
     }
-
 }

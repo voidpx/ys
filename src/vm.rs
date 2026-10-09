@@ -933,188 +933,6 @@ impl YsVM {
                 }
             }
 
-            // OpCode::ADD => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     let t = a.get_type(&self.heap)?;
-            //     if let Some(add) = t.operators.add {
-            //         let r = add(a, std::slice::from_ref(&b))?;
-            //         if let CallResult::Return(Some(ret)) = r {
-            //             stack.push(ret);
-            //         }
-            //     }
-                
-            //     match (Self::as_int(&a), Self::as_int(&b)) {
-            //         (Some(x), Some(y)) => stack.push(Value::Integer(x + y)),
-            //         _ => match (&a, &b) {
-            //             (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x + y)),
-            //             (Value::Integer(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(*x as f64 + y))
-            //             }
-            //             (Value::Float(x), Value::Integer(y)) => {
-            //                 stack.push(Value::Float(x + *y as f64))
-            //             }
-            //             (Value::Float(x), Value::Bool(y)) => {
-            //                 stack.push(Value::Float(x + if *y { 1.0 } else { 0.0 }))
-            //             }
-            //             (Value::Bool(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } + y))
-            //             }
-            //             (Value::StringRef(x), Value::StringRef(y)) => {
-            //                 let s1 = self.heap.get_string(*x)?.to_string();
-            //                 let s2 = self.heap.get_string(*y)?.to_string();
-            //                 let new_s = s1 + &s2;
-            //                 let new_idx = self.heap.alloc_string(new_s);
-            //                 stack.push(Value::StringRef(new_idx));
-            //             }
-            //             _ => {
-            //                 return Err(YsError::with_kind_message(
-            //                     TypeError,
-            //                     format!("Invalid types for ADD: {:?} and {:?}", a, b),
-            //                 ));
-            //             }
-            //         },
-            //     }
-            // }
-            // OpCode::SUB => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     match (Self::as_int(&a), Self::as_int(&b)) {
-            //         (Some(x), Some(y)) => stack.push(Value::Integer(x - y)),
-            //         _ => match (&a, &b) {
-            //             (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x - y)),
-            //             (Value::Integer(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(*x as f64 - y))
-            //             }
-            //             (Value::Float(x), Value::Integer(y)) => {
-            //                 stack.push(Value::Float(x - *y as f64))
-            //             }
-            //             (Value::Float(x), Value::Bool(y)) => {
-            //                 stack.push(Value::Float(x - if *y { 1.0 } else { 0.0 }))
-            //             }
-            //             (Value::Bool(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } - y))
-            //             }
-            //             _ => {
-            //                 return Err(YsError::with_kind_message(
-            //                     TypeError,
-            //                     format!("Invalid types for SUB: {:?} and {:?}", a, b),
-            //                 ));
-            //             }
-            //         },
-            //     }
-            // }
-            // OpCode::MUL => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     match (Self::as_int(&a), Self::as_int(&b)) {
-            //         (Some(x), Some(y)) => stack.push(Value::Integer(x * y)),
-            //         _ => match (&a, &b) {
-            //             (Value::Float(x), Value::Float(y)) => stack.push(Value::Float(x * y)),
-            //             (Value::Integer(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(*x as f64 * y))
-            //             }
-            //             (Value::Float(x), Value::Integer(y)) => {
-            //                 stack.push(Value::Float(x * *y as f64))
-            //             }
-            //             (Value::Float(x), Value::Bool(y)) => {
-            //                 stack.push(Value::Float(x * if *y { 1.0 } else { 0.0 }))
-            //             }
-            //             (Value::Bool(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } * y))
-            //             }
-            //             _ => {
-            //                 return Err(YsError::with_kind_message(
-            //                     TypeError,
-            //                     format!("Invalid types for MUL: {:?} and {:?}", a, b),
-            //                 ));
-            //             }
-            //         },
-            //     }
-            // }
-            // OpCode::DIV => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     match (Self::as_int(&a), Self::as_int(&b)) {
-            //         (Some(x), Some(y)) => {
-            //             if y == 0 {
-            //                 return Err(YsError::with_kind_message(
-            //                     DivisionByZero,
-            //                     "Division by zero".to_string(),
-            //                 ));
-            //             }
-            //             stack.push(Value::Integer(x / y));
-            //         }
-            //         _ => match (&a, &b) {
-            //             (Value::Float(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(x / y));
-            //             }
-            //             (Value::Integer(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(*x as f64 / y));
-            //             }
-            //             (Value::Float(x), Value::Integer(y)) => {
-            //                 stack.push(Value::Float(x / *y as f64));
-            //             }
-            //             (Value::Float(x), Value::Bool(y)) => {
-            //                 let d = if *y { 1.0 } else { 0.0 };
-            //                 stack.push(Value::Float(x / d));
-            //             }
-            //             (Value::Bool(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(if *x { 1.0 } else { 0.0 } / y));
-            //             }
-            //             _ => {
-            //                 return Err(YsError::with_kind_message(
-            //                     TypeError,
-            //                     format!("Invalid types for DIV: {:?} and {:?}", a, b),
-            //                 ));
-            //             }
-            //         },
-            //     }
-            // }
-            // OpCode::MOD => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     match (Self::as_int(&a), Self::as_int(&b)) {
-            //         (Some(x), Some(y)) => {
-            //             if y == 0 {
-            //                 return Err(YsError::with_kind_message(
-            //                     DivisionByZero,
-            //                     "Modulo by zero".to_string(),
-            //                 ));
-            //             }
-            //             stack.push(Value::Integer(x % y));
-            //         }
-            //         _ => match (&a, &b) {
-            //             (Value::Float(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(x % y));
-            //             }
-            //             (Value::Integer(x), Value::Float(y)) => {
-            //                 stack.push(Value::Float(*x as f64 % y));
-            //             }
-            //             (Value::Float(x), Value::Integer(y)) => {
-            //                 stack.push(Value::Float(x % *y as f64));
-            //             }
-            //             _ => {
-            //                 return Err(YsError::with_kind_message(
-            //                     TypeError,
-            //                     format!("Invalid types for MOD: {:?} and {:?}", a, b),
-            //                 ));
-            //             }
-            //         },
-            //     }
-            // }
-            // OpCode::EQ => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     let eq = self.values_equal(&a, &b);
-            //     stack.push(Value::Bool(if eq { true } else { false }));
-            // }
-            // OpCode::LT => {
-            //     let b = stack.pop()?;
-            //     let a = stack.pop()?;
-            //     let lt = self.values_less_than(&a, &b)?;
-            //     stack.push(Value::Bool(if lt { true } else { false }));
-            // }
             OpCode::JMP => {
                 let addr = Self::fetch_next_u32(frame, func)? as usize;
                 frame.ip = addr;
@@ -1296,42 +1114,26 @@ impl YsVM {
                 let obj_map = obj_val.get_object(&self.heap)?;
                 obj_map.insert(key, val);
             }
-            OpCode::AND => {
+
+            OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::SHL | OpCode::SHR | OpCode::LSHR => {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x & y)),
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid types for bitwise AND: {:?} and {:?}", a, b),
-                        ));
+
+                match (&a, &b) {
+                    (Value::Integer(x), Value::Integer(y)) => {
+                        match opcode {
+                            OpCode::AND => stack.push(Value::Integer(*x & *y)),
+                            OpCode::OR => stack.push(Value::Integer(*x | *y)),
+                            OpCode::XOR => stack.push(Value::Integer(*x ^ *y)),
+                            OpCode::SHL => stack.push(Value::Integer((*x).wrapping_shl(*y as u32))),
+                            OpCode::SHR => stack.push(Value::Integer((*x).wrapping_shr(*y as u32))),
+                            OpCode::LSHR => stack.push(Value::Integer((*x as u64).wrapping_shr(*y as u32) as i64)),
+                            _ => {return Err(vm_error!("Unreachable opcode: {}", opcode.to_string()));}
+                        }
+                        
                     }
-                }
-            }
-            OpCode::OR => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x | y)),
                     _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid types for bitwise OR: {:?} and {:?}", a, b),
-                        ));
-                    }
-                }
-            }
-            OpCode::XOR => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x ^ y)),
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid types for bitwise XOR: {:?} and {:?}", a, b),
-                        ));
+                        return Err(type_error!("Invalid types for bitwise AND: {:?} and {:?}", a, b));
                     }
                 }
             }
@@ -1343,50 +1145,6 @@ impl YsVM {
                         return Err(YsError::with_kind_message(
                             TypeError,
                             format!("Invalid type for bitwise NOT: {:?}", a),
-                        ));
-                    }
-                }
-            }
-            OpCode::SHL => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x << y)),
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid types for bitwise SHL: {:?} and {:?}", a, b),
-                        ));
-                    }
-                }
-            }
-            OpCode::SHR => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => stack.push(Value::Integer(x >> y)),
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid types for bitwise SHR: {:?} and {:?}", a, b),
-                        ));
-                    }
-                }
-            }
-            OpCode::LSHR => {
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                match (Self::as_int(&a), Self::as_int(&b)) {
-                    (Some(x), Some(y)) => {
-                        // Logical (unsigned) shift: shift bits as u64, so the
-                        // sign bit is not propagated. Guard against counts >= 64.
-                        let res = if y < 0 || y >= 64 { 0 } else { (x as u64) >> y };
-                        stack.push(Value::Integer(res as i64));
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid types for bitwise LSHR: {:?} and {:?}", a, b),
                         ));
                     }
                 }

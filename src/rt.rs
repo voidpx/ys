@@ -1,9 +1,5 @@
 use std::{
-    any::{TypeId, type_name},
-    collections::{HashMap, HashSet},
-    fs::File,
-    marker::PhantomData,
-    sync::{Arc, LazyLock},
+    any::{TypeId, type_name}, collections::{HashMap, HashSet}, fs::File, marker::PhantomData, rc::Rc, sync::{Arc, LazyLock, atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}}},
 };
 
 use ys_macros::ys_type;
@@ -12,7 +8,7 @@ use crate::{
     error::{
         YsError,
         YsErrorKind::{IllegalArgument, RuntimeError, StackUnderflow, TypeError, VMError},
-    }, heap::Heap, module::{Function, Module}, rt::Value::{ByteArrayRef, ErrorRef, IteratorRef, ObjectRef, OpaqueRef, RangeRef}, vm::{LoadedModule, YsVM, cur_vm},
+    }, heap::Heap, module::{Function, Module}, rt::Value::{Bool, ByteArrayRef, ErrorRef, Integer, IteratorRef, ObjectCallRef, ObjectRef, OpaqueRef, RangeRef}, vm::{LoadedModule, YsVM, cur_vm},
 };
 
 pub enum CallResult {
@@ -46,23 +42,27 @@ macro_rules! vm_error {
     };
 }
 
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Value {
     Null,
     Integer(i64),
     Float(f64),
     Bool(bool),
+
     StringRef(usize),    // Index into Heap
     ObjectRef(usize),    // Index into Heap
     ArrayRef(usize),     // Index into Heap
     ByteArrayRef(usize), // Index into Heap
     ClosureRef(usize),   // Index into Heap (Closure object)
-    ModuleRef(usize),    // Index into vm loaded modules
+    ObjectCallRef(usize),// index into heap
     RangeRef(usize),     // Index into Heap (Range object)
     IteratorRef(usize),  // Index into Heap (Iterator object)
     ErrorRef(usize),     // Index into heap
-    YrRef(u64),          // yr id
     OpaqueRef(usize),    // Index into Heap (Opaque object)
+    
+    ModuleRef(usize),    // Index into vm loaded modules
+    YrRef(u64),          // yr id
 }
 
 fn to_raw_type<T>(t: &YsObjectType<T>) -> &YsObjectType<()> {
@@ -72,6 +72,28 @@ fn to_raw_type<T>(t: &YsObjectType<T>) -> &YsObjectType<()> {
 
 /// methods on Value
 impl Value {
+
+    pub fn get_heap_obj(&self) -> YsResult<&mut YsObject<()>> {
+        todo!()
+    }
+
+    pub fn is_heap_obj(&self) -> bool {
+        match self {
+            Value::Null |
+            Value::Integer(_) |
+            Value::Float(_) |
+            Value::Bool(_) |
+            Value::ModuleRef(_) |
+            Value::YrRef(_) => false,
+
+            Value::StringRef(_) | ObjectRef(_) |
+            Value::ArrayRef(_) | ByteArrayRef(_) |
+            Value::ClosureRef(_) | ObjectCallRef(_) |
+            RangeRef(_) | IteratorRef(_) |
+            ErrorRef(_) | OpaqueRef(_) => true
+        }
+    }
+
     pub fn get_type(&self, h: &Heap) -> YsResult<&'static YsObjectType<()>> {
         let t = match self {
             Value::Null => &*NULLTYPE,
@@ -83,7 +105,7 @@ impl Value {
 
             Value::StringRef(i) | ObjectRef(i) |
             Value::ArrayRef(i) | ByteArrayRef(i) |
-            Value::ClosureRef(i) |
+            Value::ClosureRef(i) | ObjectCallRef(i) |
             RangeRef(i) | IteratorRef(i) |
             ErrorRef(i) | OpaqueRef(i) => {
                 let o = h.get_heap_object_raw(*i)?;
@@ -92,6 +114,13 @@ impl Value {
             
         };
         Ok(t)
+    }
+
+    pub fn get_property(&self, key: &str, h: &Heap) -> YsResult<Option<Value>> {
+        let t = self.get_type(h)?;
+        // t.load_attr
+
+        todo!()
     }
 
     pub fn get_int(&self) -> YsResult<i64> {
@@ -307,6 +336,9 @@ impl Value {
             Value::ClosureRef(idx) => {
                 format!("<closure at {}>", idx)
             }
+            Value::ObjectCallRef(idx) => {
+                format!("<object call at {}>", idx)
+            }
             Value::ModuleRef(idx) => {
                 format!("<module at {}>", idx)
             }
@@ -464,14 +496,14 @@ impl UpValue {
     }
 }
 
-pub enum CallableObject {
+pub enum Callable {
     Closure(Closure),
     MethodCall(ObjectMethod),
 }
 
-pub struct Callable {
+pub struct ObjectCall {
     this: Option<Value>,
-    call: CallableObject,
+    call: Callable,
 }
 
 #[derive(Debug, Clone)]
@@ -510,7 +542,7 @@ pub struct YsObjectType<T: Sized + 'static> {
     destructor: Option<Destructor>,
     methods: HashMap<&'static str, ObjectMethod>,
     properties: HashMap<&'static str, &'static YsObjectType<()>>,
-    load_attr: Option<fn(Value, &str) -> YsResult<Value>>,
+    load_property: Option<fn(Value, &str) -> YsResult<Value>>,
     value: Option<Value>, // type value
     _mark: PhantomData<T>,
     pub operators: Operators,
@@ -537,6 +569,8 @@ impl<T: Sized + 'static> YsObjectType<T> {
     fn new0(name: &'static str) -> Self {
         Self {
             obj: YsObject {
+                // prev: std::ptr::null(),
+                // next: std::ptr::null(),
                 __type: std::ptr::null(),
                 object: std::ptr::null(),
             },
@@ -546,14 +580,10 @@ impl<T: Sized + 'static> YsObjectType<T> {
             methods: HashMap::new(),
             operators: Operators::new(),
             properties: HashMap::new(),
-            load_attr: None,
+            load_property: None,
             value: None,
             _mark: PhantomData,
         }
-    }
-
-    pub fn get_type(obj: Value) -> &'static YsObjectType<T> {
-        todo!()
     }
 
     pub fn alloc_object(&self, v: T) -> YsObject<T>
@@ -568,18 +598,26 @@ impl<T: Sized + 'static> YsObjectType<T> {
         obj
     }
 
-    pub fn load_attr(&self, obj: Value, attr: &str) -> Result<Value, YsError> {
-        if let Some(m) = self.methods.get(attr) {
-            Ok(Value::ClosureRef(0)) // TODO: return a closure that calls the method
-        } else if let Some(p) = self.properties.get(attr) {
-            Ok(Value::ModuleRef(0)) // TODO: return the property value
-        } else {
-            Err(YsError::with_kind_message(
-                RuntimeError,
-                format!("Attribute {} not found on type {}", attr, self.name),
-            ))
-        }
-    }
+    // pub fn load_property(&self, obj: Value, key: &str) -> YsResult<Value> {
+    //     if let Some(load) = self.load_property {
+    //         return load(obj, key);
+    //     }
+    //     if let Some(m) = self.methods.get(key) {
+    //         if obj.is_heap_obj() {
+    //             let h = &cur_vm().heap;
+
+    //         }
+    //         obj.get_property(key, h)
+    //         let obj = h.get_heap_object(idx)?
+    //         Ok(Value::ObjectCallRef(0)) // TODO: return a closure that calls the met
+    //     } else {
+    //         Err(YsError::with_kind_message(
+    //             RuntimeError,
+    //             format!("Attribute {} not found on type {}", attr, self.name),
+    //         ))
+    //     }
+    //     todo!()
+    // }
 
     pub fn new(name: &'static str, methods: HashMap<&'static str, ObjectMethod>) -> &'static mut YsObjectType<T> {
         let mut t = Self::new0(name);
@@ -613,8 +651,9 @@ impl<T: Sized + 'static> YsObjectType<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Object<T> {
+    rc: AtomicU64,
     obj: T,
     loaded_properties: HashMap<String, Value>,
 }
@@ -622,6 +661,7 @@ struct Object<T> {
 impl<T> Object<T> {
     pub fn new(obj: T) -> Self {
         Object {
+            rc: AtomicU64::new(0),
             obj,
             loaded_properties: HashMap::new(),
         }
@@ -630,11 +670,45 @@ impl<T> Object<T> {
 
 #[derive(Debug)]
 pub struct YsObject<T: Sized + 'static> {
+    // prev: *const YsObject<()>,
+    // next: *const YsObject<()>,
     __type: *const YsObjectType<T>,
     object: *const Object<T>, // object data and loaded properties
 }
 
 impl<T: Sized> YsObject<T> {
+
+    pub fn get(&self) -> &Self {
+        unsafe { &mut *(self.object as *mut Object<T>) }.rc.fetch_add(1, Acquire);
+        self
+    }
+
+    pub fn put<F>(&mut self, mut heap_free: F)
+     where F: FnMut()
+    {
+        let o = unsafe { &mut *(self.object as *mut Object<T>) };
+        loop {
+            let c = o.rc.load(Relaxed);
+            if c == 0 { // already released
+                break;
+            }
+            let r = c - 1;
+            let ret = o.rc.compare_exchange(c, r, Release, Relaxed);
+            if let Ok(_) = ret {
+                if r == 0 { // rc 1->0: release, should be only called once.
+                    let _b = unsafe {
+                        Box::from_raw(&mut *(self.object as *mut Object<T>))  
+                    };
+                    self.object = std::ptr::null();
+                    
+                    heap_free(); // free the heap slot
+
+                }
+                break;
+            }
+        }
+    }
+
     pub fn get_type(&self) -> &'static YsObjectType<T> {
         unsafe { &*self.__type }
     }
@@ -923,7 +997,32 @@ impl MoudleType {}
 impl YrType {}
 
 #[ys_type(String, "String")]
-impl StringType {}
+impl StringType {
+    
+     #[method("=")]
+    pub fn equal(this: Value, args: &[Value]) -> FuncCallResult {
+        check_args(args, 1)?;
+        match (this, args[0]) {
+            (Value::StringRef(x), Value::StringRef(y)) => {
+                let r: bool;
+                if x == y {
+                    r = true;
+                } else {
+                    let h = &cur_vm().heap;
+                    r = match (h.get_string(x), h.get_string(y)) {
+                        (Ok(s1), Ok(s2)) => s1 == s2,
+                        _ => false,
+                    };
+                }
+                return Ok(CallResult::Return(Some(Value::Bool(r))));
+            }
+            _ => Err(argument_error!(
+                    "Invalid types for ==: {:?} and {:?}",
+                    this, args[0]))
+        }
+    }
+
+}
 
 // for the macro to work
 type Obj = HashMap<String, Value>;
@@ -935,6 +1034,9 @@ impl UpValueType {}
 
 #[ys_type(Closure, "Closure")]
 impl ClosureType {}
+
+#[ys_type(ObjectCall, "ObjectCall")]
+impl ObjectCallType {}
 
 type Array = Vec<Value>;
 #[ys_type(Array, "Array")]
@@ -956,11 +1058,11 @@ impl IteratorType {}
 #[ys_type(RangeValue, "Range")]
 impl RangeType {}
 
-fn no_check_div_zero(b: Value) -> YsResult<()> {
+fn no_check_div_zero(_: &Value) -> YsResult<()> {
     Ok(())
 }
 
-fn check_div_zero(b: Value) -> YsResult<()> {
+fn check_div_zero(b: &Value) -> YsResult<()> {
     match b {
         Value::Integer(0) => Err(argument_error!("Division by zero")),
         _ => Ok(()),
@@ -981,17 +1083,17 @@ macro_rules! numeric_binop {
     };
 
     (@impl $name:ident, $op:tt, $check:ident) => {
-        fn $name(a: Value, b: Value) -> YsResult<Value> {
+        fn $name(a: &Value, b: &Value) -> YsResult<Value> {
             match (a, b) {
                 (Value::Integer(x), Value::Integer(y)) => {
                     $check(b)?;
-                    Ok(Value::Integer(x $op y))}
+                    Ok(Value::Integer(*x $op *y))}
                 (Value::Float(x), Value::Float(y)) =>
-                    Ok(Value::Float(x $op y)),
+                    Ok(Value::Float(*x $op *y)),
                 (Value::Integer(x), Value::Float(y)) =>
-                    Ok(Value::Float(x as f64 $op y)),
+                    Ok(Value::Float(*x as f64 $op *y)),
                 (Value::Float(x), Value::Integer(y)) =>
-                    Ok(Value::Float(x $op y as f64)),
+                    Ok(Value::Float(*x $op *y as f64)),
                 _ => Err(argument_error!(
                     "Invalid types for {}: {:?} and {:?}",
                     stringify!($op), a, b
@@ -1003,16 +1105,16 @@ macro_rules! numeric_binop {
 
 macro_rules! numeric_rel_op {
     ($name:ident, $op:tt) => {
-        fn $name(a: Value, b: Value) -> YsResult<Value> {
+        fn $name(a: &Value, b: &Value) -> YsResult<Value> {
             match (a, b) {
                 (Value::Integer(x), Value::Integer(y)) => {
-                    Ok(Value::Bool(x $op y))}
+                    Ok(Value::Bool(*x $op *y))}
                 (Value::Float(x), Value::Float(y)) =>
-                    Ok(Value::Bool(x $op y)),
+                    Ok(Value::Bool(*x $op *y)),
                 (Value::Integer(x), Value::Float(y)) =>
-                    Ok(Value::Bool((x as f64) $op y)),
+                    Ok(Value::Bool((*x as f64) $op *y)),
                 (Value::Float(x), Value::Integer(y)) =>
-                    Ok(Value::Bool(x $op y as f64)),
+                    Ok(Value::Bool(*x $op *y as f64)),
                 _ => Err(argument_error!(
                     "Invalid types for {}: {:?} and {:?}",
                     stringify!($op), a, b
@@ -1031,53 +1133,65 @@ numeric_rel_op!(numeric_equal, ==);
 numeric_rel_op!(numeric_less_than, <);
 
 #[ys_type(i64, "Integer")]
-impl BoolType {}
+impl BoolType {
+
+     #[method("=")]
+    pub fn equal(this: Value, args: &[Value]) -> FuncCallResult {
+        check_args(args, 1)?;
+        match (this, args[0]) {
+            (Bool(a), Bool(b)) => Ok(CallResult::Return(Some(Value::Bool(a == b)))),
+            _ => Err(argument_error!(
+                    "Invalid types for ==: {:?} and {:?}",
+                    this, args[0]))
+        }
+    }
+}
 
 #[ys_type(i64, "Integer")]
 impl IntegerType {
     #[method("+")]
     pub fn add(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_add(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_add(&this, &args[0])?)))
     }
 
     #[method("-")]
     pub fn sub(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_sub(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_sub(&this, &args[0])?)))
     }
 
     #[method("*")]
     pub fn mul(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_mul(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_mul(&this, &args[0])?)))
     }
 
     #[method("/")]
     pub fn div(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_div(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_div(&this, &args[0])?)))
     }
 
     #[method("%")]
     pub fn mod_(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_mod(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_mod(&this, &args[0])?)))
     }
 
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_equal(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0])?)))
     }
 
     #[method("<")]
     pub fn less_than(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_less_than(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_less_than(&this, &args[0])?)))
     }
 
-    #[method]
+    #[method("asFloat")]
     pub fn as_float(this: Value, _args: &[Value]) -> FuncCallResult {
         match this {
             Value::Integer(i) => Ok(CallResult::Return(Some(Value::Float(i as f64)))),
@@ -1085,7 +1199,7 @@ impl IntegerType {
         }
     }
 
-    #[method]
+    #[method("asBool")]
     pub fn as_bool(this: Value, _args: &[Value]) -> FuncCallResult {
         match this {
             Value::Integer(i) => {
@@ -1102,43 +1216,55 @@ impl FloatType {
     #[method("+")]
     pub fn add(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_add(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_add(&this, &args[0])?)))
     }
 
     #[method("-")]
     pub fn sub(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_sub(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_sub(&this, &args[0])?)))
     }
 
     #[method("*")]
     pub fn mul(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_mul(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_mul(&this, &args[0])?)))
     }
 
     #[method("/")]
     pub fn div(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_div(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_div(&this, &args[0])?)))
     }
 
     #[method("%")]
     pub fn mod_(this: Value, args: &[Value]) -> FuncCallResult {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_mod(this, args[0])?)))
+        Ok(CallResult::Return(Some(numeric_mod(&this, &args[0])?)))
     }
 
-    #[method]
-    pub fn as_int(this: Value, args: &[Value]) -> FuncCallResult {
+    #[method("=")]
+    pub fn equal(this: Value, args: &[Value]) -> FuncCallResult {
+        check_args(args, 1)?;
+        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0])?)))
+    }
+
+    #[method("<")]
+    pub fn less_than(this: Value, args: &[Value]) -> FuncCallResult {
+        check_args(args, 1)?;
+        Ok(CallResult::Return(Some(numeric_less_than(&this, &args[0])?)))
+    }
+
+    #[method("asInt")]
+    pub fn as_int(this: Value, _: &[Value]) -> FuncCallResult {
         match this {
             Value::Float(f) => Ok(CallResult::Return(Some(Value::Integer(f as i64)))),
             _ => Err(argument_error!("{:?} is not an Integer", this)),
         }
     }
 
-    #[method]
-    pub fn as_bool(this: Value, args: &[Value]) -> FuncCallResult {
+    #[method("asBool")]
+    pub fn as_bool(this: Value, _: &[Value]) -> FuncCallResult {
         match this {
             Value::Float(f) => {
                 let b = if f == 0. { false } else { true };
@@ -1149,6 +1275,7 @@ impl FloatType {
     }
 }
 
+#[inline]
 pub fn check_args(args: &[Value], expected: usize) -> YsResult<()> {
     if args.len() != expected {
         return Err(argument_error!(
