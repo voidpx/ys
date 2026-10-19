@@ -13,13 +13,27 @@ use std::{
 };
 
 use crate::{
-    builtin, error::{
+    argument_error, builtin,
+    error::{
         YsError,
-        YsErrorKind::{self, CustomError, DivisionByZero, RuntimeError, TypeError, VMError},
-    }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
-        CallFrame, CallResult, CallStack, Closure, IteratorValue, RangeValue, Stack, UpValue,
-        Value::{self, ClosureRef},
-    }, type_error, utility::Monitored, vm_error, yr::{
+        YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
+    },
+    event::start_event_poller,
+    file,
+    heap::Heap,
+    mloader::{ModuleLoader, YS_MLOADER},
+    module::{Constant, Function, Module},
+    native::{self, NATIVE_MODULE_LOADER},
+    opcodes::OpCode,
+    rt::{
+        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue,
+        RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_OBJECT, VT_RANGE, VT_STRING,
+        VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult,
+    },
+    runtime_error, type_error,
+    utility::Monitored,
+    vm_error,
+    yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
         YsRoutine,
@@ -245,38 +259,27 @@ impl YsVM {
 
     pub fn new_yr(
         self: &Arc<Self>,
-        closure: Value,
+        callable: Callable,
         args: Vec<Value>,
         add_to_runq: bool,
     ) -> Result<Arc<YsRoutine>, YsError> {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let r = Arc::new(YsRoutine::new(id, closure, args.clone()));
-        let c = self.get_closure(closure)?;
+        let r = Arc::new(YsRoutine::new(id, callable.clone(), args.clone()));
 
         // close upvalues of the closure
         if let Some(cyr) = cur_yr() {
             let s = cyr.state();
             if let Some(f) = s.call_stack.frames.last_mut() {
-                f.close_upvalues(&self.heap);
+                f.close_upvalues();
             }
         }
-        let mut a = Vec::new();
-        if let Some(this) = c.this {
-            a.push(this);
-        }
-        a.append(&mut args.clone());
-
         // newly create, fine without locking
-        r.state().call_stack.frames.push(CallFrame::new(
-            self,
-            c.module_idx,
-            c.func_idx,
-            0,
-            a,
-            r.closure,
-        )?);
+        r.state()
+            .call_stack
+            .frames
+            .push(CallFrame::new(self, args, callable.clone())?);
         self.ys_routines.do_mut(
             |yl| {
                 yl.insert(id, r.clone());
@@ -298,10 +301,7 @@ impl YsVM {
         let mut ret_value: Option<Value> = None;
         if module.ex_module.is_none() {
             let f = module.load_function("__init__@0").ok_or_else(|| {
-                YsError::with_kind_message(
-                    YsErrorKind::RuntimeError,
-                    format!("Module init function not found: {}", &module.name),
-                )
+                runtime_error!("Module init function not found: {}", &module.name)
             })?;
             let r = self.call_func(module_idx, f.0, Vec::new())?;
             match r {
@@ -309,15 +309,23 @@ impl YsVM {
                     ret_value = ret;
                 }
                 _ => {
-                    panic!("unreachable");
+                    unreachable!();
                 }
             }
         } else {
             let lm = self.get_module(module_idx)?;
-            module.functions.iter().enumerate().for_each(|f| {
-                let closure = self.make_closure(module_idx, f.0, Vec::new(), None);
-                lm.add_export(f.1.name.clone(), closure);
-            });
+            module
+                .functions
+                .iter()
+                .filter(|f| f.num_upvalues == 0)
+                .enumerate()
+                .for_each(|f| {
+                    let func = Value::func(Func {
+                        module_idx: module_idx as u32,
+                        func_idx: f.0 as u32,
+                    });
+                    lm.add_export(f.1.name.clone(), func);
+                });
         }
         module.init_done();
         Ok(ret_value)
@@ -481,8 +489,8 @@ impl YsVM {
 
     fn return_value(&self, ret: Option<Value>) -> u8 {
         if let Some(v) = ret {
-            if let Value::Integer(i) = v {
-                return i as u8;
+            if v.is_int() {
+                return v.get_int().unwrap() as u8;
             } else {
                 return 0;
             }
@@ -526,7 +534,6 @@ impl YsVM {
     where
         F: FnOnce() -> () + Send + 'static,
     {
-        let v = self.clone();
         let t = Arc::new(Mutex::new(YsThread::new(self.clone())));
         {
             let t2 = t.clone();
@@ -557,33 +564,30 @@ impl YsVM {
         })
     }
 
-    fn make_closure(
-        &self,
-        module_idx: usize,
-        func_idx: usize,
-        upvalues: Vec<usize>,
-        this: Option<Value>,
-    ) -> Value {
-        let closure_idx = self.heap.alloc_closure(Closure {
-            module_idx,
-            func_idx,
-            upvalues,
-            this,
-        });
-        Value::ClosureRef(closure_idx)
-    }
+    // fn make_closure(
+    //     &self,
+    //     module_idx: u32,
+    //     func_idx: u32,
+    //     upvalues: Vec<Value>,
+    // ) -> Value {
+    //     Value::closure(Closure {
+    //         func: Func{module_idx: module_idx, func_idx: func_idx},
+    //         upvalues,
+    //     })
+    // }
 
     fn get_closure(&self, c: Value) -> Result<&mut Closure, YsError> {
-        let idx = match c {
-            ClosureRef(i) => i,
-            _ => {
-                return Err(YsError::with_kind_message(
-                    RuntimeError,
-                    "Invalid closure reference".to_string(),
-                ));
-            }
-        };
-        return self.heap.get_closure(idx);
+        c.get_closure()
+        // let idx = match c {
+        //     ClosureRef(i) => i,
+        //     _ => {
+        //         return Err(YsError::with_kind_message(
+        //             RuntimeError,
+        //             "Invalid closure reference".to_string(),
+        //         ));
+        //     }
+        // };
+        // return self.heap.get_closure(idx);
     }
 
     pub fn call_func(
@@ -592,7 +596,10 @@ impl YsVM {
         func_idx: usize,
         args: Vec<Value>,
     ) -> Result<CallResult, YsError> {
-        let closure = self.make_closure(module_idx, func_idx, Vec::new(), None);
+        let closure = Callable::Func(Func {
+            module_idx: module_idx as u32,
+            func_idx: func_idx as u32,
+        });
 
         let mut yr = self.new_yr(closure, args, false)?;
         let id = yr.id;
@@ -703,42 +710,44 @@ impl YsVM {
         call_stack.pending_rethrow = None;
         call_stack.current_exception = Some(error.clone());
 
-        while let Some(frame) = call_stack.frames.last() {
-            let func = &self
-                .get_module(frame.module_idx)
-                .unwrap()
-                .module
-                .get_function(frame.func_index)
-                .unwrap();
-            let current_ip = frame.ip as u32;
+        while let Some(frame) = call_stack.frames.last_mut() {
+            match &mut frame.frame {
+                Frame::NativeMethodFrame(_) => {}
+                Frame::YsCallFrame(f) => {
+                    let func = &self
+                        .get_module(f.module_idx as usize)
+                        .unwrap()
+                        .module
+                        .get_function(f.func_index as usize)
+                        .unwrap();
+                    let current_ip = f.ip as u32;
 
-            // Find the innermost matching entry (highest depth)
-            let entry = func
-                .exception_table
-                .entries
-                .iter()
-                .filter(|e| current_ip >= e.start_ip && current_ip <= e.end_ip)
-                .max_by_key(|e| e.depth);
+                    // Find the innermost matching entry (highest depth)
+                    let entry = func
+                        .exception_table
+                        .entries
+                        .iter()
+                        .filter(|e| current_ip >= e.start_ip && current_ip <= e.end_ip)
+                        .max_by_key(|e| e.depth);
 
-            if let Some(entry) = entry {
-                if let Some(catch_ip) = entry.catch_ip {
-                    // Catch handles the exception; finally (if any) runs via
-                    // the normal-path jump after the catch body.
-                    let e = self.heap.alloc_error(error);
-                    let active_frame = call_stack.frames.last_mut().unwrap();
-                    active_frame.ip = catch_ip as usize;
-                    stack.push(Value::ErrorRef(e));
-                    return true;
+                    if let Some(entry) = entry {
+                        if let Some(catch_ip) = entry.catch_ip {
+                            // Catch handles the exception; finally (if any) runs via
+                            // the normal-path jump after the catch body.
+                            f.ip = catch_ip as usize;
+                            stack.push(Value::error(error));
+                            return true;
+                        }
+                        if let Some(finally_ip) = entry.finally_ip {
+                            // Run finally body with pending rethrow so EXIT_FINALLY
+                            // propagates the exception afterward.
+                            call_stack.pending_rethrow = Some(error);
+                            f.ip = finally_ip as usize;
+                            return true;
+                        }
+                        // Entry with neither catch nor finally — skip (shouldn't exist)
+                    }
                 }
-                if let Some(finally_ip) = entry.finally_ip {
-                    // Run finally body with pending rethrow so EXIT_FINALLY
-                    // propagates the exception afterward.
-                    call_stack.pending_rethrow = Some(error);
-                    let active_frame = call_stack.frames.last_mut().unwrap();
-                    active_frame.ip = finally_ip as usize;
-                    return true;
-                }
-                // Entry with neither catch nor finally — skip (shouldn't exist)
             }
 
             // Pop frame if not caught here
@@ -767,10 +776,10 @@ impl YsVM {
         // A frame can have upvalue references in its locals even when its
         // own closure has no captured variables (e.g. when a nested closure
         // captured the variable and the intermediate function doesn't).
-        frame.close_upvalues(&self.heap);
+        frame.close_upvalues();
     }
 
-    fn fetch_next_u32(frame: &mut CallFrame, func: &Function) -> Result<u32, YsError> {
+    fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> Result<u32, YsError> {
         if frame.ip + 4 > func.instructions.len() {
             return Err(YsError::with_kind_message(
                 VMError,
@@ -787,9 +796,33 @@ impl YsVM {
         self: &Arc<Self>,
         stack: &mut Stack,
         call_stack: &mut CallStack,
-    ) -> Result<StepResult, YsError> {
+    ) -> YsResult<StepResult> {
         let frame_idx = call_stack.get_current_frame_index().unwrap();
-        let frame = call_stack.frames.last_mut().unwrap();
+        let call_frame = call_stack.frames.last_mut().unwrap();
+        let frame: &mut YsCallFrame;
+        match &mut call_frame.frame {
+            Frame::NativeMethodFrame(f) => {
+                let args: &[Value] = &call_frame
+                    .local_variables
+                    .iter()
+                    .map(|e| e.0)
+                    .collect::<Vec<Value>>();
+                let r = (f.method)(f.this, args)?;
+                match r {
+                    CallResult::Restart | CallResult::Yield => {
+                        return Ok(StepResult::Yield);
+                    }
+                    CallResult::Return(o) => {
+                        stack.push(o.unwrap_or(Value::null()));
+                        return Ok(StepResult::Return);
+                    }
+                }
+            }
+            Frame::YsCallFrame(f) => {
+                frame = f;
+            }
+        }
+
         let module_idx = frame.module_idx;
         let module = frame.module;
         let func = frame.func;
@@ -797,20 +830,20 @@ impl YsVM {
         if let Some(m) = module.ex_module {
             // not YS code
             let mut args = Vec::new();
-            args.extend(frame.local_variables.iter().map(|(v, _)| *v));
+            args.extend(call_frame.local_variables.iter().map(|(v, _)| *v));
             let r = m.interpreter.call(self.clone(), module, func, &args)?;
             match r {
                 CallResult::Return(val) => {
                     if let Some(result) = val {
                         stack.push(result);
                     } else {
-                        stack.push(Value::Null);
+                        stack.push(Value::null());
                     }
                     return Ok(StepResult::Return);
                 }
                 CallResult::Yield => {
                     // this function call has finished, but the yr maybe
-                    stack.push(Value::Null);
+                    stack.push(Value::null());
                     self.pop_frame(call_stack);
                     return Ok(StepResult::Yield);
                 }
@@ -855,50 +888,62 @@ impl YsVM {
             }
             OpCode::CONST => {
                 let const_idx = Self::fetch_next_u32(frame, func)? as usize;
-                let constant = module.get_constant(const_idx).ok_or_else(|| {
-                    vm_error!("Invalid constant index {}", const_idx)
-                })?;
+                let constant = module
+                    .get_constant(const_idx)
+                    .ok_or_else(|| vm_error!("Invalid constant index {}", const_idx))?;
                 match constant {
-                    Constant::Null => stack.push(Value::Null),
-                    Constant::Integer(i) => stack.push(Value::Integer(*i)),
-                    Constant::Float(f) => stack.push(Value::Float(*f)),
-                    Constant::Bool(b) => stack.push(Value::Bool(*b)),
+                    Constant::Null => stack.push(Value::null()),
+                    Constant::Integer(i) => stack.push(Value::int(*i)),
+                    Constant::Float(f) => stack.push(Value::float(*f)),
+                    Constant::Bool(b) => stack.push(Value::bool(*b)),
                     Constant::String(s) => {
-                        let v = self.heap.alloc_string_value(s.clone());
+                        let v = Value::string(s.clone());
                         stack.push(v);
                     }
                     Constant::Function(fn_idx) => {
-                        let closure_val =
-                            self.make_closure(module_idx, *fn_idx as usize, vec![], None);
-                        stack.push(closure_val);
+                        let fv = Value::func(Func {
+                            module_idx: module_idx as u32,
+                            func_idx: *fn_idx as u32,
+                        });
+                        stack.push(fv);
                     }
                 }
             }
 
-            OpCode::CONST_0 | OpCode::CONST_1 | OpCode::CONST_2  | OpCode::CONST_3 | OpCode::CONST_4 | 
-            OpCode::CONST_5 | OpCode::CONST_6 | OpCode::CONST_7 | OpCode::CONST_8 | OpCode::CONST_9 => {
-                stack.push(Value::Integer(opcode as i64 - OpCode::CONST_0 as i64));
+            OpCode::CONST_0
+            | OpCode::CONST_1
+            | OpCode::CONST_2
+            | OpCode::CONST_3
+            | OpCode::CONST_4
+            | OpCode::CONST_5
+            | OpCode::CONST_6
+            | OpCode::CONST_7
+            | OpCode::CONST_8
+            | OpCode::CONST_9 => {
+                stack.push(Value::int(opcode as i64 - OpCode::CONST_0 as i64));
             }
             OpCode::CONST_TRUE => {
-                stack.push(Value::Bool(true));
+                stack.push(Value::bool(true));
             }
             OpCode::CONST_FALSE => {
-                stack.push(Value::Bool(false));
+                stack.push(Value::bool(false));
             }
             OpCode::LOAD => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
-                if idx >= frame.local_variables.len() {
+                if idx >= call_frame.local_variables.len() {
                     return Err(vm_error!("Local variable index {} out of bounds", idx));
                 }
-                stack.push(frame.local_variables[idx].0);
+                stack.push(call_frame.local_variables[idx].0);
             }
             OpCode::STORE => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
                 let val = stack.pop()?;
-                if idx >= frame.local_variables.len() {
-                    frame.local_variables.resize(idx + 1, (val, -1));
+                if idx >= call_frame.local_variables.len() {
+                    call_frame
+                        .local_variables
+                        .resize(idx + 1, (val, std::ptr::null()));
                 } else {
-                    frame.local_variables[idx].0 = val;
+                    call_frame.local_variables[idx].0 = val;
                 }
             }
             OpCode::POP => {
@@ -908,11 +953,17 @@ impl YsVM {
                 let val = stack.peek()?;
                 stack.push(val);
             }
-            OpCode::ADD | OpCode::SUB | OpCode::MUL | OpCode::DIV | OpCode::MOD | OpCode::EQ | OpCode::LT => {
+            OpCode::ADD
+            | OpCode::SUB
+            | OpCode::MUL
+            | OpCode::DIV
+            | OpCode::MOD
+            | OpCode::EQ
+            | OpCode::LT => {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
-                let t = a.get_type(&self.heap)?;
-                
+                let t = a.get_obj_type()?;
+
                 let op = match opcode {
                     OpCode::ADD => t.operators.add,
                     OpCode::SUB => t.operators.sub,
@@ -921,7 +972,9 @@ impl YsVM {
                     OpCode::MOD => t.operators.rem,
                     OpCode::EQ => t.operators.eq,
                     OpCode::LT => t.operators.lt,
-                    _ => { return Err(vm_error!("unreachable"));}
+                    _ => {
+                        return Err(vm_error!("unreachable"));
+                    }
                 };
                 if let Some(f) = op {
                     let r = f(a, std::slice::from_ref(&b))?;
@@ -929,7 +982,12 @@ impl YsVM {
                         stack.push(ret);
                     }
                 } else {
-                    return Err(type_error!("Invalid types for {}: {:?} and {:?}", opcode.to_string(), a, b));
+                    return Err(type_error!(
+                        "Invalid types for {}: {:?} and {:?}",
+                        opcode.to_string(),
+                        a,
+                        b
+                    ));
                 }
             }
 
@@ -940,12 +998,16 @@ impl YsVM {
             OpCode::JZ => {
                 let addr = Self::fetch_next_u32(frame, func)? as usize;
                 let val = stack.pop()?;
-                let is_zero = match val {
-                    Value::Null => true,
-                    Value::Integer(x) => x == 0,
-                    Value::Float(x) => x == 0.0,
-                    Value::Bool(x) => !x,
-                    _ => false,
+                let is_zero = if val.is_bool() {
+                    !val.get_bool()?
+                } else if val.is_null() {
+                    true
+                } else if val.is_int() {
+                    val.get_int()? == 0
+                } else if val.is_float() {
+                    val.get_float()? == 0.
+                } else {
+                    false
                 };
                 if is_zero {
                     frame.ip = addr;
@@ -953,7 +1015,7 @@ impl YsVM {
             }
             OpCode::CALL | OpCode::YR => {
                 let is_yr = opcode == OpCode::YR;
-                let closure_val = stack.pop()?;
+                let callable = stack.pop()?.get_callable()?;
                 let num_args = Self::fetch_next_u32(frame, func)? as usize;
                 let mut args = Vec::with_capacity(num_args);
                 for _ in 0..num_args {
@@ -963,98 +1025,55 @@ impl YsVM {
                 if is_yr {
                     // start another Y routine
                     args.reverse();
-                    let r = self.new_yr(closure_val, args, true)?;
-                    stack.push(Value::YrRef(r.id));
+                    let r = self.new_yr(callable, args, true)?;
+                    stack.push(Value::yr(r.id));
                 } else {
-                    let call = match closure_val {
-                        Value::ClosureRef(idx) => {
-                            let closure_obj = self.heap.get_closure(idx)?;
-                            (
-                                closure_obj.module_idx,
-                                closure_obj.func_idx,
-                                closure_obj.this,
-                            )
-                        }
-                        Value::Integer(i) => (module_idx, i as usize, None),
-                        _ => {
-                            return Err(YsError::with_kind_message(
-                                RuntimeError,
-                                format!(
-                                    "CALL target must be closure or function index, got {:?}",
-                                    closure_val
-                                ),
-                            ));
-                        }
-                    };
-
-                    let target_module_idx = call.0;
-                    let target_func_idx = call.1;
-
-                    if call.2.is_some() {
-                        args.push(call.2.unwrap());
-                    }
-                    args.reverse();
-
-                    call_stack.frames.push(CallFrame::new(
-                        &*self,
-                        target_module_idx,
-                        target_func_idx,
-                        0,
-                        args,
-                        closure_val,
-                    )?);
+                    let f = CallFrame::new(self, args, callable)?;
+                    call_stack.frames.push(f);
                 }
             }
             OpCode::AWAIT => {
                 let yr = stack.pop()?;
-                match yr {
-                    Value::YrRef(i) => {
-                        let cur = cur_yr().unwrap();
-                        if i == cur_yr().unwrap().id {
-                            return Err(YsError::with_kind_message(
-                                VMError,
-                                "A Y routine cannot wait on itself".to_owned(),
-                            ));
-                        }
-                        let r = self.ys_routines.do_read(|m| {
-                            let r = m.get(&i);
-                            if let Some(a) = r {
-                                Some(a.clone())
-                            } else {
-                                None
-                            }
-                        });
-                        if r.is_none() {
-                            stack.push(Value::Null);
+                if yr.is(VT_YR) {
+                    let i = yr.get_yr_id().unwrap();
+                    let cur = cur_yr().unwrap();
+                    if i == cur_yr().unwrap().id {
+                        return Err(vm_error!("A Y routine cannot wait on itself"));
+                    }
+                    let r = self.ys_routines.do_read(|m| {
+                        let r = m.get(&i);
+                        if let Some(a) = r {
+                            Some(a.clone())
                         } else {
-                            let y = r.unwrap();
-                            let _lock = y.lock();
-                            let state = y.state();
-                            if state.state == STOPPED {
-                                stack.push(state.ret_value.unwrap_or(Value::Null));
-                            } else {
-                                let me = cur.clone();
-                                let my_state = me.state();
-                                my_state.state = WAITING;
-                                y.add_watcher(me);
+                            None
+                        }
+                    });
+                    if r.is_none() {
+                        stack.push(Value::null());
+                    } else {
+                        let y = r.unwrap();
+                        let _lock = y.lock();
+                        let state = y.state();
+                        if state.state == STOPPED {
+                            stack.push(state.ret_value.unwrap_or(Value::null()));
+                        } else {
+                            let me = cur.clone();
+                            let my_state = me.state();
+                            my_state.state = WAITING;
+                            y.add_watcher(me);
 
-                                stack.push(yr); // push back, this instruction will be restarted when ready
-                                frame.ip = this_ip;
-                                return Ok(StepResult::Yield); // yield to other yr until this is awoken
-                            }
+                            stack.push(yr); // push back, this instruction will be restarted when ready
+                            frame.ip = this_ip;
+                            return Ok(StepResult::Yield); // yield to other yr until this is awoken
                         }
                     }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            VMError,
-                            "Not an awaitable".to_owned(),
-                        ));
-                    }
+                } else {
+                    return Err(vm_error!("Not an awaitable"));
                 }
             }
             OpCode::RET => {
                 let ret_val = if stack.is_empty() {
-                    Value::Null
+                    Value::null()
                 } else {
                     stack.pop()?
                 };
@@ -1062,268 +1081,222 @@ impl YsVM {
                 return Ok(StepResult::Return);
             }
             OpCode::NEW_OBJ => {
-                let o = self.heap.alloc_object_value();
+                let o = Value::object(HashMap::new());
                 stack.push(o);
             }
             OpCode::GET_ATTR => {
-                let key_val = stack.pop()?;
-                let key = key_val.get_string(&self.heap)?;
-                let obj_val = stack.pop()?;
-                match obj_val {
-                    Value::ObjectRef(_) => {
-                        let obj_map = obj_val.get_object(&self.heap)?;
-                        let val = obj_map.get(key).cloned().unwrap_or(Value::Null);
-                        if let ClosureRef(_) = val {
-                            val.get_closure(&self.heap)?.this = Some(obj_val);
-                        }
-                        stack.push(val);
-                    }
-                    Value::ModuleRef(mod_idx) => {
-                        let callee_mod = &self.get_module(mod_idx)?;
-                        let attr = callee_mod.get_exports().get(key);
-
-                        match attr {
-                            Some(a) => stack.push(*a),
-                            None => {
-                                return Err(YsError::with_kind_message(
-                                    TypeError,
-                                    format!(
-                                        "Module {:?} does not export {:?}",
-                                        &callee_mod.module.name, key
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!(
-                                "GET_ATTR target must be an object or module, got {:?}",
-                                obj_val
-                            ),
-                        ));
-                    }
+                let key = stack.pop()?;
+                let obj = stack.pop()?;
+                let tp = obj.get_obj_type()?;
+                let a = tp.load_attr(obj, key)?;
+                if let Some(attr) = a {
+                    stack.push(attr);
+                } else {
+                    return Err(runtime_error!("No attribute: {:?}.{:?}", obj, key));
                 }
             }
             OpCode::SET_ATTR => {
                 let val = stack.pop()?;
                 let key_val = stack.pop()?;
-                let key = key_val.get_string(&self.heap)?.to_string();
+                let key = key_val.get_string()?;
                 let obj_val = stack.pop()?;
-                let obj_map = obj_val.get_object(&self.heap)?;
-                obj_map.insert(key, val);
+                let obj_map = obj_val.get_object()?;
+                obj_map.insert(key.to_string(), val);
             }
 
             OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::SHL | OpCode::SHR | OpCode::LSHR => {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
-
-                match (&a, &b) {
-                    (Value::Integer(x), Value::Integer(y)) => {
-                        match opcode {
-                            OpCode::AND => stack.push(Value::Integer(*x & *y)),
-                            OpCode::OR => stack.push(Value::Integer(*x | *y)),
-                            OpCode::XOR => stack.push(Value::Integer(*x ^ *y)),
-                            OpCode::SHL => stack.push(Value::Integer((*x).wrapping_shl(*y as u32))),
-                            OpCode::SHR => stack.push(Value::Integer((*x).wrapping_shr(*y as u32))),
-                            OpCode::LSHR => stack.push(Value::Integer((*x as u64).wrapping_shr(*y as u32) as i64)),
-                            _ => {return Err(vm_error!("Unreachable opcode: {}", opcode.to_string()));}
+                if a.is_int() && b.is_int() {
+                    let x = a.get_int()?;
+                    let y = b.get_int()?;
+                    match opcode {
+                        OpCode::AND => stack.push(Value::int(x & y)),
+                        OpCode::OR => stack.push(Value::int(x | y)),
+                        OpCode::XOR => stack.push(Value::int(x ^ y)),
+                        OpCode::SHL => stack.push(Value::int((x).wrapping_shl(y as u32))),
+                        OpCode::SHR => stack.push(Value::int((x).wrapping_shr(y as u32))),
+                        OpCode::LSHR => {
+                            stack.push(Value::int((x as u64).wrapping_shr(y as u32) as i64))
                         }
-                        
+                        _ => {
+                            return Err(vm_error!("Unreachable opcode: {}", opcode.to_string()));
+                        }
                     }
-                    _ => {
-                        return Err(type_error!("Invalid types for bitwise AND: {:?} and {:?}", a, b));
-                    }
+                } else {
+                    return Err(type_error!(
+                        "Invalid types for bitwise {}: {:?} and {:?}",
+                        opcode.to_string(),
+                        a,
+                        b
+                    ));
                 }
             }
             OpCode::NOT => {
                 let a = stack.pop()?;
-                match Self::as_int(&a) {
-                    Some(x) => stack.push(Value::Integer(!x)),
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("Invalid type for bitwise NOT: {:?}", a),
-                        ));
-                    }
-                }
+                stack.push(Value::int(!a.get_int()?));
             }
             OpCode::RANGE => {
-                let end = Self::as_int(&stack.pop()?).ok_or_else(|| {
-                    YsError::with_kind_message(
-                        TypeError,
-                        format!(
-                            "Range bounds must be integers, got end: {:?}",
-                            stack.peek().ok()
-                        ),
-                    )
-                })?;
-                let start = Self::as_int(&stack.pop()?).ok_or_else(|| {
-                    YsError::with_kind_message(
-                        TypeError,
-                        format!("Range bounds must be integers, got non-integer start"),
-                    )
-                })?;
-                let idx = self.heap.alloc_range(RangeValue::new_exclusive(start, end));
-                stack.push(Value::RangeRef(idx));
+                let end = stack.pop()?.get_int()?;
+                let start = stack.pop()?.get_int()?;
+                let r = Value::range(RangeValue::new_exclusive(start, end));
+                stack.push(r);
             }
             OpCode::RANGE_INC => {
-                let end = Self::as_int(&stack.pop()?).ok_or_else(|| {
-                    YsError::with_kind_message(
-                        TypeError,
-                        format!("Range bounds must be integers, got non-integer end"),
-                    )
-                })?;
-                let start = Self::as_int(&stack.pop()?).ok_or_else(|| {
-                    YsError::with_kind_message(
-                        TypeError,
-                        format!("Range bounds must be integers, got non-integer start"),
-                    )
-                })?;
-                let idx = self.heap.alloc_range(RangeValue::new_inclusive(start, end));
-                stack.push(Value::RangeRef(idx));
+                let end = stack.pop()?.get_int()?;
+                let start = stack.pop()?.get_int()?;
+                let r = Value::range(RangeValue::new_inclusive(start, end));
+                stack.push(r);
             }
             OpCode::REVERSE => {
                 let val = stack.pop()?;
-                match val {
-                    Value::RangeRef(idx) => {
-                        let range = self.heap.get_range(idx)?.reversed();
-                        let new_idx = self.heap.alloc_range(range);
-                        stack.push(Value::RangeRef(new_idx));
-                    }
-                    Value::ArrayRef(idx) => {
-                        let arr = self.heap.get_array(idx)?.clone();
-                        let mut rev = arr;
-                        rev.reverse();
-                        let new_idx = self.heap.alloc_array(rev);
-                        stack.push(Value::ArrayRef(new_idx));
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("'.rev()' requires a range or an array, got {:?}", val),
-                        ));
-                    }
+                if val.is(VT_RANGE) {
+                    let range = val.get_range()?.reversed();
+                    stack.push(Value::range(range));
+                } else if val.is(VT_ARRAY) {
+                    let arr = val.get_array()?;
+                    arr.reverse();
+                    stack.push(Value::array(arr.to_vec()));
                 }
+                return Err(type_error!(
+                    "'.rev()' requires a range or an array, got {:?}",
+                    val
+                ));
             }
             OpCode::ITER_NEW => {
                 let val = stack.pop()?;
                 // Objects need a key snapshot taken now.
-                let keys = match val {
-                    Value::ObjectRef(idx) => {
-                        let obj = self.heap.get_object(idx)?;
-                        let mut ks: Vec<String> = obj.keys().cloned().collect();
-                        ks.sort();
-                        ks
-                    }
-                    _ => Vec::new(),
+                let keys = if val.is(VT_OBJECT) {
+                    val.get_object()?.keys().cloned().collect()
+                } else {
+                    Vec::new()
                 };
+                // let keys = match val {
+                //     Value::ObjectRef(idx) => {
+                //         let obj = self.heap.get_object(idx)?;
+                //         let mut ks: Vec<String> = obj.keys().cloned().collect();
+                //         ks.sort();
+                //         ks
+                //     }
+                //     _ => Vec::new(),
+                // };
                 // Validate iterable type up-front.
-                match val {
-                    Value::ArrayRef(_)
-                    | Value::StringRef(_)
-                    | Value::RangeRef(_)
-                    | Value::ObjectRef(_) => {}
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!(
-                                "Cannot iterate over {:?}: not an array, string, range, or object",
-                                val
-                            ),
-                        ));
-                    }
+                if !val.is(VT_ARRAY)
+                    && !val.is(VT_STRING)
+                    && !val.is(VT_RANGE)
+                    && !val.is(VT_OBJECT)
+                {
+                    return Err(type_error!(
+                        "Cannot iterate over {:?}: not an array, string, range, or object",
+                        val
+                    ));
                 }
+                // match val {
+                //     Value::ArrayRef(_)
+                //     | Value::StringRef(_)
+                //     | Value::RangeRef(_)
+                //     | Value::ObjectRef(_) => {}
+                //     _ => {
+                //         return Err(YsError::with_kind_message(
+                //             TypeError,
+                //             format!(
+                //                 "Cannot iterate over {:?}: not an array, string, range, or object",
+                //                 val
+                //             ),
+                //         ));
+                //     }
+                // }
                 // Ranges advance from their `first` value; everything else from 0.
-                let pos = match val {
-                    Value::RangeRef(idx) => self.heap.get_range(idx)?.first,
-                    _ => 0,
+                let pos = if val.is(VT_RANGE) {
+                    val.get_range()?.first
+                } else {
+                    0
                 };
                 let iter = IteratorValue {
                     source: val,
                     pos,
                     keys,
                 };
-                let idx = self.heap.alloc_iterator(iter);
-                stack.push(Value::IteratorRef(idx));
+                stack.push(Value::iterator(iter));
             }
             OpCode::ITER_NEXT => {
-                let it = stack.pop()?;
-                let it_idx = match it {
-                    Value::IteratorRef(idx) => idx,
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            TypeError,
-                            format!("ITER_NEXT requires an iterator, got {:?}", it),
-                        ));
-                    }
-                };
-                // Snapshot the iterator state so we never hold both an
-                // immutable and a mutable borrow of `heap`.
-                let snapshot = self.heap.get_iterator(it_idx)?.clone();
-                let finished = match snapshot.source {
-                    Value::ArrayRef(src) => {
-                        let len = self.heap.get_array(src).map(|a| a.len())? as i64;
-                        snapshot.pos >= len
-                    }
-                    Value::StringRef(src) => {
-                        let s = self.heap.get_string(src)?;
-                        (s.chars().count() as i64) <= snapshot.pos
-                    }
-                    Value::RangeRef(src) => {
-                        let r = self.heap.get_range(src)?;
-                        !r.in_range(snapshot.pos)
-                    }
-                    Value::ObjectRef(_) => snapshot.pos as usize >= snapshot.keys.len(),
-                    _ => true,
-                };
-                if finished {
-                    stack.push(Value::Bool(false));
-                } else {
-                    // Step is +1 for arrays/strings/objects, +/-1 for ranges.
-                    let step = match snapshot.source {
-                        Value::RangeRef(src) => self.heap.get_range(src)?.step,
-                        _ => 1,
-                    };
-                    let value = match snapshot.source {
-                        Value::ArrayRef(src) => {
-                            let arr = self.heap.get_array(src)?;
-                            arr[snapshot.pos as usize].clone()
-                        }
-                        Value::StringRef(src) => {
-                            let s = self.heap.get_string(src)?;
-                            let ch = s.chars().nth(snapshot.pos as usize).unwrap();
-                            Value::Integer(ch as i64)
-                        }
-                        Value::RangeRef(src) => {
-                            let _r = self.heap.get_range(src)?;
-                            Value::Integer(snapshot.pos)
-                        }
-                        Value::ObjectRef(_) => {
-                            // Iterating an object yields its keys (as strings).
-                            let key = snapshot.keys[snapshot.pos as usize].clone();
-                            let key_idx = self.heap.alloc_string(key);
-                            Value::StringRef(key_idx)
-                        }
-                        _ => Value::Null,
-                    };
-                    // Advance the iterator position.
-                    let it2 = self.heap.get_iterator(it_idx)?;
-                    it2.pos = snapshot.pos + step;
-                    stack.push(value);
-                    stack.push(Value::Bool(true));
-                }
+                stack.push(Value::bool(false));
+                // let it = stack.pop()?;
+                // let it_idx = match it {
+                //     Value::IteratorRef(idx) => idx,
+                //     _ => {
+                //         return Err(YsError::with_kind_message(
+                //             TypeError,
+                //             format!("ITER_NEXT requires an iterator, got {:?}", it),
+                //         ));
+                //     }
+                // };
+                // // Snapshot the iterator state so we never hold both an
+                // // immutable and a mutable borrow of `heap`.
+                // let snapshot = self.heap.get_iterator(it_idx)?.clone();
+                // let finished = match snapshot.source {
+                //     Value::ArrayRef(src) => {
+                //         let len = self.heap.get_array(src).map(|a| a.len())? as i64;
+                //         snapshot.pos >= len
+                //     }
+                //     Value::StringRef(src) => {
+                //         let s = self.heap.get_string(src)?;
+                //         (s.chars().count() as i64) <= snapshot.pos
+                //     }
+                //     Value::RangeRef(src) => {
+                //         let r = self.heap.get_range(src)?;
+                //         !r.in_range(snapshot.pos)
+                //     }
+                //     Value::ObjectRef(_) => snapshot.pos as usize >= snapshot.keys.len(),
+                //     _ => true,
+                // };
+                // if finished {
+                //     stack.push(Value::Bool(false));
+                // } else {
+                //     // Step is +1 for arrays/strings/objects, +/-1 for ranges.
+                //     let step = match snapshot.source {
+                //         Value::RangeRef(src) => self.heap.get_range(src)?.step,
+                //         _ => 1,
+                //     };
+                //     let value = match snapshot.source {
+                //         Value::ArrayRef(src) => {
+                //             let arr = self.heap.get_array(src)?;
+                //             arr[snapshot.pos as usize].clone()
+                //         }
+                //         Value::StringRef(src) => {
+                //             let s = self.heap.get_string(src)?;
+                //             let ch = s.chars().nth(snapshot.pos as usize).unwrap();
+                //             Value::Integer(ch as i64)
+                //         }
+                //         Value::RangeRef(src) => {
+                //             let _r = self.heap.get_range(src)?;
+                //             Value::Integer(snapshot.pos)
+                //         }
+                //         Value::ObjectRef(_) => {
+                //             // Iterating an object yields its keys (as strings).
+                //             let key = snapshot.keys[snapshot.pos as usize].clone();
+                //             let key_idx = self.heap.alloc_string(key);
+                //             Value::StringRef(key_idx)
+                //         }
+                //         _ => Value::Null,
+                //     };
+                //     // Advance the iterator position.
+                //     let it2 = self.heap.get_iterator(it_idx)?;
+                //     it2.pos = snapshot.pos + step;
+                //     stack.push(value);
+                //     stack.push(Value::Bool(true));
+                // }
             }
             OpCode::THROW => {
                 let msg_val = stack.pop()?;
-                let msg = match msg_val {
-                    Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                    _ => format!("{:?}", msg_val),
-                };
+                let msg = msg_val.get_string()?;
+                // let msg = match msg_val {
+                //     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
+                //     _ => format!("{:?}", msg_val),
+                // };
                 return Err(YsError::with_kind_message(
                     CustomError("CUSTOM ERROR".to_string()),
-                    msg,
+                    msg.to_string(),
                 ));
             }
             OpCode::CLOSURE => {
@@ -1377,43 +1350,56 @@ impl YsVM {
                         // records the UpValue heap index; if it already holds one we
                         // reuse it so two closures capturing the same slot share a
                         // single UpValue object (and it gets closed exactly once).
-                        let uv_idx = {
-                            if index >= frame.local_variables.len() {
-                                frame.local_variables.resize(index + 1, (Value::Null, -1));
+                        let uv = {
+                            if index >= call_frame.local_variables.len() {
+                                call_frame
+                                    .local_variables
+                                    .resize(index + 1, (Value::null(), std::ptr::null()));
                             }
-                            if frame.local_variables[index].1 >= 0 {
-                                frame.local_variables[index].1 as usize
+                            if !call_frame.local_variables[index].1.is_null() {
+                                call_frame.local_variables[index].1 as *const UpValue
                             } else {
-                                let uv_idx =
-                                    self.heap.alloc_upvalue(UpValue::new(frame_idx, index));
-                                frame.local_variables[index].1 = uv_idx as i64;
-                                uv_idx
+                                let v = Value::upvalue(UpValue::new(frame_idx, index));
+                                let u = v.get_upvalue()? as *const UpValue;
+                                call_frame.local_variables[index].1 = u;
+                                u
                             }
                         };
-                        upvalues.push(uv_idx);
+                        upvalues.push(Value {
+                            info: (VT_UPVALUE as u64) << TYPE_SHIFT,
+                            obj: uv as u64,
+                        });
                     } else {
                         // Capture an upvalue already held by the current frame's closure.
-                        let c = self.get_closure(frame.closure)?;
-                        let parent_uv_idx = c.upvalues[index];
-                        upvalues.push(parent_uv_idx);
+                        let uv = frame.upvalues[index];
+                        upvalues.push(uv);
                     }
                 }
 
-                let closure_val = self.make_closure(module_idx, callee_func_idx, upvalues, None);
+                let callable:Value = if upvalues.is_empty() {
+                    Value::func(Func{module_idx: module_idx as u32, func_idx: callee_func_idx as u32})
+                } else {
+                    Value::closure(Closure {
+                    func: Func {
+                        module_idx: module_idx as u32,
+                        func_idx: callee_func_idx as u32,
+                    },
+                    upvalues,
+                    })
+                };
 
                 if callee_func.is_exported() {
                     let m = self.get_module(module_idx)?;
-                    m.add_export(callee_func.name.clone(), closure_val);
+                    m.add_export(callee_func.name.clone(), callable);
                 }
 
-                stack.push(closure_val);
+                stack.push(callable);
             }
             OpCode::LOAD_UPVALUE => {
                 let uv_slot = Self::fetch_next_u32(frame, func)? as usize;
-                let closure = self.get_closure(frame.closure)?;
-                let uv_idx = closure.upvalues[uv_slot];
+                let uv = frame.upvalues[uv_slot];
 
-                let val = match self.heap.get_upvalue(uv_idx)? {
+                let val = match uv.get_upvalue()? {
                     UpValue::Closed(val) => *val,
                     UpValue::Open {
                         frame_index,
@@ -1425,10 +1411,10 @@ impl YsVM {
             OpCode::STORE_UPVALUE => {
                 let uv_slot = Self::fetch_next_u32(frame, func)? as usize;
                 let val = stack.pop()?;
-                let closure = self.get_closure(frame.closure)?;
-                let uv_idx = closure.upvalues[uv_slot];
+                // let closure = self.get_closure(frame.closure)?;
+                let uv = frame.upvalues[uv_slot];
 
-                match self.heap.get_upvalue(uv_idx)? {
+                match uv.get_upvalue()? {
                     UpValue::Closed(v) => *v = val,
                     UpValue::Open {
                         frame_index,
@@ -1454,8 +1440,7 @@ impl YsVM {
                     elems.push(stack.pop()?);
                 }
                 elems.reverse();
-                let idx = self.heap.alloc_array(elems);
-                stack.push(Value::ArrayRef(idx));
+                stack.push(Value::array(elems));
             }
             OpCode::LOAD_MODULE => {
                 let module_path_idx = Self::fetch_next_u32(frame, func)? as usize;
@@ -1469,220 +1454,147 @@ impl YsVM {
                     }
                 };
                 let m = self.load_module(&module_path)?;
-                stack.push(Value::ModuleRef(m.1));
+                stack.push(Value::module(m.1 as u32));
             }
             OpCode::ARRAY_LEN => {
                 let arr = stack.pop()?;
-                match arr {
-                    Value::ArrayRef(idx) => {
-                        let len = self.heap.get_array(idx)?.len() as i64;
-                        stack.push(Value::Integer(len));
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("ARRAY_LEN target must be an array, got {:?}", arr),
-                        ));
-                    }
-                }
+                stack.push(Value::int(arr.get_array()?.len() as i64));
             }
             OpCode::ARRAY_GET => {
                 let index_val = stack.pop()?;
-                let index = match index_val {
-                    Value::Integer(i) => i as usize,
-                    Value::Bool(b) => {
-                        if b {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("ARRAY_GET index must be integer, got {:?}", index_val),
-                        ));
-                    }
-                };
+                let index = index_val.get_int()? as usize;
                 let arr = stack.pop()?;
-                match arr {
-                    Value::ArrayRef(idx) => {
-                        let array = self.heap.get_array(idx)?;
-                        if index >= array.len() {
-                            return Err(YsError::with_kind_message(
-                                RuntimeError,
-                                format!(
-                                    "ARRAY_GET index {} out of bounds (len {})",
-                                    index,
-                                    array.len()
-                                ),
-                            ));
-                        }
-                        stack.push(array[index]);
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("ARRAY_GET target must be an array, got {:?}", arr),
-                        ));
-                    }
-                }
+                let array = arr.get_array()?;
+                let r = array.get(index).ok_or_else(|| {
+                    argument_error!(
+                        "ARRAY_GET index {} out of bounds (len {})",
+                        index,
+                        array.len()
+                    )
+                })?;
+                stack.push(*r);
             }
             OpCode::ARRAY_PUSH => {
                 let value = stack.pop()?;
                 let arr = stack.pop()?;
-                match arr {
-                    Value::ArrayRef(idx) => {
-                        self.heap.get_array(idx)?.push(value);
-                        stack.push(Value::ArrayRef(idx));
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("ARRAY_PUSH target must be an array, got {:?}", arr),
-                        ));
-                    }
-                }
+                let array = arr.get_array()?;
+                array.push(value);
+                stack.push(arr);
             }
             OpCode::ARRAY_SET => {
                 let value = stack.pop()?;
-                let index_val = stack.pop()?;
-                let index = match index_val {
-                    Value::Integer(i) => i as usize,
-                    Value::Bool(b) => {
-                        if b {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("ARRAY_SET index must be integer, got {:?}", index_val),
-                        ));
-                    }
-                };
-                let arr = stack.pop()?;
-                match arr {
-                    Value::ArrayRef(idx) => {
-                        let array = self.heap.get_array(idx)?;
-                        if index >= array.len() {
-                            return Err(YsError::with_kind_message(
-                                RuntimeError,
-                                format!(
-                                    "ARRAY_SET index {} out of bounds (len {})",
-                                    index,
-                                    array.len()
-                                ),
-                            ));
-                        }
-                        array[index] = value;
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("ARRAY_SET target must be an array, got {:?}", arr),
-                        ));
-                    }
+                let index = stack.pop()?.get_int()? as usize;
+                // let index = match index_val {
+                //     Value::Integer(i) => i as usize,
+                //     Value::Bool(b) => {
+                //         if b {
+                //             1
+                //         } else {
+                //             0
+                //         }
+                //     }
+                //     _ => {
+                //         return Err(YsError::with_kind_message(
+                //             RuntimeError,
+                //             format!("ARRAY_SET index must be integer, got {:?}", index_val),
+                //         ));
+                //     }
+                // };
+                let arr = stack.pop()?.get_array()?;
+                if index >= arr.len() {
+                    return Err(argument_error!(
+                        "ARRAY_SET index {} out of bounds (len {})",
+                        index,
+                        arr.len()
+                    ));
                 }
+                arr[index] = value;
             }
             OpCode::TOSTR => {
                 let val = stack.pop()?;
-                let s = match val {
-                    Value::StringRef(idx) => self.heap.get_string(idx)?.clone(),
-                    Value::Integer(i) => i.to_string(),
-                    Value::Float(f) => f.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    Value::Null => "null".to_string(),
-                    other => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("TOSTR target must be a string, got {:?}", other),
-                        ));
-                    }
+                let s = if val.is(VT_STRING) {
+                    stack.push(val);
+                } else {
+                    stack.push(Value::string(format!("{:?}", val)));
                 };
-                let idx = self.heap.alloc_string(s);
-                stack.push(Value::StringRef(idx));
+                // let s = match val {
+                //     Value::StringRef(idx) => self.heap.get_string(idx)?.clone(),
+                //     Value::Integer(i) => i.to_string(),
+                //     Value::Float(f) => f.to_string(),
+                //     Value::Bool(b) => b.to_string(),
+                //     Value::Null => "null".to_string(),
+                //     other => {
+                //         return Err(YsError::with_kind_message(
+                //             RuntimeError,
+                //             format!("TOSTR target must be a string, got {:?}", other),
+                //         ));
+                //     }
+                // };
+                // let idx = self.heap.alloc_string(s);
             }
             OpCode::IS_OBJ => {
                 let val = stack.pop()?;
-                let is_obj = matches!(val, Value::ObjectRef(_));
-                stack.push(Value::Bool(is_obj));
+                stack.push(Value::bool(val.is(VT_OBJECT)));
             }
             OpCode::OBJECT_KEYS => {
                 let obj = stack.pop()?;
-                match obj {
-                    Value::ObjectRef(idx) => {
-                        let map = self.heap.get_object(idx)?;
-                        // Collect keys first, then allocate strings in a second pass.
-                        let key_strings: Vec<String> = map.keys().cloned().collect();
-                        let mut keys: Vec<Value> = Vec::with_capacity(key_strings.len());
-                        for k in &key_strings {
-                            let s_idx = self.heap.alloc_string(k.clone());
-                            keys.push(Value::StringRef(s_idx));
-                        }
-                        let arr_idx = self.heap.alloc_array(keys);
-                        stack.push(Value::ArrayRef(arr_idx));
-                    }
-                    _ => {
-                        return Err(YsError::with_kind_message(
-                            RuntimeError,
-                            format!("OBJECT_KEYS target must be an object, got {:?}", obj),
-                        ));
-                    }
+                let key_strings: Vec<String> = obj.get_object()?.keys().cloned().collect();
+                let mut keys: Vec<Value> = Vec::with_capacity(key_strings.len());
+                for k in &key_strings {
+                    keys.push(Value::string(k.clone()));
                 }
+                stack.push(Value::array(keys));
             }
         }
 
         Ok(StepResult::Continue)
     }
 
-    fn values_equal(&self, a: &Value, b: &Value) -> bool {
-        match (a, b) {
-            (Value::Null, Value::Null) => true,
-            (Value::Integer(x), Value::Integer(y)) => x == y,
-            (Value::Float(x), Value::Float(y)) => x == y,
-            (Value::Bool(x), Value::Bool(y)) => x == y,
-            (Value::Bool(x), Value::Integer(y)) => (*x && *y == 1) || (!*x && *y == 0),
-            (Value::Integer(x), Value::Bool(y)) => (*y && *x == 1) || (!*y && *x == 0),
-            (Value::StringRef(x), Value::StringRef(y)) => {
-                if x == y {
-                    return true;
-                }
-                match (self.heap.get_string(*x), self.heap.get_string(*y)) {
-                    (Ok(s1), Ok(s2)) => s1 == s2,
-                    _ => false,
-                }
-            }
-            (Value::ObjectRef(x), Value::ObjectRef(y)) => x == y,
-            (Value::ArrayRef(x), Value::ArrayRef(y)) => x == y,
-            _ => false,
-        }
-    }
+    // fn values_equal(&self, a: &Value, b: &Value) -> bool {
+    //     match (a, b) {
+    //         (Value::Null, Value::Null) => true,
+    //         (Value::Integer(x), Value::Integer(y)) => x == y,
+    //         (Value::Float(x), Value::Float(y)) => x == y,
+    //         (Value::Bool(x), Value::Bool(y)) => x == y,
+    //         (Value::Bool(x), Value::Integer(y)) => (*x && *y == 1) || (!*x && *y == 0),
+    //         (Value::Integer(x), Value::Bool(y)) => (*y && *x == 1) || (!*y && *x == 0),
+    //         (Value::StringRef(x), Value::StringRef(y)) => {
+    //             if x == y {
+    //                 return true;
+    //             }
+    //             match (self.heap.get_string(*x), self.heap.get_string(*y)) {
+    //                 (Ok(s1), Ok(s2)) => s1 == s2,
+    //                 _ => false,
+    //             }
+    //         }
+    //         (Value::ObjectRef(x), Value::ObjectRef(y)) => x == y,
+    //         (Value::ArrayRef(x), Value::ArrayRef(y)) => x == y,
+    //         _ => false,
+    //     }
+    // }
 
-    /// Coerce a Value to i64, treating Bool as 0/1.
-    fn as_int(v: &Value) -> Option<i64> {
-        match v {
-            Value::Integer(i) => Some(*i),
-            Value::Bool(b) => Some(if *b { 1 } else { 0 }),
-            _ => None,
-        }
-    }
+    // /// Coerce a Value to i64, treating Bool as 0/1.
+    // fn as_int(v: &Value) -> Option<i64> {
+    //     match v {
+    //         Value::Integer(i) => Some(*i),
+    //         Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+    //         _ => None,
+    //     }
+    // }
 
-    fn values_less_than(&self, a: &Value, b: &Value) -> Result<bool, YsError> {
-        match (a, b) {
-            (Value::Integer(x), Value::Integer(y)) => Ok(x < y),
-            (Value::Float(x), Value::Float(y)) => Ok(x < y),
-            (Value::Integer(x), Value::Float(y)) => Ok((*x as f64) < *y),
-            (Value::Float(x), Value::Integer(y)) => Ok(*x < (*y as f64)),
-            (Value::Bool(x), Value::Bool(y)) => Ok(!x && *y), // false < true
-            (Value::Bool(x), Value::Integer(y)) => Ok(if *x { 1 } else { 0 } < *y),
-            (Value::Integer(x), Value::Bool(y)) => Ok(*x < if *y { 1 } else { 0 }),
-            _ => Err(YsError::with_kind_message(
-                TypeError,
-                format!("Invalid comparison between {:?} and {:?}", a, b),
-            )),
-        }
-    }
+    // fn values_less_than(&self, a: &Value, b: &Value) -> Result<bool, YsError> {
+    //     match (a, b) {
+    //         (Value::Integer(x), Value::Integer(y)) => Ok(x < y),
+    //         (Value::Float(x), Value::Float(y)) => Ok(x < y),
+    //         (Value::Integer(x), Value::Float(y)) => Ok((*x as f64) < *y),
+    //         (Value::Float(x), Value::Integer(y)) => Ok(*x < (*y as f64)),
+    //         (Value::Bool(x), Value::Bool(y)) => Ok(!x && *y), // false < true
+    //         (Value::Bool(x), Value::Integer(y)) => Ok(if *x { 1 } else { 0 } < *y),
+    //         (Value::Integer(x), Value::Bool(y)) => Ok(*x < if *y { 1 } else { 0 }),
+    //         _ => Err(YsError::with_kind_message(
+    //             TypeError,
+    //             format!("Invalid comparison between {:?} and {:?}", a, b),
+    //         )),
+    //     }
+    // }
 }

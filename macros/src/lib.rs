@@ -1,7 +1,7 @@
 use proc_macro::{TokenStream};
 use proc_macro2::Span;
 use quote::{ToTokens, quote};
-use syn::{Error, Ident, ImplItem, ItemImpl, LitStr, parse::{Parse, ParseStream, Result}, parse_macro_input};
+use syn::{Error, Ident, ImplItem, ItemImpl, LitStr, parse::{Parse, ParseStream, Result}, parse_macro_input, parse2};
 
 #[proc_macro_attribute]
 pub fn native_module(
@@ -93,6 +93,7 @@ pub fn ys_type(
     struct AttrArgs {
         tp: Ident,
         name: LitStr,
+        id: Option<Ident>
     }
 
     impl Parse for AttrArgs {
@@ -100,8 +101,12 @@ pub fn ys_type(
             let tp: Ident = input.parse()?;
             input.parse::<syn::Token![,]>()?;
             let name: LitStr = input.parse()?;
-
-            Ok(Self { tp, name })
+            let mut id = None;
+            if input.peek(syn::Token![,]) {
+                input.parse::<syn::Token![,]>()?;
+                id = input.parse()?;
+            }
+            Ok(Self { tp, name, id })
         }
     }
 
@@ -109,9 +114,9 @@ pub fn ys_type(
 
     let vt = args.tp;
     let tn = args.name;
+    let vti = args.id.unwrap_or(parse2::<Ident>(quote! {VT_OPAQUE}).unwrap());
 
-    // let value_type = parse_macro_input!(attr as Ident);
-
+    let mut get_attr = quote! {None};
     let mut entries = Vec::new();
     for item in &mut input_tok.items {
         let ImplItem::Fn(method) = item else {
@@ -119,28 +124,30 @@ pub fn ys_type(
         };
 
         method.attrs.retain(|attr| {
-            if !attr.path().is_ident("method") {
-                return true;
-            }
-
             let method_name = &method.sig.ident;
+            if attr.path().is_ident("method") {
+    
+                let name = match attr.parse_args::<LitStr>() {
+                    Ok(name) => name,
+                    Err(_) => LitStr::new(
+                        &method_name.to_string(),
+                        method_name.span(),
+                    ),
+                };
+    
+                entries.push(quote! {
+                    (
+                        #name,
+                        #self_ty::#method_name as fn(Value, &[Value]) -> YsResult<CallResult>,
+                    )
+                });
+                return false;
+            } else if attr.path().is_ident("get_attr") {
+                get_attr = quote! {Some(#self_ty::#method_name)};
+                return false;
+            }
+            true
 
-            let name = match attr.parse_args::<LitStr>() {
-                Ok(name) => name,
-                Err(_) => LitStr::new(
-                    &method_name.to_string(),
-                    method_name.span(),
-                ),
-            };
-
-            entries.push(quote! {
-                (
-                    #name,
-                    #self_ty::#method_name as fn(Value, &[Value]) -> FuncCallResult,
-                )
-            });
-
-            false
         });
 
     }
@@ -167,8 +174,8 @@ pub fn ys_type(
         #input_tok
 
         pub static #tp_obj_id: LazyLock<&'static YsObjectType<#vt>> = LazyLock::new(|| {
-            let mut t = YsObjectType::<#vt>::new(#tn, #md);
-            // #md
+            let mut t = YsObjectType::<#vt>::new(#tn, #md, #vti as u32);
+            t.get_attr = #get_attr;
             t
         });
     };

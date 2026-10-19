@@ -3,8 +3,7 @@ use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
 use ys_macros::native_module;
 
 use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, 
-    get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, HeapObject, Value}, vm::{YsVM, cur_yr}, 
-    yr::{YrWait}};
+    get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_STRING, Value}, vm::{YsVM, cur_yr}, yr::YrWait};
 
 struct Builtin;
 
@@ -14,14 +13,10 @@ impl Builtin {
     #[native]
     fn print(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let parts: Vec<String> = args.iter().map(|a| {    
-            match a {
-                Value::StringRef(idx) => {
-                    match vm.heap.get_string(*idx) {
-                        Ok(s) => s.to_string(),
-                        Err(_) => "<invalid string>".to_string(),
-                    }
-                }
-                _ => a.format(&vm.heap),
+            if a.is(VT_STRING) {
+                a.get_string().unwrap().to_string()
+            } else {
+                a.format(&vm.heap)
             }
         
         }).collect();
@@ -40,47 +35,49 @@ impl Builtin {
         println!("\n================ VM STATE ================");
         println!("Number of workers:    {}", vm.workers.read().unwrap().len());
             println!("Number of Y routines: {}", vm.ys_routines.do_read(|m| m.len()));
-
-            let heap = &vm.heap;
-            let objects = unsafe {&*heap.objects.get()};
-            let free_list = unsafe {&*heap.free_list.get()};
             
-            println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
-            let mut active_count = 0;
-            for (idx, obj) in objects.iter().enumerate() {
-                match obj {
-                    HeapObject::Free => {}
-                    // HeapObject::String(s) => {
-                    //     println!("  Heap[{}] String: \"{}\"", idx, s);
-                    //     active_count += 1;
-                    // }
-                    HeapObject::Object(o) => {
-                        let  t = o.get_type();
-                        // let mut parts = Vec::new();
-                        // for (k, v) in o {
-                        //     parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
-                        // }
-                        // parts.sort();
-                        println!("  Heap[{}] Object: {}", idx, t.name());
-                        active_count += 1;
-                    }
-                    // HeapObject::ByteArray(bytes) => {
-                    //     println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
-                    //     active_count += 1;
-                    // }
-                    // HeapObject::Closure(closure) => {
-                    //     println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
-                    //     active_count += 1;
-                    // }
-                    _ => {
-                        println!("  Heap[{}] Other: {:?}", idx, obj);
-                        active_count += 1;
-                    }
-                }
-            }
-            if active_count == 0 {
-                println!("  (none)");
-            }
+            println!("Number of heap objects: {}", vm.heap.len());
+
+            // let heap = &vm.heap;
+            // let objects = unsafe {&*heap.objects.get()};
+            // let free_list = unsafe {&*heap.free_list.get()};
+            
+            // println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
+            // let mut active_count = 0;
+            // for (idx, obj) in objects.iter().enumerate() {
+            //     match obj {
+            //         HeapObject::Free => {}
+            //         // HeapObject::String(s) => {
+            //         //     println!("  Heap[{}] String: \"{}\"", idx, s);
+            //         //     active_count += 1;
+            //         // }
+            //         HeapObject::Object(o) => {
+            //             let  t = o.get_type();
+            //             // let mut parts = Vec::new();
+            //             // for (k, v) in o {
+            //             //     parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
+            //             // }
+            //             // parts.sort();
+            //             println!("  Heap[{}] Object: {}", idx, t.name());
+            //             active_count += 1;
+            //         }
+            //         // HeapObject::ByteArray(bytes) => {
+            //         //     println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
+            //         //     active_count += 1;
+            //         // }
+            //         // HeapObject::Closure(closure) => {
+            //         //     println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
+            //         //     active_count += 1;
+            //         // }
+            //         _ => {
+            //             println!("  Heap[{}] Other: {:?}", idx, obj);
+            //             active_count += 1;
+            //         }
+            //     }
+            // }
+            // if active_count == 0 {
+            //     println!("  (none)");
+            // }
             println!("================================================\n");
 
         Ok(CallResult::Return(None))
@@ -98,8 +95,7 @@ impl Builtin {
             }
             b = Vec::with_capacity(n as usize);
         }
-        let i = vm.heap.alloc_byte_array(b);
-        Ok(CallResult::Return(Some(Value::ByteArrayRef(i))))
+        Ok(CallResult::Return(Some(Value::byte_array(b))))
     }
 
     #[native]

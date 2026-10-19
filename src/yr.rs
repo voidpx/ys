@@ -1,6 +1,6 @@
 use std::{cell::UnsafeCell, sync::{Arc, Mutex, MutexGuard}};
 
-use crate::{error::YsError, rt::{CallStack, Stack, Value}, vm::cur_vm, yr::YrState::{RUNNABLE, WAITING}};
+use crate::{error::YsError, rt::{CallStack, Callable, Stack, Value}, vm::cur_vm, yr::YrState::{RUNNABLE, WAITING}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -41,7 +41,7 @@ impl YrExecState {
 #[derive(Debug)]
 pub struct YsRoutine {
     pub id: u64,
-    pub closure: Value,
+    pub callable: Callable,
     pub args: Vec<Value>,
 
     lock: Mutex<()>, // protect exec_state
@@ -49,12 +49,13 @@ pub struct YsRoutine {
 }
 
 unsafe impl Sync for YsRoutine {}
+unsafe impl Send for YsRoutine {}
 
 impl YsRoutine {
-    pub fn new(id: u64, closure: Value, args: Vec<Value>) -> Self {
+    pub fn new(id: u64, callable: Callable, args: Vec<Value>) -> Self {
         Self {
-            id: id,
-            closure: closure,
+            id,
+            callable,
             args,
             lock: Mutex::new(()),
             exec_state: UnsafeCell::new(YrExecState::new()),

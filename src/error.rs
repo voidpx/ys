@@ -1,6 +1,6 @@
 use std::{cell::Cell, ops::Deref};
 
-use crate::{rt::{CallStack, StackFrame, StackTrace, Value}, vm::{cur_vm, cur_yr}};
+use crate::{rt::{CallStack, StackFrame, StackTrace, Value, YsResult}, vm::{cur_vm, cur_yr}};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YsErrorKind {
@@ -97,18 +97,35 @@ impl YsError {
         }
         best
     }
-    fn capture_stack_trace0(stack_trace: &mut Vec<StackFrame>, call_stack: &CallStack) {
+    fn capture_stack_trace0(stack_trace: &mut Vec<StackFrame>, call_stack: &CallStack) -> YsResult<()> {
         stack_trace.clear();
         for frame in &call_stack.frames {
             // TODO: only lookup source lines when needed
-            let source_line = Self::lookup_source_line(frame.module_idx, frame.func_index, frame.ip);
-            stack_trace.push(StackFrame::new(
-                frame.module.name.clone(),
-                frame.function_name.clone(),
-                frame.ip,
-                source_line,
-            ));
+
+            let f = match &frame.frame {
+                crate::rt::Frame::NativeMethodFrame(f) => {
+                    StackFrame::new(
+                        f.this.get_obj_type()?.name().to_string(),
+                        f.func_name.to_string(),
+                        0,
+                        Some(0),
+                    )
+                }
+                crate::rt::Frame::YsCallFrame(f) => {
+                    let sl = Self::lookup_source_line(f.module_idx, f.func_index, f.ip);
+                    StackFrame::new(
+                    f.module.name.clone(),
+                    f.function_name.clone(),
+                    f.ip,
+                    sl,
+            )
+
+                }
+
+            };
+            stack_trace.push(f);
         }
+        Ok(())
     }
 
     fn capture_stack_trace() -> StackTrace {
@@ -122,7 +139,7 @@ impl YsError {
     pub fn with_kind(kind: YsErrorKind) -> Self {
         Self{kind: kind.to_string(), 
             message:None, 
-            cause: Value::Null, 
+            cause: Value::null(), 
             stack_trace: Self::capture_stack_trace(),
             kind_value: Cell::new(None),
             message_value: Cell::new(None),
@@ -133,7 +150,7 @@ impl YsError {
     pub fn with_message(message: String) -> Self {
         Self{kind: YsErrorKind::RuntimeError.to_string(), 
             message: Some(message),
-            cause: Value::Null, 
+            cause: Value::null(), 
             stack_trace: Self::capture_stack_trace(),
             kind_value: Cell::new(None),
             message_value: Cell::new(None),
@@ -144,7 +161,7 @@ impl YsError {
     pub fn with_kind_message(kind: YsErrorKind, message: String) -> Self {
         Self{kind: kind.to_string(), 
             message: Some(message), 
-            cause: Value::Null, 
+            cause: Value::null(), 
             stack_trace: 
             Self::capture_stack_trace(),
             kind_value: Cell::new(None),
@@ -155,15 +172,15 @@ impl YsError {
 
     pub fn get_kind(&self) -> Value {
         if self.kind_value.get().is_none() {
-            self.kind_value.set(Some(Value::StringRef(cur_vm().heap.alloc_string(self.kind.clone()))));
+            self.kind_value.set(Some(Value::string(self.kind.clone())));
         }
         self.kind_value.get().unwrap()
     }
 
     pub fn get_message(&self) -> Value {
         if self.message_value.get().is_none() {
-            self.message_value.set(Some(self.message.clone().map_or(Value::Null, 
-                |msg| Value::StringRef(cur_vm().heap.alloc_string(msg)))));
+            self.message_value.set(Some(self.message.clone().map_or(Value::null(), 
+                |msg| Value::string(msg))));
         }
         self.message_value.get().unwrap()
         
@@ -175,7 +192,7 @@ impl YsError {
 
     pub fn get_stack_trace(&self) -> Value {
         if self.stack_trace_value.get().is_none() {
-            self.stack_trace_value.set(Some(Value::StringRef(cur_vm().heap.alloc_string(self.stack_trace.format()))));
+            self.stack_trace_value.set(Some(Value::string(self.stack_trace.format())));
         }
         self.stack_trace_value.get().unwrap()
         
