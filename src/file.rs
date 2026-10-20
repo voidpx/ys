@@ -46,7 +46,7 @@ impl FileType {
     fn read_as_string(file: Value, _: &[Value]) -> YsResult<CallResult> {
         let f = file.get_heap_obj::<YsFile>()?.get_object();
         if f.file.is_none() {
-            return Err(runtime_error!("Trying to read read from a closed file"));
+            return Err(runtime_error!("Trying to read from a closed file"));
         }
         let mut s = String::new();
         f.file.as_ref().unwrap().read_to_string(&mut s)

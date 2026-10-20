@@ -3,12 +3,20 @@ use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
 use ys_macros::native_module;
 
 use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, 
-    get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_STRING, Value}, vm::{YsVM, cur_yr}, yr::YrWait};
+    get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_STRING, Value, YsResult, check_args}, vm::{YsVM, cur_yr}, yr::YrWait};
 
 struct Builtin;
 
 #[native_module(builtin)]
 impl Builtin {
+
+    #[native("type")]
+    fn get_type(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let t = args[0].get_obj_type()?;
+        let v = Value::ys_type(t);
+        Ok(CallResult::Return(Some(v)))
+    }
     
     #[native]
     fn print(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {

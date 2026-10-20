@@ -941,7 +941,7 @@ impl YsVM {
                 if idx >= call_frame.local_variables.len() {
                     call_frame
                         .local_variables
-                        .resize(idx + 1, (val, std::ptr::null()));
+                        .resize(idx + 1, (val, Value::null()));
                 } else {
                     call_frame.local_variables[idx].0 = val;
                 }
@@ -1354,21 +1354,17 @@ impl YsVM {
                             if index >= call_frame.local_variables.len() {
                                 call_frame
                                     .local_variables
-                                    .resize(index + 1, (Value::null(), std::ptr::null()));
+                                    .resize(index + 1, (Value::null(), Value::null()));
                             }
                             if !call_frame.local_variables[index].1.is_null() {
-                                call_frame.local_variables[index].1 as *const UpValue
+                                call_frame.local_variables[index].1
                             } else {
                                 let v = Value::upvalue(UpValue::new(frame_idx, index));
-                                let u = v.get_upvalue()? as *const UpValue;
-                                call_frame.local_variables[index].1 = u;
-                                u
+                                call_frame.local_variables[index].1 = v;
+                                v
                             }
                         };
-                        upvalues.push(Value {
-                            info: (VT_UPVALUE as u64) << TYPE_SHIFT,
-                            obj: uv as u64,
-                        });
+                        upvalues.push(uv);
                     } else {
                         // Capture an upvalue already held by the current frame's closure.
                         let uv = frame.upvalues[index];
@@ -1380,11 +1376,11 @@ impl YsVM {
                     Value::func(Func{module_idx: module_idx as u32, func_idx: callee_func_idx as u32})
                 } else {
                     Value::closure(Closure {
-                    func: Func {
-                        module_idx: module_idx as u32,
-                        func_idx: callee_func_idx as u32,
-                    },
-                    upvalues,
+                        func: Func {
+                            module_idx: module_idx as u32,
+                            func_idx: callee_func_idx as u32,
+                        },
+                        upvalues,
                     })
                 };
 

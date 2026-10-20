@@ -1,29 +1,20 @@
 use std::{
-    any::{TypeId, type_name},
     cell::UnsafeCell,
     collections::{HashMap, HashSet},
-    fs::File,
     marker::PhantomData,
-    rc::Rc,
-    sync::{
-        Arc, LazyLock, RwLock,
-        atomic::{
-            AtomicBool, AtomicU64,
-            Ordering::{Acquire, Relaxed, Release},
-        },
-    },
+    sync::{Arc, LazyLock, atomic::AtomicU64},
 };
 
 use ys_macros::ys_type;
 
 use crate::{
-    error::{
-        YsError,
-        YsErrorKind::{IllegalArgument, RuntimeError, StackUnderflow, TypeError, VMError},
-    },
+    argument_error,
+    error::YsError,
     heap::{Heap, Node},
     module::{Function, Module},
+    runtime_error, stack_underflow_error, type_error,
     vm::{YsVM, cur_vm},
+    vm_error,
 };
 
 pub enum CallResult {
@@ -34,61 +25,24 @@ pub enum CallResult {
 
 pub type YsResult<T> = Result<T, YsError>;
 
-#[macro_export]
-macro_rules! argument_error {
-    ($($arg:tt)*) => {
-        YsError::with_kind_message(IllegalArgument, format!($($arg)*))
-    };
-}
-
-#[macro_export]
-macro_rules! type_error {
-    ($($arg:tt)*) => {
-        YsError::with_kind_message(TypeError, format!($($arg)*))
-    };
-}
-
-#[macro_export]
-macro_rules! vm_error {
-    ($($arg:tt)*) => {
-        YsError::with_kind_message(VMError, format!($($arg)*))
-    };
-}
-
-#[macro_export]
-macro_rules! runtime_error {
-    ($($arg:tt)*) => {
-        YsError::with_kind_message(RuntimeError, format!($($arg)*))
-    };
-}
-
-#[macro_export]
-macro_rules! null_pointer_error {
-    ($($arg:tt)*) => {
-        YsError::with_kind_message(NullPointer, format!($($arg)*))
-    };
-}
-
-pub struct YsValue {
-    obj: *const YsObject<()>,
-}
-
 /// ======= stack allocation======
 pub const VT_NULL: u8 = 0;
 pub const VT_INTEGER: u8 = 1;
 pub const VT_FLOAT: u8 = 2;
 pub const VT_BOOL: u8 = 3;
 pub const VT_FUNC: u8 = 4;
- 
+
 pub const VT_NMCALL: u8 = 5;
 pub const VT_YMCALL: u8 = 6;
 pub const VT_CMCALL: u8 = 7;
- 
+
 pub const VT_MODULE: u8 = 8;
 pub const VT_YR: u8 = 9;
- 
+
+pub const VT_TYPE: u8 = 10;
+
 /// ======== heap allocation=======
-pub const VT_HEAP_OBJ: u8 = 10;
+pub const VT_HEAP_OBJ: u8 = 11;
 pub const VT_STRING: u8 = VT_HEAP_OBJ;
 pub const VT_OBJECT: u8 = VT_HEAP_OBJ + 1;
 pub const VT_ARRAY: u8 = VT_HEAP_OBJ + 2;
@@ -100,27 +54,10 @@ pub const VT_ITERATOR: u8 = VT_HEAP_OBJ + 7;
 pub const VT_ERROR: u8 = VT_HEAP_OBJ + 8;
 pub const VT_OPAQUE: u8 = VT_HEAP_OBJ + 9;
 pub const VT_MAX: u8 = VT_OPAQUE;
- 
-// 8 bit type
+
+// highest 8 bit: type
 pub const TYPE_MASK: u64 = 0xff00000000000000;
 pub const TYPE_SHIFT: u64 = 56;
-
-// const FLAG_MASK: u64 = 0x00ff000000000000;
-// const FLAG_SHIFT: u64 = 48;
-
-// const NMCALL_TYPE_SHIFT: u64 = 24;
-// const NMCALL_TYPE_BITS: u64 = 32;
-// const NMCALL_TYPE_MASK: u64 = (1 << NMCALL_TYPE_BITS) - 1;
-
-// const NMCALL_METH_BITS: u64 = 24;
-// const NMCALL_METH_MASK: u64 = (1 << NMCALL_METH_BITS) - 1;
-
-// const YMCALL_MOD_SHIFT: u64 = 32;
-// const YMCALL_MOD_BITS: u64 = 24;
-// const YMCALL_MOD_MASK: u64 = (1 << YMCALL_MOD_BITS) - 1;
-
-// const YMCALL_FUNC_BITS: u64 = 32;
-// const YMCALL_FUNC_MASK: u64 = (1 << YMCALL_FUNC_BITS) - 1;
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
 pub struct Value {
@@ -129,10 +66,12 @@ pub struct Value {
 }
 
 impl Value {
-
     #[inline]
     pub fn null() -> Self {
-        Self { info: 0, obj: 0 }
+        Self {
+            info: (VT_NULL as u64) << TYPE_SHIFT,
+            obj: 0,
+        }
     }
 
     #[inline]
@@ -171,9 +110,18 @@ impl Value {
     pub fn yr(id: u64) -> Self {
         Self {
             info: (VT_YR as u64) << TYPE_SHIFT,
-            obj: id
+            obj: id,
         }
     }
+
+    #[inline]
+    pub fn ys_type(t: &'static YsObjectType<()>) -> Self {
+        Self {
+            info: (VT_TYPE as u64) << TYPE_SHIFT,
+            obj: t as *const YsObjectType<()> as u64,
+        }
+    }
+
 
     #[inline]
     pub fn get_yr_id(&self) -> YsResult<u64> {
@@ -185,7 +133,7 @@ impl Value {
     pub fn module(id: u32) -> Self {
         Self {
             info: (VT_MODULE as u64) << TYPE_SHIFT,
-            obj: id as u64
+            obj: id as u64,
         }
     }
 
@@ -333,17 +281,32 @@ impl Value {
     }
 
     #[inline]
-    fn get_type(&self) -> u8 {
+    pub fn get_ys_type(&self) -> YsResult<&'static YsObjectType<()>>{
+        self.check_type(VT_TYPE, "Type")?;
+        let t = unsafe {
+            &*(self.obj as *const YsObjectType<()>)
+        };
+        Ok(t)
+    }
+    
+
+    #[inline]
+    pub fn get_type(&self) -> u8 {
         ((self.info & TYPE_MASK) >> TYPE_SHIFT) as u8
     }
 
     #[inline]
-    pub fn get_obj_type(&self) -> YsResult<&YsObjectType<()>> {
+    pub fn get_obj_type(&self) -> YsResult<&'static YsObjectType<()>> {
         let t = match self.get_type() {
             VT_OPAQUE => self.get_heap_obj()?.get_type(),
             tp @ _ => YS_TYPES[tp as usize],
         };
         Ok(t)
+    }
+
+    #[inline]
+    pub fn get_type_name(&self) -> YsResult<&str> {
+        Ok(self.get_obj_type()?.name())
     }
 
     #[inline]
@@ -470,247 +433,10 @@ impl Value {
     }
 }
 
-// pub enum Value {
-//     Null,
-//     Integer(i64),
-//     Float(f64),
-//     Bool(bool),
-
-//     StringRef(usize),    // Index into Heap
-//     ObjectRef(usize),    // Index into Heap
-//     ArrayRef(usize),     // Index into Heap
-//     ByteArrayRef(usize), // Index into Heap
-//     ClosureRef(usize),   // Index into Heap (Closure object)
-//     ObjectCallRef(usize),// index into heap
-//     RangeRef(usize),     // Index into Heap (Range object)
-//     IteratorRef(usize),  // Index into Heap (Iterator object)
-//     ErrorRef(usize),     // Index into heap
-//     OpaqueRef(usize),    // Index into Heap (Opaque object)
-
-//     ModuleRef(usize),    // Index into vm loaded modules
-//     YrRef(u64),          // yr id
-// }
-
 const fn to_raw_type<T>(t: &YsObjectType<T>) -> &YsObjectType<()> {
     let p = t as *const YsObjectType<T> as *const YsObjectType<()>;
     unsafe { &*p }
 }
-
-/// methods on Value
-// impl Value {
-
-//     pub fn get_heap_obj(&self) -> YsResult<&mut YsObject<()>> {
-//         todo!()
-//     }
-
-//     pub fn is_heap_obj(&self) -> bool {
-//         match self {
-//             Value::Null |
-//             Value::Integer(_) |
-//             Value::Float(_) |
-//             Value::Bool(_) |
-//             Value::ModuleRef(_) |
-//             Value::YrRef(_) => false,
-
-//             Value::StringRef(_) | ObjectRef(_) |
-//             Value::ArrayRef(_) | ByteArrayRef(_) |
-//             Value::ClosureRef(_) | ObjectCallRef(_) |
-//             RangeRef(_) | IteratorRef(_) |
-//             ErrorRef(_) | OpaqueRef(_) => true
-//         }
-//     }
-
-//     pub fn get_type(&self, h: &Heap) -> YsResult<&'static YsObjectType<()>> {
-//         let t = match self {
-//             Value::Null => &*NULLTYPE,
-//             Value::Integer(_) => to_raw_type(&*INTEGERTYPE),
-//             Value::Float(_) => to_raw_type(&*FLOATTYPE),
-//             Value::Bool(_) => to_raw_type(&*BOOLTYPE),
-//             Value::ModuleRef(_) => to_raw_type(&*MODULETYPE),
-//             Value::YrRef(_) => to_raw_type(&*YRTYPE),
-
-//             Value::StringRef(i) | ObjectRef(i) |
-//             Value::ArrayRef(i) | ByteArrayRef(i) |
-//             Value::ClosureRef(i) | ObjectCallRef(i) |
-//             RangeRef(i) | IteratorRef(i) |
-//             ErrorRef(i) | OpaqueRef(i) => {
-//                 let o = h.get_heap_object_raw(*i)?;
-//                 o.get_type()
-//             }
-
-//         };
-//         Ok(t)
-//     }
-
-//     pub fn get_property(&self, key: &str, h: &Heap) -> YsResult<Option<Value>> {
-//         let t = self.get_type(h)?;
-//         // t.load_attr
-
-//         todo!()
-//     }
-
-//     pub fn get_int(&self) -> YsResult<i64> {
-//         match self {
-//             Value::Integer(i) => Ok(*i),
-//             _ => {
-//                 return Err(type_error!("Value is not an Integer: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_float(&self) -> YsResult<f64> {
-//         match self {
-//             Value::Float(f) => Ok(*f),
-//             _ => {
-//                 return Err(type_error!("Value is not a Float: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_bool(&self) -> YsResult<bool> {
-//         match self {
-//             Value::Bool(b) => Ok(*b),
-//             _ => {
-//                 return Err(type_error!("Value is not a Bool: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_string(&self, h: &Heap) -> YsResult<&mut String> {
-//         match self {
-//             Value::StringRef(b) => {
-//                 let r = h.get_string(*b)? as *mut String;
-//                 let sr = unsafe { &mut *r };
-//                 Ok(sr)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not a String: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_array(&self, h: &Heap) -> YsResult<&mut Vec<Value>> {
-//         match self {
-//             Value::ArrayRef(b) => {
-//                 let r = h.get_array(*b)? as *mut Vec<Value>;
-//                 let ar = unsafe { &mut *r };
-//                 Ok(ar)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not an Array: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_object(&self, h: &Heap) -> YsResult<&mut HashMap<String, Value>> {
-//         match self {
-//             Value::ObjectRef(b) => {
-//                 let r = h.get_object(*b)? as *mut HashMap<String, Value>;
-//                 let or = unsafe { &mut *r };
-//                 Ok(or)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not an Object: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_closure(&self, h: &Heap) -> YsResult<&mut Closure> {
-//         match self {
-//             Value::ClosureRef(b) => {
-//                 let r = h.get_closure(*b)? as *mut Closure;
-//                 let cr = unsafe { &mut *r };
-//                 Ok(cr)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not a Closure: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_byte_array(&self, h: &Heap) -> YsResult<&mut Vec<u8>> {
-//         match self {
-//             Value::ByteArrayRef(b) => {
-//                 let r = h.get_byte_array(*b)? as *mut Vec<u8>;
-//                 let br = unsafe { &mut *r };
-//                 Ok(br)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not a ByteArray: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_range(&self, h: &Heap) -> YsResult<&mut RangeValue> {
-//         match self {
-//             Value::RangeRef(b) => {
-//                 let r = h.get_range(*b)? as *mut RangeValue;
-//                 let rr = unsafe { &mut *r };
-//                 Ok(rr)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not a Range: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_iterator(&self, h: &Heap) -> YsResult<&mut IteratorValue> {
-//         match self {
-//             Value::IteratorRef(b) => {
-//                 let r = h.get_iterator(*b)? as *mut IteratorValue;
-//                 let ir = unsafe { &mut *r };
-//                 Ok(ir)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not an Iterator: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_opaque(&self, h: &Heap) -> YsResult<&mut YsObject<()>> {
-//         match self {
-//             Value::OpaqueRef(b) => {
-//                 let r = h.get_heap_object(*b)? as *mut YsObject<()>;
-//                 let or = unsafe { &mut *r };
-//                 Ok(or)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not an Opaque: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_error(&self, h: &Heap) -> YsResult<&mut YsError> {
-//         match self {
-//             Value::ErrorRef(b) => {
-//                 let r = h.get_error(*b)? as *mut YsError;
-//                 let er = unsafe { &mut *r };
-//                 Ok(er)
-//             }
-//             _ => {
-//                 return Err(type_error!("Value is not an Error: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_module_id(&self) -> YsResult<usize> {
-//         match self {
-//             Value::ModuleRef(b) => Ok(*b),
-//             _ => {
-//                 return Err(type_error!("Value is not a Module: {:?}", self));
-//             }
-//         }
-//     }
-
-//     pub fn get_yr_id(&self) -> YsResult<u64> {
-//         match self {
-//             Value::YrRef(id) => Ok(*id),
-//             _ => {
-//                 return Err(type_error!("Value is not a Y routine: {:?}", self));
-//             }
-//         }
-//     }
-// }
 
 impl Value {
     pub fn format(&self, heap: &Heap) -> String {
@@ -726,16 +452,19 @@ impl Value {
             VT_FLOAT => self.get_float().unwrap().to_string(),
             VT_BOOL => self.get_bool().unwrap().to_string(),
             VT_STRING => self.get_string().unwrap().to_string(),
-            VT_ARRAY =>  {
+            VT_ARRAY => {
                 let mut parts = Vec::new();
                 for v in self.get_array().unwrap() {
                     parts.push(v.format_recursive(heap, visited));
                 }
                 format!("[ {} ]", parts.join(", "))
-            },
-            VT_BYTEARRAY =>  {
-                format!("ByteArray(<{} bytes>)", self.get_byte_array().unwrap().len())
-            },
+            }
+            VT_BYTEARRAY => {
+                format!(
+                    "ByteArray(<{} bytes>)",
+                    self.get_byte_array().unwrap().len()
+                )
+            }
             VT_OBJECT => {
                 if !visited.insert(*self) {
                     return format!("<Ref Cycle Object({:?})>", *self);
@@ -757,50 +486,49 @@ impl Value {
             }
             _ => {
                 format!("<object of type {} at {:?}>", t, *self)
-            }
-            // Value::ObjectCallRef(idx) => {
-            //     format!("<object call at {}>", idx)
-            // }
-            // Value::ModuleRef(idx) => {
-            //     format!("<module at {}>", idx)
-            // }
-            // Value::ErrorRef(idx) => {
-            //     format!("<error at {}>", idx)
-            // }
-            // Value::RangeRef(idx) => match heap.get_range(*idx) {
-            //     Ok(range) => {
-            //         if range.is_empty() {
-            //             return "Range(EMPTY)".to_string();
-            //         }
-            //         let step_str = if range.step == 1 {
-            //             "".to_string()
-            //         } else {
-            //             format!(", step: {}", range.step)
-            //         };
-            //         let inclusive_str = if range.inclusive { ", inclusive" } else { "" };
-            //         format!(
-            //             "Range(first: {}, last: {}{}{})",
-            //             range.first, range.last, step_str, inclusive_str
-            //         )
-            //     }
-            //     Err(_) => format!("RangeRef(<invalid index {}>)", idx),
-            // },
-            // Value::IteratorRef(idx) => match heap.get_iterator(*idx) {
-            //     Ok(iter) => {
-            //         format!(
-            //             "Iterator(source: {:?}, pos: {}, keys: {:?})",
-            //             iter.source, iter.pos, iter.keys
-            //         )
-            //     }
-            //     Err(_) => format!("IteratorRef(<invalid index {}>)", idx),
-            // },
-            // Value::YrRef(id) => {
-            //     format!("Y routine(id: {})", id)
-            // }
+            } // Value::ObjectCallRef(idx) => {
+              //     format!("<object call at {}>", idx)
+              // }
+              // Value::ModuleRef(idx) => {
+              //     format!("<module at {}>", idx)
+              // }
+              // Value::ErrorRef(idx) => {
+              //     format!("<error at {}>", idx)
+              // }
+              // Value::RangeRef(idx) => match heap.get_range(*idx) {
+              //     Ok(range) => {
+              //         if range.is_empty() {
+              //             return "Range(EMPTY)".to_string();
+              //         }
+              //         let step_str = if range.step == 1 {
+              //             "".to_string()
+              //         } else {
+              //             format!(", step: {}", range.step)
+              //         };
+              //         let inclusive_str = if range.inclusive { ", inclusive" } else { "" };
+              //         format!(
+              //             "Range(first: {}, last: {}{}{})",
+              //             range.first, range.last, step_str, inclusive_str
+              //         )
+              //     }
+              //     Err(_) => format!("RangeRef(<invalid index {}>)", idx),
+              // },
+              // Value::IteratorRef(idx) => match heap.get_iterator(*idx) {
+              //     Ok(iter) => {
+              //         format!(
+              //             "Iterator(source: {:?}, pos: {}, keys: {:?})",
+              //             iter.source, iter.pos, iter.keys
+              //         )
+              //     }
+              //     Err(_) => format!("IteratorRef(<invalid index {}>)", idx),
+              // },
+              // Value::YrRef(id) => {
+              //     format!("Y routine(id: {})", id)
+              // }
 
-            // Value::OpaqueRef(idx) => {
-            //     format!("OpaqueRef({})", idx)
-            // }
+              // Value::OpaqueRef(idx) => {
+              //     format!("OpaqueRef({})", idx)
+              // }
         }
     }
 }
@@ -1003,10 +731,16 @@ static YS_TYPE_TYPE: LazyLock<&'static YsObjectType<()>> = LazyLock::new(|| {
     t
 });
 
+fn get_type_name(this: Value, _: &[Value]) -> YsResult<CallResult> {
+    let t = this.get_ys_type()?;
+    let name = Value::string(t.name().to_string());
+    Ok(CallResult::Return(Some(name)))
+}
+
 fn init_ys_object_root_type() -> &'static YsObjectType<()> {
     let t = YsObjectType {
         obj: YsObject {
-             node: Node::new(),
+            node: Node::new(),
             __type: std::ptr::null(),
             rc: AtomicU64::new(0),
             obj: UnsafeCell::new(()),
@@ -1015,8 +749,8 @@ fn init_ys_object_root_type() -> &'static YsObjectType<()> {
         vt: 0,
         constructor: None,
         destructor: None,
-        methods: Vec::new(),
-        methods_ref: HashMap::new(),
+        methods: vec![get_type_name],
+        methods_ref: HashMap::from([("name", 0)]),
         get_attr: None,
         operators: Operators::new(),
         _mark: PhantomData,
@@ -1027,20 +761,6 @@ fn init_ys_object_root_type() -> &'static YsObjectType<()> {
     mp.obj.obj = UnsafeCell::new(());
     mp
 }
-
-// static dyn_types: LazyLock<RwLock<HashMap<u32, &'static YsObjectType<()>>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
-
-// pub fn register_type(t: &'static mut YsObjectType<()>) {
-//     let mut lock = dyn_types.write().unwrap();
-//     t.id = lock.len() as u32;
-//     let m = &mut *lock;
-//     m.insert(t.id, t);
-// }
-
-// pub fn get_type(id: u32) -> Option<&'static YsObjectType<()>> {
-//     let lock = dyn_types.read().unwrap();
-//     lock.get(&id).map(|r| *r)
-// }
 
 impl<T: Sized + 'static> YsObjectType<T> {
     fn new0(name: &'static str) -> Self {
@@ -1069,69 +789,21 @@ impl<T: Sized + 'static> YsObjectType<T> {
 
     pub fn load_attr(&self, obj: Value, key: Value) -> YsResult<Option<Value>> {
         if let Some(l) = self.get_attr {
-             l(obj, key)
+            l(obj, key)
         } else {
             let k = key.get_string()?;
-            let a = self.methods_ref.get(k.as_str()).ok_or(argument_error!("Attribute not found: {}.{}", self.name, k))?;
-            let c = Callable::ObjectMeth(ObjectMethodCall { this: obj, method: MethodCallable::Method(*a) });
+            let a = self.methods_ref.get(k.as_str()).ok_or(argument_error!(
+                "Attribute not found: {}.{}",
+                self.name,
+                k
+            ))?;
+            let c = Callable::ObjectMeth(ObjectMethodCall {
+                this: obj,
+                method: MethodCallable::Method(*a),
+            });
             Ok(Some(Value::callable(c)?))
         }
     }
-
-    // #[inline]
-    // pub fn make_mcall_type(&self, method_idx: usize) -> u64 {
-    //     let o = (VT_NMCALL as u64) << TYPE_SHIFT | (self.id as u64) << NMCALL_TYPE_SHIFT | (method_idx as u64) & NMCALL_METH_MASK;
-    //     o
-    // }
-
-    // #[inline]
-    // pub fn make_mcall_ys(&self, f: Func) -> u64 {
-    //     let o = (VT_YMCALL as u64) << TYPE_SHIFT | (f.module_idex as u64) << YMCALL_MOD_SHIFT | (f.func_idx as u64) & YMCALL_FUNC_MASK;
-    //     o
-    // }
-
-    // #[inline]
-    // pub fn make_mcall_closure(&self, f: *const YsObject<Closure>) -> u64 {
-    //     let o = (VT_CMCALL as u64) << TYPE_SHIFT | f as u64;
-    //     o
-    // }
-
-    // pub fn decode_callable(&self, )
-
-    // pub fn decode_method_call(mcall: Value) -> YsResult<MethodCall> {
-    //     let t = mcall.get_type();
-    //     match t {
-    //         VT_NMCALL => {
-    //             let tp_idx = (mcall.obj >> NMCALL_METH_BITS) & NMCALL_TYPE_SHIFT;
-    //             let tp = get_value_type(tp_idx as usize);
-    //             let m_idx = mcall.obj & NMCALL_METH_MASK;
-    //             let m = tp.methods.get(m_idx as usize).ok_or_else(|| vm_error!("No method at index: {}", m_idx))?;
-    //             let c =
-    //         }
-    //     }
-    //     todo!()
-    // }
-
-    // pub fn load_property(&self, obj: Value, key: &str) -> YsResult<Value> {
-    //     if let Some(load) = self.load_property {
-    //         return load(obj, key);
-    //     }
-    //     if let Some(m) = self.methods.get(key) {
-    //         if obj.is_heap_obj() {
-    //             let h = &cur_vm().heap;
-
-    //         }
-    //         obj.get_property(key, h)
-    //         let obj = h.get_heap_object(idx)?
-    //         Ok(Value::ObjectCallRef(0)) // TODO: return a closure that calls the met
-    //     } else {
-    //         Err(YsError::with_kind_message(
-    //             RuntimeError,
-    //             format!("Attribute {} not found on type {}", attr, self.name),
-    //         ))
-    //     }
-    //     todo!()
-    // }
 
     pub fn new(
         name: &'static str,
@@ -1158,7 +830,6 @@ impl<T: Sized + 'static> YsObjectType<T> {
         mp.obj.__type = *YS_TYPE_TYPE as *const YsObjectType<()>;
         mp.obj.obj = UnsafeCell::new(());
 
-        // register_type(unsafe { &mut *(mp as *mut YsObjectType<T> as *mut YsObjectType<()>) });
         mp
     }
 
@@ -1190,37 +861,6 @@ impl<T: Sized> YsObject<T> {
         }
     }
 
-    // pub fn get(&self) -> &Self {
-    //     unsafe { &mut *(self.object as *mut Object<T>) }.rc.fetch_add(1, Acquire);
-    //     self
-    // }
-
-    // pub fn put<F>(&mut self, mut heap_free: F)
-    //  where F: FnMut()
-    // {
-    //     let o = unsafe { &mut *(self.object as *mut Object<T>) };
-    //     loop {
-    //         let c = o.rc.load(Relaxed);
-    //         if c == 0 { // already released
-    //             break;
-    //         }
-    //         let r = c - 1;
-    //         let ret = o.rc.compare_exchange(c, r, Release, Relaxed);
-    //         if let Ok(_) = ret {
-    //             if r == 0 { // rc 1->0: release, should be only called once.
-    //                 let _b = unsafe {
-    //                     Box::from_raw(&mut *(self.object as *mut Object<T>))
-    //                 };
-    //                 self.object = std::ptr::null();
-
-    //                 heap_free(); // free the heap slot
-
-    //             }
-    //             break;
-    //         }
-    //     }
-    // }
-
     pub fn get_type(&self) -> &'static YsObjectType<T> {
         unsafe { &*self.__type }
     }
@@ -1233,17 +873,6 @@ impl<T: Sized> YsObject<T> {
         unsafe { &mut *(self.obj.get() as *mut R) }
     }
 
-    // pub fn get_properties(&self) -> &mut HashMap<String, Value> {
-    //     &mut unsafe { &mut *(self.object as *mut Object<T>) }.loaded_properties
-    // }
-
-    // pub fn move_to_raw(self) -> YsObject<()> {
-    //     YsObject {
-    //         __type: self.__type as *const YsObjectType<()>,
-    //         object: self.object as *const Object<()>,
-    //     }
-    // }
-
     #[inline]
     pub fn from_raw(o: &mut YsObject<()>) -> &mut YsObject<T> {
         unsafe { &mut *(o as *const YsObject<()> as *mut YsObject<T>) }
@@ -1254,25 +883,6 @@ impl<T: Sized> YsObject<T> {
         o as *const YsObject<T> as *const YsObject<()>
     }
 }
-
-// #[derive(Debug)]
-// pub enum HeapObject {
-//     Free,
-//     Object(YsObject<()>),
-// }
-
-// impl HeapObject {
-//     pub fn get_object_raw(&mut self) -> YsResult<&mut YsObject<()>> {
-//         match self {
-//             HeapObject::Object(o) => Ok(o),
-//             _ => Err(vm_error!("Heap reference error")),
-//         }
-//     }
-
-//     pub fn get_object<T>(&mut self) -> YsResult<&mut YsObject<T>> {
-//         Ok(YsObject::from_raw(self.get_object_raw()?))
-//     }
-// }
 
 #[derive(Debug, Clone)]
 pub struct Stack {
@@ -1291,14 +901,14 @@ impl Stack {
     pub fn pop(&mut self) -> Result<Value, YsError> {
         self.data
             .pop()
-            .ok_or_else(|| YsError::with_kind(StackUnderflow))
+            .ok_or_else(|| stack_underflow_error!("Stack underflow"))
     }
 
     pub fn peek(&self) -> Result<Value, YsError> {
         self.data
             .last()
             .cloned()
-            .ok_or_else(|| YsError::with_kind_message(VMError, "Stack is empty".to_string()))
+            .ok_or_else(|| vm_error!("Stack is empty"))
     }
 
     pub fn len(&self) -> usize {
@@ -1382,33 +992,29 @@ pub enum Frame {
 
 #[derive(Debug, Clone)]
 pub struct CallFrame {
-    pub local_variables: Vec<(Value, *const UpValue)>,
+    pub local_variables: Vec<(Value, Value)>,
     pub frame: Frame,
 }
 
 impl CallFrame {
-    pub fn new(
-        vm: &Arc<YsVM>,
-        args: Vec<Value>,
-        callable: Callable,
-    ) -> Result<Self, YsError> {
+    pub fn new(vm: &Arc<YsVM>, args: Vec<Value>, callable: Callable) -> Result<Self, YsError> {
         let mut loc = Vec::with_capacity(args.len());
         for v in &args {
-            loc.push((*v, std::ptr::null())); // not referenced by any inner closure initially
+            loc.push((*v, Value::null())); // not referenced by any inner closure initially
         }
         let f = match callable {
-            Callable::Func(f) => (f, None),
+            Callable::Func(f) => (f, None, Vec::new()),
             Callable::Closure(c) => {
                 let closure = c.get_closure()?;
-                (closure.func, None)
+                (closure.func, None, closure.upvalues.clone())
             }
             Callable::ObjectMeth(m) => {
                 let this = m.this;
                 match m.method {
-                    MethodCallable::Func(f) => (f, Some(this)),
+                    MethodCallable::Func(f) => (f, Some(this), Vec::new()),
                     MethodCallable::Closure(c) => {
                         let closure = c.get_closure()?;
-                        (closure.func, Some(this))
+                        (closure.func, Some(this), closure.upvalues.clone())
                     }
                     MethodCallable::Method(m) => {
                         let t = this.get_obj_type()?;
@@ -1431,7 +1037,7 @@ impl CallFrame {
             }
         };
         if let Some(v) = f.1 {
-            loc.insert(0, (v, std::ptr::null()));
+            loc.insert(0, (v, Value::null()));
         }
 
         let mut module = vm.get_module(f.0.module_idx as usize)?;
@@ -1452,11 +1058,14 @@ impl CallFrame {
             // only builtin functions called without the module prefix go here
             let m = vm.load_module("builtin")?;
             let bm = m.0.module;
-            let bf = bm.load_function(&func.name).ok_or_else(|| {
-                runtime_error!("No builtin function found: {}", &func.name)
-            })?;
+            let bf = bm
+                .load_function(&func.name)
+                .ok_or_else(|| runtime_error!("No builtin function found: {}", &func.name))?;
             if bm.ex_module.is_none() {
-                return Err(vm_error!("No interpreter for native function: {}", &func.name));
+                return Err(vm_error!(
+                    "No interpreter for native function: {}",
+                    &func.name
+                ));
             }
             m_idx = m.1;
             f_idx = bf.0;
@@ -1467,22 +1076,22 @@ impl CallFrame {
         Ok(CallFrame {
             local_variables: loc,
             frame: Frame::YsCallFrame(YsCallFrame {
-            module_idx: m_idx,
-            func_index: f_idx,
-            module: module.module,
-            func: func,
-            ip: 0,
-            upvalues: Vec::new(),
-            function_name: func.name.clone(),
-            })
+                module_idx: m_idx,
+                func_index: f_idx,
+                module: module.module,
+                func: func,
+                ip: 0,
+                upvalues: f.2,
+                function_name: func.name.clone(),
+            }),
         })
     }
 
     pub fn close_upvalues(&self) {
         self.local_variables
             .iter()
-            .filter(|(_, u)| !(*u).is_null())
-            .map(|(v, i)| (v, unsafe { &mut *(*i as *mut UpValue) }))
+            .filter(|(_, u)| (*u).is(VT_UPVALUE))
+            .map(|(v, u)| (v, u.get_upvalue().unwrap()))
             .for_each(|(v, r)| r.close(*v));
     }
 }
@@ -1546,28 +1155,6 @@ impl StackTrace {
     }
 }
 
-// fn register_value_type(t: *const YsObjectType<()>) {
-//     unsafe {
-//         let r = &mut *(t as *mut YsObjectType<()>);
-//         if r.id == VT_OPAQUE as usize {
-//             let i = TYPES.len();
-//             r.id = i;
-//         }
-//         TYPES.push(r);
-//     };
-// }
-
-// pub fn get_value_type(i: usize) -> &'static YsObjectType<()> {
-//     unsafe { *TYPES.get(i).unwrap() }
-// }
-
-// pub static mut X: Vec<u8> = Vec::new();
-
-// pub static mut TYPES: LazyLock<Vec<&'static YsObjectType<()>>> = LazyLock::new(|| {
-
-//     Vec::new()
-// });
-
 /// order matters
 pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = LazyLock::new(|| {
     [
@@ -1581,6 +1168,7 @@ pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = La
         to_raw_type(*CMCALLTYPE),
         to_raw_type(*MODULETYPE),
         to_raw_type(*YRTYPE),
+        to_raw_type(*YS_TYPE_TYPE),
         to_raw_type(*STRINGTYPE),
         to_raw_type(*OBJECTTYPE),
         to_raw_type(*ARRAYTYPE),
@@ -1827,7 +1415,6 @@ impl CMcallType {}
 
 #[ys_type(Null, "Module", VT_MODULE)]
 impl ModuleType {
-
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         let id = this.get_module_id()?;
@@ -1861,14 +1448,18 @@ impl StringType {
     #[method("parseInt")]
     pub fn parse_int(this: Value, _: &[Value]) -> YsResult<CallResult> {
         let s1 = this.get_string()?;
-        let i = s1.parse::<i64>().map_err(|e| argument_error!("{}", e.to_string()))?;
+        let i = s1
+            .parse::<i64>()
+            .map_err(|e| argument_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(Some(Value::int(i))))
     }
 
     #[method("parseFloat")]
     pub fn parse_float(this: Value, _: &[Value]) -> YsResult<CallResult> {
         let s1 = this.get_string()?;
-        let i = s1.parse::<f64>().map_err(|e| argument_error!("{}", e.to_string()))?;
+        let i = s1
+            .parse::<f64>()
+            .map_err(|e| argument_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(Some(Value::float(i))))
     }
 }
@@ -1877,14 +1468,12 @@ impl StringType {
 type Obj = HashMap<String, Value>;
 #[ys_type(Obj, "Object", VT_OBJECT)]
 impl ObjectType {
-
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         let h = this.get_object()?;
         let k = key.get_string()?;
         Ok(h.get(k).cloned())
     }
-
 }
 
 #[ys_type(UpValue, "UpValue", VT_UPVALUE)]
@@ -1909,26 +1498,6 @@ impl RangeType {}
 
 #[ys_type(YsError, "Range", VT_ERROR)]
 impl YsErrorType {}
-
-// const VT_NMCALL: u8 = 5;
-// const VT_YMCALL: u8 = 6;
-// const VT_CMCALL: u8 = 7;
-
-// const VT_MODULE: u8 = 8;
-// const VT_YR: u8 = 9;
-
-// /// ======== heap allocation=======
-// const VT_HEAP_OBJ: u8 = 10;
-// const VT_STRING: u8 = VT_HEAP_OBJ;
-// const VT_OBJECT: u8 = VT_HEAP_OBJ + 1;
-// const VT_ARRAY: u8 = VT_HEAP_OBJ + 2;
-// const VT_BYTEARRAY: u8 = VT_HEAP_OBJ + 3;
-// const VT_CLOSURE: u8 = VT_HEAP_OBJ + 4;
-// const VT_RANGE: u8 = VT_HEAP_OBJ + 5;
-// const VT_ITERATOR: u8 = VT_HEAP_OBJ + 6;
-// const VT_ERROR: u8 = VT_HEAP_OBJ + 7;
-// const VT_OPAQUE: u8 = VT_HEAP_OBJ + 8;
-// const VT_MAX: u8 = VT_OPAQUE;
 
 #[inline]
 pub fn check_args(args: &[Value], expected: usize) -> YsResult<()> {

@@ -1,8 +1,5 @@
-use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::{self, Error};
-use std::mem::MaybeUninit;
-use std::ops::Deref;
 use std::os::fd::RawFd;
 use std::os::raw::c_void;
 use std::sync::{LazyLock, Mutex};
@@ -11,10 +8,6 @@ use std::time::Duration;
 use std::fmt::Debug;
 
 use libc::intptr_t;
-
-use crate::error::YsError;
-use crate::error::YsErrorKind::RuntimeError;
-use crate::utility::Monitored;
 
 #[cfg(target_os = "macos")]
 pub type Poller = MacPoller;
