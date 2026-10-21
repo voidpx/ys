@@ -1,15 +1,27 @@
-use std::{collections::HashMap, sync::{Arc, LazyLock}, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use ys_macros::native_module;
 
-use crate::{error::{YsError, YsErrorKind::IllegalArgument}, event::{EventManager, 
-    get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_STRING, Value, YsResult, check_args}, vm::{YsVM, cur_yr}, yr::YrWait};
+use crate::{
+    argument_error,
+    error::YsError,
+    event::{EventManager, get_event_manager},
+    module::*,
+    native::NATIVE_MODULE_INTERPRETER,
+    rt::{CallResult, Value, YsResult, check_args},
+    runtime_error,
+    vm::{YsVM, cur_yr},
+    yr::YrWait,
+};
 
 struct Builtin;
 
 #[native_module(builtin)]
 impl Builtin {
-
     #[native("type")]
     fn get_type(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -17,72 +29,71 @@ impl Builtin {
         let v = Value::ys_type(t);
         Ok(CallResult::Return(Some(v)))
     }
-    
+
     #[native]
     fn print(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-        let parts: Vec<String> = args.iter().map(|a| {    
-            a.to_string()
-        
-        }).collect();
+        let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         println!("{}", parts.join(" "));
         Ok(CallResult::Return(None))
     }
-    
+
     #[native]
     fn gc(_: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
-    
         Ok(CallResult::Return(None))
     }
-    
+
     #[native]
     fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
         println!("\n================ VM STATE ================");
         println!("Number of workers:    {}", vm.workers.read().unwrap().len());
-            println!("Number of Y routines: {}", vm.ys_routines.do_read(|m| m.len()));
-            
-            println!("Number of heap objects: {}", vm.heap.len());
+        println!(
+            "Number of Y routines: {}",
+            vm.ys_routines.do_read(|m| m.len())
+        );
 
-            // let heap = &vm.heap;
-            // let objects = unsafe {&*heap.objects.get()};
-            // let free_list = unsafe {&*heap.free_list.get()};
-            
-            // println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
-            // let mut active_count = 0;
-            // for (idx, obj) in objects.iter().enumerate() {
-            //     match obj {
-            //         HeapObject::Free => {}
-            //         // HeapObject::String(s) => {
-            //         //     println!("  Heap[{}] String: \"{}\"", idx, s);
-            //         //     active_count += 1;
-            //         // }
-            //         HeapObject::Object(o) => {
-            //             let  t = o.get_type();
-            //             // let mut parts = Vec::new();
-            //             // for (k, v) in o {
-            //             //     parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
-            //             // }
-            //             // parts.sort();
-            //             println!("  Heap[{}] Object: {}", idx, t.name());
-            //             active_count += 1;
-            //         }
-            //         // HeapObject::ByteArray(bytes) => {
-            //         //     println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
-            //         //     active_count += 1;
-            //         // }
-            //         // HeapObject::Closure(closure) => {
-            //         //     println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
-            //         //     active_count += 1;
-            //         // }
-            //         _ => {
-            //             println!("  Heap[{}] Other: {:?}", idx, obj);
-            //             active_count += 1;
-            //         }
-            //     }
-            // }
-            // if active_count == 0 {
-            //     println!("  (none)");
-            // }
-            println!("================================================\n");
+        println!("Number of heap objects: {}", vm.heap.len());
+
+        // let heap = &vm.heap;
+        // let objects = unsafe {&*heap.objects.get()};
+        // let free_list = unsafe {&*heap.free_list.get()};
+
+        // println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
+        // let mut active_count = 0;
+        // for (idx, obj) in objects.iter().enumerate() {
+        //     match obj {
+        //         HeapObject::Free => {}
+        //         // HeapObject::String(s) => {
+        //         //     println!("  Heap[{}] String: \"{}\"", idx, s);
+        //         //     active_count += 1;
+        //         // }
+        //         HeapObject::Object(o) => {
+        //             let  t = o.get_type();
+        //             // let mut parts = Vec::new();
+        //             // for (k, v) in o {
+        //             //     parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
+        //             // }
+        //             // parts.sort();
+        //             println!("  Heap[{}] Object: {}", idx, t.name());
+        //             active_count += 1;
+        //         }
+        //         // HeapObject::ByteArray(bytes) => {
+        //         //     println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
+        //         //     active_count += 1;
+        //         // }
+        //         // HeapObject::Closure(closure) => {
+        //         //     println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
+        //         //     active_count += 1;
+        //         // }
+        //         _ => {
+        //             println!("  Heap[{}] Other: {:?}", idx, obj);
+        //             active_count += 1;
+        //         }
+        //     }
+        // }
+        // if active_count == 0 {
+        //     println!("  (none)");
+        // }
+        println!("================================================\n");
 
         Ok(CallResult::Return(None))
     }
@@ -95,7 +106,7 @@ impl Builtin {
         } else {
             let n = args[0].get_int()?;
             if n <= 0 {
-                return Err(YsError::with_kind_message(IllegalArgument, "ByteArray(len): len must be > 0".to_string()));
+                return Err(argument_error!("ByteArray(len): len must be > 0"));
             }
             b = Vec::with_capacity(n as usize);
         }
@@ -104,11 +115,9 @@ impl Builtin {
 
     #[native]
     fn sleep(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-        let r = cur_yr().ok_or(YsError::with_kind_message(crate::error::YsErrorKind::RuntimeError, 
-            "sleep() called outside a Y routine".to_string()))?;
+        let r = cur_yr().ok_or_else(|| runtime_error!("sleep() called outside a Y routine"))?;
         if args.len() < 1 {
-            return Err(YsError::with_kind_message(crate::error::YsErrorKind::RuntimeError, 
-            "sleep() required a time duration".to_string()));
+            return Err(argument_error!("sleep() required a time duration"));
         }
         let i = args[0].get_int()? as u64;
         if i == 0 {
@@ -116,18 +125,15 @@ impl Builtin {
         }
         let w = r.wait();
         let p = Box::leak(Box::new(w)) as *const YrWait as *const ();
-        get_event_manager().register_oneshot_timer(Duration::from_millis(i), p, |e| {
-            let w = e.data as *const YrWait as *mut YrWait;
-            
-            let wt = unsafe {
-                Box::from_raw(w)   
-            };
-            wt.wakeup();
-        }).map_err(|e| YsError::with_kind_message(crate::error::YsErrorKind::RuntimeError, e.to_string()))?;
+        get_event_manager()
+            .register_oneshot_timer(Duration::from_millis(i), p, |e| {
+                let w = e.data as *const YrWait as *mut YrWait;
 
-        // vm.ev_mgr.register_oneshot_timer(Duration::from_millis(i), std::ptr::null(), |e| {
-            
-        // });
+                let wt = unsafe { Box::from_raw(w) };
+                wt.wakeup();
+            })
+            .map_err(|e| runtime_error!("{}", e.to_string()))?;
+
         Ok(CallResult::Yield)
     }
 }

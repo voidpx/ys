@@ -27,8 +27,8 @@ pub const VT_NULL: u8 = 0;
 pub const VT_INTEGER: u8 = 1;
 pub const VT_FLOAT: u8 = 2;
 pub const VT_BOOL: u8 = 3;
-pub const VT_FUNC: u8 = 4;
-pub const VT_STR: u8 = 5; // pointer to &str
+pub const VT_STR: u8 = 4; // pointer to &str
+pub const VT_FUNC: u8 = 5;
 
 pub const VT_NMCALL: u8 = 6;
 pub const VT_YMCALL: u8 = 7;
@@ -204,7 +204,7 @@ impl Value {
                     method: meth,
                 })
             }
-            _ => return Err(type_error!("Value {:?} is not a Callable", self)),
+            _ => return Err(type_error!("Value {} is not a Callable", self)),
         };
         Ok(c)
     }
@@ -868,7 +868,7 @@ impl<T: Sized + 'static> YsObjectType<T> {
             l(obj, key)
         } else {
             let k = key.get_string()?;
-            let a = self.methods_ref.get(k.as_str()).ok_or(argument_error!(
+            let a = self.methods_ref.get(k.as_str()).ok_or_else(|| argument_error!(
                 "Attribute not found: {}.{}",
                 self.name,
                 k
@@ -1094,7 +1094,7 @@ impl CallFrame {
                     }
                     MethodCallable::Method(m) => {
                         let t = this.get_obj_type()?;
-                        let meth = *t.methods.get(m as usize).ok_or(vm_error!(
+                        let meth = *t.methods.get(m as usize).ok_or_else(|| vm_error!(
                             "Method not found, index: {}, type: {}",
                             m,
                             t.name
@@ -1235,29 +1235,32 @@ impl StackTrace {
 
 /// order matters
 pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = LazyLock::new(|| {
-    [
-        to_raw_type(*NULLTYPE),
-        to_raw_type(*INTEGERTYPE),
-        to_raw_type(*FLOATTYPE),
-        to_raw_type(*BOOLTYPE),
-        to_raw_type(*STRTYPE),
-        to_raw_type(*FUNCTYPE),
-        to_raw_type(*NMCALLTYPE),
-        to_raw_type(*YMCALLTYPE),
-        to_raw_type(*CMCALLTYPE),
-        to_raw_type(*MODULETYPE),
-        to_raw_type(*YRTYPE),
-        to_raw_type(*YS_TYPE_TYPE),
-        to_raw_type(*STRINGTYPE),
-        to_raw_type(*OBJECTTYPE),
-        to_raw_type(*ARRAYTYPE),
-        to_raw_type(*BYTEARRAYTYPE),
-        to_raw_type(*CLOSURETYPE),
-        to_raw_type(*UPVALUETYPE),
-        to_raw_type(*RANGETYPE),
-        to_raw_type(*ITERATORTYPE),
-        to_raw_type(*YSERRORTYPE),
-    ]
+    std::array::from_fn(|i|{
+        match i as u8 {
+            VT_NULL =>     to_raw_type(*NULLTYPE),
+            VT_INTEGER =>  to_raw_type(*INTEGERTYPE),
+            VT_FLOAT =>    to_raw_type(*FLOATTYPE),
+            VT_BOOL =>     to_raw_type(*BOOLTYPE),
+            VT_STR =>      to_raw_type(*STRTYPE),
+            VT_FUNC =>     to_raw_type(*FUNCTYPE),
+            VT_NMCALL =>   to_raw_type(*NMCALLTYPE),
+            VT_YMCALL =>   to_raw_type(*YMCALLTYPE),
+            VT_CMCALL =>   to_raw_type(*CMCALLTYPE),
+            VT_MODULE =>   to_raw_type(*MODULETYPE),
+            VT_YR =>       to_raw_type(*YRTYPE),
+            VT_TYPE =>     to_raw_type(*YS_TYPE_TYPE),
+            VT_STRING =>   to_raw_type(*STRINGTYPE),
+            VT_OBJECT =>   to_raw_type(*OBJECTTYPE),
+            VT_ARRAY =>    to_raw_type(*ARRAYTYPE),
+            VT_BYTEARRAY =>to_raw_type(*BYTEARRAYTYPE),
+            VT_CLOSURE =>  to_raw_type(*CLOSURETYPE),
+            VT_UPVALUE =>  to_raw_type(*UPVALUETYPE),
+            VT_RANGE =>    to_raw_type(*RANGETYPE),
+            VT_ITERATOR => to_raw_type(*ITERATORTYPE),
+            VT_ERROR =>    to_raw_type(*YSERRORTYPE),
+            _ => unreachable!()
+        }
+    })
 });
 
 fn no_check_div_zero(_: &Value) -> YsResult<()> {

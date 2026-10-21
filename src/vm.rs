@@ -983,7 +983,7 @@ impl YsVM {
                     }
                 } else {
                     return Err(type_error!(
-                        "Invalid types for {}: {:?} and {:?}",
+                        "Invalid types for {}: {} and {}",
                         opcode.to_string(),
                         a,
                         b
@@ -1022,9 +1022,9 @@ impl YsVM {
                     args.push(stack.pop()?);
                 }
 
+                args.reverse();
                 if is_yr {
                     // start another Y routine
-                    args.reverse();
                     let r = self.new_yr(callable, args, true)?;
                     stack.push(Value::yr(r.id));
                 } else {
@@ -1092,7 +1092,7 @@ impl YsVM {
                 if let Some(attr) = a {
                     stack.push(attr);
                 } else {
-                    return Err(runtime_error!("No attribute: {:?}.{:?}", obj, key));
+                    return Err(runtime_error!("No attribute: {}.{}", obj, key));
                 }
             }
             OpCode::SET_ATTR => {
@@ -1125,7 +1125,7 @@ impl YsVM {
                     }
                 } else {
                     return Err(type_error!(
-                        "Invalid types for bitwise {}: {:?} and {:?}",
+                        "Invalid types for bitwise {}: {} and {}",
                         opcode.to_string(),
                         a,
                         b
@@ -1319,14 +1319,12 @@ impl YsVM {
                     module
                         .functions
                         .get(callee_func_idx)
-                        .ok_or(YsError::with_kind_message(
-                            RuntimeError,
-                            format!(
+                        .ok_or_else(|| runtime_error!(
                                 "Couldn't find function in module '{}', index: '{}'",
                                 module.name.as_str(),
                                 callee_func_idx
                             ),
-                        ))?;
+                        )?;
                 if callee_func.is_native() {
                     return Err(YsError::with_kind_message(
                         RuntimeError,

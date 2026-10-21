@@ -8,7 +8,7 @@ use std::{
 use ys_macros::{native_module, ys_type};
 
 use crate::{
-    error::{
+    argument_error, error::{
         YsError,
         YsErrorKind::{IllegalArgument, RuntimeError},
     }, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_OPAQUE, Value, YsObjectType, YsResult}, runtime_error, vm::YsVM,
@@ -63,9 +63,8 @@ struct Fs;
 impl Fs {
     #[native]
     fn open(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-        let f = *args.iter().next().ok_or(YsError::with_kind_message(
-            IllegalArgument,
-            "open() requires a file path".to_string(),
+        let f = *args.iter().next().ok_or_else(|| argument_error!(
+            "open() requires a file path",
         ))?;
         let path = f.get_string()?;
         let file = File::open(path)
@@ -75,36 +74,4 @@ impl Fs {
         Ok(CallResult::Return(Some(v)))
     }
 
-    // #[native]
-    // fn close(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-    //     let f = *args.iter().next().ok_or(YsError::with_kind_message(
-    //         IllegalArgument,
-    //         "close() requires a file object".to_string(),
-    //     ))?;
-    //     let file = f.get_opaque(&vm.heap)?.get_as::<YsFile>();
-    //     // let fd = f.get_opq?;
-    //     file.file = None; // drop file
-
-    //     Ok(CallResult::Return(None))
-    // }
-
-    // #[native("readAsString")]
-    // fn read_as_string(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-    //     let f = *args.iter().next().ok_or(YsError::with_kind_message(
-    //         IllegalArgument,
-    //         "readAsString() requires a file object".to_string(),
-    //     ))?;
-    //     let file = f.get_opaque(&vm.heap)?.get_as::<YsFile>();
-    //     if file.file.is_none() {
-    //         return Err(YsError::with_kind_message(
-    //             RuntimeError,
-    //             "file is closed".to_string(),
-    //         ));
-    //     }
-    //     let mut s = String::new();
-    //     file.file.as_ref().unwrap().read_to_string(&mut s)
-    //         .map_err(|e| YsError::with_kind_message(RuntimeError, e.to_string()))?;
-    //     let ret = Value::StringRef(vm.heap.alloc_string(s));
-    //     Ok(CallResult::Return(Some(ret)))
-    // }
 }
