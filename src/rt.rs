@@ -1,8 +1,5 @@
 use std::{
-    cell::UnsafeCell,
-    collections::{HashMap, HashSet},
-    marker::PhantomData,
-    sync::{Arc, LazyLock, atomic::AtomicU64},
+    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error}, marker::PhantomData, sync::{Arc, LazyLock, atomic::AtomicU64},
 };
 
 use ys_macros::ys_type;
@@ -31,18 +28,20 @@ pub const VT_INTEGER: u8 = 1;
 pub const VT_FLOAT: u8 = 2;
 pub const VT_BOOL: u8 = 3;
 pub const VT_FUNC: u8 = 4;
+pub const VT_STR: u8 = 5; // pointer to &str
 
-pub const VT_NMCALL: u8 = 5;
-pub const VT_YMCALL: u8 = 6;
-pub const VT_CMCALL: u8 = 7;
+pub const VT_NMCALL: u8 = 6;
+pub const VT_YMCALL: u8 = 7;
+pub const VT_CMCALL: u8 = 8;
 
-pub const VT_MODULE: u8 = 8;
-pub const VT_YR: u8 = 9;
+pub const VT_MODULE: u8 = 9;
+pub const VT_YR: u8 = 10;
 
-pub const VT_TYPE: u8 = 10;
+// staticly allocated
+pub const VT_TYPE: u8 = 11;
 
 /// ======== heap allocation=======
-pub const VT_HEAP_OBJ: u8 = 11;
+pub const VT_HEAP_OBJ: u8 = 12;
 pub const VT_STRING: u8 = VT_HEAP_OBJ;
 pub const VT_OBJECT: u8 = VT_HEAP_OBJ + 1;
 pub const VT_ARRAY: u8 = VT_HEAP_OBJ + 2;
@@ -55,14 +54,22 @@ pub const VT_ERROR: u8 = VT_HEAP_OBJ + 8;
 pub const VT_OPAQUE: u8 = VT_HEAP_OBJ + 9;
 pub const VT_MAX: u8 = VT_OPAQUE;
 
-// highest 8 bit: type
-pub const TYPE_MASK: u64 = 0xff00000000000000;
+// 6 bits type
+pub const TYPE_MASK: u64 = 0x3f00000000000000;
 pub const TYPE_SHIFT: u64 = 56;
+
+pub const TYPE_FLAG: u64 = 0xc000000000000000;
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
 pub struct Value {
     pub info: u64,
     pub obj: u64,
+}
+
+impl Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.format().map_err(|e| Error{})?)
+    }
 }
 
 impl Value {
@@ -99,6 +106,26 @@ impl Value {
     }
 
     #[inline]
+    pub fn str(v: &&'static str) -> Self {
+        Self {
+            info: (VT_STR as u64) << TYPE_SHIFT,
+            obj: v as *const &str as u64,
+        }
+    }
+
+    #[inline]
+    pub fn get_str(&self) -> YsResult<&str> {
+        let s = match self.get_type() {
+            VT_STR => unsafe { &*(self.obj as *const &str) },
+            VT_STRING => self.get_string()?.as_str(),
+            _ => {
+                return Err(type_error!("Value {:?} is not a String or StringRef", self));
+            }
+        };
+        Ok(s)
+    }
+
+    #[inline]
     pub fn func(v: Func) -> Self {
         Self {
             info: (VT_FUNC as u64) << TYPE_SHIFT,
@@ -121,7 +148,6 @@ impl Value {
             obj: t as *const YsObjectType<()> as u64,
         }
     }
-
 
     #[inline]
     pub fn get_yr_id(&self) -> YsResult<u64> {
@@ -281,14 +307,11 @@ impl Value {
     }
 
     #[inline]
-    pub fn get_ys_type(&self) -> YsResult<&'static YsObjectType<()>>{
+    pub fn get_ys_type(&self) -> YsResult<&'static YsObjectType<()>> {
         self.check_type(VT_TYPE, "Type")?;
-        let t = unsafe {
-            &*(self.obj as *const YsObjectType<()>)
-        };
+        let t = unsafe { &*(self.obj as *const YsObjectType<()>) };
         Ok(t)
     }
-    
 
     #[inline]
     pub fn get_type(&self) -> u8 {
@@ -406,6 +429,13 @@ impl Value {
     }
 
     #[inline]
+    pub fn get_error(&self) -> YsResult<&'static mut YsError> {
+        self.check_type(VT_ERROR, "Iterator")?;
+        let m = self.get_heap_obj::<YsError>()?;
+        Ok(m.get_object())
+    }
+
+    #[inline]
     pub fn get_heap_obj<T>(&self) -> YsResult<&'static mut YsObject<T>>
     where
         T: Sized,
@@ -439,97 +469,143 @@ const fn to_raw_type<T>(t: &YsObjectType<T>) -> &YsObjectType<()> {
 }
 
 impl Value {
-    pub fn format(&self, heap: &Heap) -> String {
+    fn format(&self) -> YsResult<String> {
         let mut visited = HashSet::new();
-        self.format_recursive(heap, &mut visited)
+        self.format_recursive(&mut visited)
     }
 
-    fn format_recursive(&self, heap: &Heap, visited: &mut HashSet<Value>) -> String {
+    fn format_func(f: Func) -> YsResult<String> {
+        let m = cur_vm().get_module(f.module_idx as usize)?;
+        let fname = m
+            .module
+            .get_function(f.func_idx as usize)
+            .map(|f| f.name.as_str())
+            .unwrap_or("");
+        Ok(format!("{}.{}", m.module.name.as_str(), fname))
+    }
+
+    fn format_recursive(&self, visited: &mut HashSet<Value>) -> YsResult<String> {
         let t = self.get_type();
-        match t {
+        let s = match t {
             VT_NULL => "null".to_string(),
-            VT_INTEGER => self.get_int().unwrap().to_string(),
-            VT_FLOAT => self.get_float().unwrap().to_string(),
-            VT_BOOL => self.get_bool().unwrap().to_string(),
-            VT_STRING => self.get_string().unwrap().to_string(),
+            VT_INTEGER => self.get_int()?.to_string(),
+            VT_FLOAT => self.get_float()?.to_string(),
+            VT_BOOL => self.get_bool()?.to_string(),
+            VT_STR | VT_STRING => self.get_str()?.to_string(),
             VT_ARRAY => {
                 let mut parts = Vec::new();
-                for v in self.get_array().unwrap() {
-                    parts.push(v.format_recursive(heap, visited));
+                for v in self.get_array()? {
+                    parts.push(v.format_recursive(visited)?);
                 }
                 format!("[ {} ]", parts.join(", "))
             }
             VT_BYTEARRAY => {
-                format!(
-                    "ByteArray(<{} bytes>)",
-                    self.get_byte_array().unwrap().len()
-                )
+                format!("ByteArray(<{} bytes>)", self.get_byte_array()?.len())
             }
             VT_OBJECT => {
                 if !visited.insert(*self) {
-                    return format!("<Ref Cycle Object({:?})>", *self);
+                    format!("<Ref Cycle Object({:?})>", *self)
+                } else {
+                    let map = self.get_object()?;
+                    let mut parts = Vec::new();
+                    for (k, v) in map {
+                        let v_str = v.format_recursive(visited)?;
+                        parts.push(format!("\"{}\": {}", k, v_str));
+                    }
+                    parts.sort(); // Deterministic output
+                    format!("{{ {} }}", parts.join(", "))
                 }
-                let map = self.get_object().unwrap();
-                let mut parts = Vec::new();
-                for (k, v) in map {
-                    let v_str = v.format_recursive(heap, visited);
-                    parts.push(format!("\"{}\": {}", k, v_str));
+            }
+            VT_TYPE => {
+                let t0 = self.get_obj_type()?;
+                let t = self.get_ys_type()?;
+                format!("{}({})", t0.name(), t.name())
+            }
+            VT_FUNC | VT_CLOSURE | VT_NMCALL | VT_YMCALL | VT_CMCALL => {
+                let c = self.get_callable()?;
+                match c {
+                    Callable::Func(f) => {
+                        let f = self.get_func()?;
+                        format!("Function({})", Self::format_func(f)?)
+                    }
+                    Callable::Closure(c) => {
+                        let closure = c.get_closure()?;
+                        let fstr = Self::format_func(closure.func)?;
+                        format!("Closure({}, upvalues: {})", fstr, closure.upvalues.len())
+                    }
+                    Callable::ObjectMeth(m) => match m.method {
+                        MethodCallable::Func(f) => {
+                            let fstr = Self::format_func(f)?;
+                            format!("Method(this: {}, {})", m.this, fstr)
+                        }
+                        MethodCallable::Closure(f) => {
+                            let closure = f.get_closure()?;
+                            let fstr = Self::format_func(closure.func)?;
+                            format!(
+                                "Method(this: {}, {}, upvalues: {})",
+                                m.this,
+                                fstr,
+                                closure.upvalues.len()
+                            )
+                        }
+                        MethodCallable::Method(f) => {
+                            let t = m.this.get_obj_type()?;
+                            let meth = t
+                                .methods_ref
+                                .iter()
+                                .find(|(n, i)| **i == f)
+                                .map(|(n, _)| *n)
+                                .ok_or_else(|| vm_error!("Method not found: {}.{}", t.name, f))?;
+
+                            format!("Method(this: {}, {}.{})", m.this, t.name, meth)
+                        }
+                    },
                 }
-                parts.sort(); // Deterministic output
-                format!("{{ {} }}", parts.join(", "))
             }
-            VT_FUNC => {
-                format!("<function at {:?}>", *self)
+            VT_UPVALUE => {
+                format!("UpValue")
             }
-            VT_CLOSURE => {
-                format!("<closure at {:?}>", *self)
+            VT_YR => {
+                format!("YsRoutine({})", self.get_yr_id()?)
+            }
+            VT_MODULE => {
+                format!("Module({})", self.get_module_id()?)
+            }
+            VT_ERROR => {
+                format!("Error({})", self.get_error()?.kind)
+            }
+            VT_RANGE => {
+                let range = self.get_range()?;
+                if range.is_empty() {
+                    return Ok("Range(EMPTY)".to_string());
+                }
+                let step_str = if range.step == 1 {
+                    "".to_string()
+                } else {
+                    format!(", step: {}", range.step)
+                };
+                let inclusive_str = if range.inclusive { ", inclusive" } else { "" };
+                format!(
+                    "Range(first: {}, last: {}{}{})",
+                    range.first, range.last, step_str, inclusive_str
+                )
+            }
+            VT_ITERATOR => {
+                let iter = self.get_iterator()?;
+                format!(
+                    "Iterator(source: {:?}, pos: {}, keys: {:?})",
+                    iter.source, iter.pos, iter.keys
+                )
+            }
+
+            VT_OPAQUE => {
+                format!("Opaque({})", self.get_type_name()?)
             }
             _ => {
-                format!("<object of type {} at {:?}>", t, *self)
-            } // Value::ObjectCallRef(idx) => {
-              //     format!("<object call at {}>", idx)
-              // }
-              // Value::ModuleRef(idx) => {
-              //     format!("<module at {}>", idx)
-              // }
-              // Value::ErrorRef(idx) => {
-              //     format!("<error at {}>", idx)
-              // }
-              // Value::RangeRef(idx) => match heap.get_range(*idx) {
-              //     Ok(range) => {
-              //         if range.is_empty() {
-              //             return "Range(EMPTY)".to_string();
-              //         }
-              //         let step_str = if range.step == 1 {
-              //             "".to_string()
-              //         } else {
-              //             format!(", step: {}", range.step)
-              //         };
-              //         let inclusive_str = if range.inclusive { ", inclusive" } else { "" };
-              //         format!(
-              //             "Range(first: {}, last: {}{}{})",
-              //             range.first, range.last, step_str, inclusive_str
-              //         )
-              //     }
-              //     Err(_) => format!("RangeRef(<invalid index {}>)", idx),
-              // },
-              // Value::IteratorRef(idx) => match heap.get_iterator(*idx) {
-              //     Ok(iter) => {
-              //         format!(
-              //             "Iterator(source: {:?}, pos: {}, keys: {:?})",
-              //             iter.source, iter.pos, iter.keys
-              //         )
-              //     }
-              //     Err(_) => format!("IteratorRef(<invalid index {}>)", idx),
-              // },
-              // Value::YrRef(id) => {
-              //     format!("Y routine(id: {})", id)
-              // }
-
-              // Value::OpaqueRef(idx) => {
-              //     format!("OpaqueRef({})", idx)
-              // }
-        }
+                format!("Unknown({})", self.get_type_name()?)
+            }
+        };
+        Ok(s)
     }
 }
 
@@ -649,7 +725,7 @@ impl UpValue {
 #[derive(Debug, Clone)]
 pub enum Callable {
     Func(Func),
-    Closure(Value), // VT_CLOSURE
+    Closure(Value),
     ObjectMeth(ObjectMethodCall),
 }
 
@@ -733,7 +809,7 @@ static YS_TYPE_TYPE: LazyLock<&'static YsObjectType<()>> = LazyLock::new(|| {
 
 fn get_type_name(this: Value, _: &[Value]) -> YsResult<CallResult> {
     let t = this.get_ys_type()?;
-    let name = Value::string(t.name().to_string());
+    let name = Value::str(&t.name);
     Ok(CallResult::Return(Some(name)))
 }
 
@@ -1091,7 +1167,9 @@ impl CallFrame {
         self.local_variables
             .iter()
             .filter(|(_, u)| (*u).is(VT_UPVALUE))
-            .map(|(v, u)| (v, u.get_upvalue().unwrap()))
+            .map(|(v, u)| (v, u.get_upvalue()))
+            .filter(|(v, u)| u.is_ok())
+            .map(|(v, u)| (v, u.unwrap()))
             .for_each(|(v, r)| r.close(*v));
     }
 }
@@ -1162,6 +1240,7 @@ pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = La
         to_raw_type(*INTEGERTYPE),
         to_raw_type(*FLOATTYPE),
         to_raw_type(*BOOLTYPE),
+        to_raw_type(*STRTYPE),
         to_raw_type(*FUNCTYPE),
         to_raw_type(*NMCALLTYPE),
         to_raw_type(*YMCALLTYPE),
@@ -1426,28 +1505,37 @@ impl ModuleType {
 #[ys_type(Null, "YsRoutine", VT_YR)]
 impl YrType {}
 
-#[ys_type(String, "String", VT_STRING)]
-impl StringType {
+type Str = &'static str;
+#[ys_type(Str, "StringRef", VT_STR)]
+impl StrType {
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        let s1 = this.get_string()?;
-        let s2 = args[0].get_string()?;
+        let s1 = this.get_str()?;
+        let s2 = args[0].get_str()?;
         Ok(CallResult::Return(Some(Value::bool(s1 == s2))))
     }
 
     #[method("+")]
     pub fn cat(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        let s1 = this.get_string()?;
-        let s2 = args[0].get_string()?;
-        let r = s1.to_owned() + s2.as_str();
+        let s1 = this.get_str()?;
+        let s2 = args[0].get_str()?;
+        let r = s1.to_owned() + s2;
         Ok(CallResult::Return(Some(Value::string(r))))
+    }
+
+    #[method("<")]
+    pub fn less_than(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let s1 = this.get_str()?;
+        let s2 = args[0].get_str()?;
+        Ok(CallResult::Return(Some(Value::bool(s1 < s2))))
     }
 
     #[method("parseInt")]
     pub fn parse_int(this: Value, _: &[Value]) -> YsResult<CallResult> {
-        let s1 = this.get_string()?;
+        let s1 = this.get_str()?;
         let i = s1
             .parse::<i64>()
             .map_err(|e| argument_error!("{}", e.to_string()))?;
@@ -1456,11 +1544,53 @@ impl StringType {
 
     #[method("parseFloat")]
     pub fn parse_float(this: Value, _: &[Value]) -> YsResult<CallResult> {
-        let s1 = this.get_string()?;
+        let s1 = this.get_str()?;
         let i = s1
             .parse::<f64>()
             .map_err(|e| argument_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(Some(Value::float(i))))
+    }
+
+    #[method("parseBool")]
+    pub fn parse_bool(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let s1 = this.get_str()?;
+        let i = s1
+            .parse::<bool>()
+            .map_err(|e| argument_error!("{}", e.to_string()))?;
+        Ok(CallResult::Return(Some(Value::bool(i))))
+    }
+}
+
+#[ys_type(String, "String", VT_STRING)]
+impl StringType {
+    #[method("=")]
+    pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::equal(this, args)
+    }
+
+    #[method("+")]
+    pub fn cat(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::cat(this, args)
+    }
+
+    #[method("<")]
+    pub fn less_than(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::less_than(this, args)
+    }
+
+    #[method("parseInt")]
+    pub fn parse_int(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::parse_int(this, args)
+    }
+
+    #[method("parseFloat")]
+    pub fn parse_float(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::parse_float(this, args)
+    }
+
+    #[method("parseBool")]
+    pub fn parse_bool(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::parse_bool(this, args)
     }
 }
 

@@ -19,13 +19,9 @@ impl Builtin {
     }
     
     #[native]
-    fn print(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+    fn print(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let parts: Vec<String> = args.iter().map(|a| {    
-            if a.is(VT_STRING) {
-                a.get_string().unwrap().to_string()
-            } else {
-                a.format(&vm.heap)
-            }
+            a.to_string()
         
         }).collect();
         println!("{}", parts.join(" "));
