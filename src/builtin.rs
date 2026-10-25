@@ -7,21 +7,26 @@ use std::{
 use ys_macros::native_module;
 
 use crate::{
-    argument_error,
-    error::YsError,
-    event::{EventManager, get_event_manager},
-    module::*,
-    native::NATIVE_MODULE_INTERPRETER,
-    rt::{CallResult, Value, YsResult, check_args},
-    runtime_error,
-    vm::{YsVM, cur_yr},
-    yr::YrWait,
+    argument_error, error::YsError, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_HEAP_OBJ, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::YrWait,
 };
 
 struct Builtin;
 
 #[native_module(builtin)]
 impl Builtin {
+
+    #[native("id")]
+    fn id(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let v = args[0];
+        if v.get_type() >= VT_HEAP_OBJ {
+            Ok(CallResult::Return(Some(Value::int(v.obj as i64))))
+        } else {
+            Ok(CallResult::Return(Some(Value::int(0))))
+        }
+    }
+
+
     #[native("type")]
     fn get_type(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;

@@ -1,3 +1,5 @@
+use std::{cell::{Cell, RefCell}, fmt::Debug};
+
 use crate::lexer::Token;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,7 +29,7 @@ pub enum Expr {
     Await {awaitable: Box<Expr>},
     ObjectLit(Vec<(String, Expr)>),
     ArrayLit(Vec<Expr>),
-    Lambda { params: Vec<String>, body: Vec<Stmt> },
+    Lambda { name: String, params: Vec<String>, body: Vec<Stmt>},
     FieldAccess { object: Box<Expr>, field: String },
     Ternary { condition: Box<Expr>, then_branch: Box<Expr>, else_branch: Box<Expr> },
     IndexAccess { object: Box<Expr>, index: Box<Expr> },
@@ -86,10 +88,10 @@ pub enum Stmt {
     Break { line: usize },
     Continue { line: usize },
     ExprStmt { expr: Expr, line: usize },
-    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
+    FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, full_name: Option<String> },
     Import { names: Vec<String>, module: String, line: usize },
     ImportModule { path: String, alias: String, line: usize },
-    Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize },
+    Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, full_name: Option<String> },
     Try {
         try_block: Vec<Stmt>,
         catch_block: Option<(String, Vec<Stmt>)>, // variable name and block
@@ -107,11 +109,15 @@ pub enum Stmt {
 pub struct Parser {
     tokens: Vec<(Token, usize)>,
     pos: usize,
+    fn_level: u32,
+    lambda_counter: u32,
 }
+
+pub const LAMBDA_NAME: &str = "__lambda_@";
 
 impl Parser {
     pub fn new(tokens: Vec<(Token, usize)>) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser { tokens, pos: 0, fn_level: 0, lambda_counter: 0 }
     }
 
     fn peek(&self) -> &Token { &self.tokens[self.pos].0 }
@@ -121,6 +127,16 @@ impl Parser {
         let t = self.tokens[self.pos].clone();
         if self.pos + 1 < self.tokens.len() { self.pos += 1; }
         t
+    }
+
+    fn peek_expect(&mut self, expected: &Token) -> Result<usize, String> {
+        let line = self.line();
+        let t = self.peek();
+        if t == expected {
+            Ok(line)
+        } else {
+            Err(format!("Expected {:?}, got {:?} on line {}", expected, t, line))
+        }
     }
 
     fn expect(&mut self, expected: &Token) -> Result<usize, String> {
@@ -185,53 +201,60 @@ impl Parser {
         Ok(Stmt::Throw { expr, line })
     }
 
+    fn parse_fn_body<F, R>(&mut self, p: F) -> Result<R, String>
+    where F: FnOnce(&mut Self) -> Result<R, String> {
+        self.fn_level += 1;
+        let saved_lambda_counter = self.lambda_counter;
+        self.lambda_counter = 0; // reset lambda counter for each function
+        let r = p(self);
+        self.lambda_counter = saved_lambda_counter;
+        self.fn_level -= 1;
+        r
+    }
+
+    fn parse_fn_params_body(&mut self) -> Result<(Vec<String>, Vec<Stmt>), String> {
+        self.expect(&Token::LParen)?;
+        let mut params = Vec::new();
+        if *self.peek() != Token::RParen {
+            params.push(self.expect_ident()?);
+            while *self.peek() == Token::Comma {
+                self.advance();
+                params.push(self.expect_ident()?);
+            }
+        }
+        self.expect(&Token::RParen)?;
+        
+        let body = self.parse_fn_body(|p| p.parse_block())?;
+        Ok((params, body))
+    } 
+
     fn parse_fn_decl(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.advance(); // consume fn
         let name = self.expect_ident()?;
-        self.expect(&Token::LParen)?;
-        let mut params = Vec::new();
-        if *self.peek() != Token::RParen {
-            params.push(self.expect_ident()?);
-            while *self.peek() == Token::Comma {
-                self.advance();
-                params.push(self.expect_ident()?);
-            }
-        }
-        self.expect(&Token::RParen)?;
-        let body = self.parse_block()?;
-        Ok(Stmt::FnDecl { name, params, body, line})
+        let (params, body) = self.parse_fn_params_body()?;
+        Ok(Stmt::FnDecl { name, params, body, line, full_name: None })
     }
 
     fn parse_export(&mut self) -> Result<Stmt, String> {
-        let line = self.line();
-        self.advance(); // consume export
-        self.expect(&Token::Fn)?;
-        let name = self.expect_ident()?;
-        self.expect(&Token::LParen)?;
-        let mut params = Vec::new();
-        if *self.peek() != Token::RParen {
-            params.push(self.expect_ident()?);
-            while *self.peek() == Token::Comma {
-                self.advance();
-                params.push(self.expect_ident()?);
-            }
+        if self.fn_level > 0 {
+            return Err("export is only allowed at the module level".to_string());
         }
-        self.expect(&Token::RParen)?;
-        let body = self.parse_block()?;
-        Ok(Stmt::Export { name, params, body, line })
+        self.advance(); // consume export
+        // TODO: support const & variable export?
+        self.peek_expect(&Token::Fn)?;
+        match self.parse_fn_decl()? {
+            Stmt::FnDecl { name, params, body, line , full_name} => {
+                Ok(Stmt::Export { name, params, body, line, full_name })
+            }
+            _ => unreachable!()
+        }
     }
 
     fn parse_import(&mut self) -> Result<Stmt, String> {
         let line = self.line();
         self.advance(); // consume `import`
 
-        // Check for module-as syntax: import "path" as alias
-        // or: import ident as alias
-        if matches!(self.peek(), Token::StringLit(_)) || *self.peek() == Token::As {
-            // If `as` appears first, it must be an ident-as syntax.
-            // Actually, only string-lit-as makes sense.
-        }
         if matches!(self.peek(), Token::StringLit(_)) {
             // Peek ahead: if followed by `as`, it's module-as import.
             let path = if let (Token::StringLit(s), _) = self.advance() { s } else { unreachable!() };
@@ -841,6 +864,12 @@ impl Parser {
         Ok(expr)
     }
 
+    fn next_lambda_name(&mut self) -> String {
+        let name = LAMBDA_NAME.to_owned() + &self.lambda_counter.to_string();
+        self.lambda_counter += 1;
+        name
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let line = self.line();
         match self.peek().clone() {
@@ -853,23 +882,9 @@ impl Parser {
             Token::Ident(name) => { self.advance(); Ok(Expr::Ident(name)) }
             Token::Fn => {
                 self.advance(); // consume fn
-                self.expect(&Token::LParen)?;
-                let mut params = Vec::new();
-                if *self.peek() != Token::RParen {
-                    params.push(self.expect_ident()?);
-                    while *self.peek() == Token::Comma {
-                        self.advance();
-                        params.push(self.expect_ident()?);
-                    }
-                }
-                self.expect(&Token::RParen)?;
-                let body = if *self.peek() == Token::LBrace {
-                    self.parse_block()?
-                } else {
-                    let expr = self.parse_expr()?;
-                    vec![Stmt::Return { value: Some(expr), line }]
-                };
-                Ok(Expr::Lambda { params, body })
+                let (params, body) = self.parse_fn_params_body()?;
+                let name = self.next_lambda_name();
+                Ok(Expr::Lambda { name, params, body })
             }
             Token::LParen => {
                 self.advance(); // consume (
@@ -896,14 +911,18 @@ impl Parser {
                         self.advance(); // consume )
                         if *self.peek() == Token::Arrow {
                             self.advance(); // consume =>
-                            let body = if *self.peek() == Token::LBrace {
-                                self.parse_block()?
-                            } else {
-                                let expr = self.parse_expr()?;
-                                let line = self.line();
-                                vec![Stmt::Return { value: Some(expr), line }]
-                            };
-                            return Ok(Expr::Lambda { params, body });
+                            let body = self.parse_fn_body(|p| {
+                                if *p.peek() == Token::LBrace {
+                                    p.parse_block()
+                                } else {
+                                    let expr = p.parse_expr()?;
+                                    let line = p.line();
+                                    Ok(vec![Stmt::Return { value: Some(expr), line }])
+                                }
+
+                            })?;
+                            let name = self.next_lambda_name();
+                            return Ok(Expr::Lambda {name, params, body });
                         }
                     }
                     // Not a lambda — rewind.

@@ -469,7 +469,7 @@ fn run_repl(debug: bool) {
                     format!("{}print({});\n", source, input)
                 };
 
-                match compiler::compile_to_bytes("<stdin>", &compilable) {
+                match compiler::compile("<stdin>", &compilable) {
                     Ok(bytecode) => {
                         // Persist declarations and assignments so they're
                         // available to subsequent REPL commands.

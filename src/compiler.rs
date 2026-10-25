@@ -23,12 +23,6 @@ pub fn compile_to_module(name: &str, source: &str) -> Result<Module, String> {
     Ok(mb.build())
 }
 
-/// Parse and compile source to bytecode `Vec<u8>` using the direct path.
-pub fn compile_to_bytes(name: &str, source: &str) -> Result<Vec<u8>, String> {
-    let module = compile_to_module(name, source)?;
-    Ok(module.to_bytes())
-}
-
 pub fn compile(name: &str, source: &str) -> Result<Vec<u8>, String> {
     let module = compile_to_module(name, source)?;
     let bytes = module.to_bytes();
@@ -142,7 +136,7 @@ use super::*;
         source: &str,
         modules: &[(&str, crate::module::Module)],
     ) -> Result<i64, String> {
-        let bytecode = compile_to_bytes("main", source)?;
+        let bytecode = compile("main", source)?;
 
         let mut vm = YsVM::new(YsVMConfig::new(false));
         if !modules.is_empty() {

@@ -51,6 +51,10 @@ impl ModuleBuilder {
         idx
     }
 
+    pub fn get_function(&mut self, name: &str) -> Result<usize, String> {
+        let idx = self.func_name_to_idx.get(name).ok_or_else(|| format!("function not found: {}", name))?;
+        Ok(*idx)
+    }
     /// Get the function index for a name.  If it doesn't exist yet, add it
     /// (with 0 upvalues as default — callers should use `add_function` with
     /// the real upvalue count before finalising).

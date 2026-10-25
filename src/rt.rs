@@ -1,5 +1,5 @@
 use std::{
-    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error}, marker::PhantomData, sync::{Arc, LazyLock, atomic::AtomicU64},
+    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error, Pointer}, marker::PhantomData, sync::{Arc, LazyLock, atomic::AtomicU64},
 };
 
 use ys_macros::ys_type;
@@ -55,15 +55,23 @@ pub const VT_OPAQUE: u8 = VT_HEAP_OBJ + 9;
 pub const VT_MAX: u8 = VT_OPAQUE;
 
 // 6 bits type
-pub const TYPE_MASK: u64 = 0x3f00000000000000;
+pub const TYPE_MASK: u64 = 0xff00000000000000;
 pub const TYPE_SHIFT: u64 = 56;
 
 pub const TYPE_FLAG: u64 = 0xc000000000000000;
 
-#[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
+#[derive(PartialEq, Eq, Copy, Clone, Hash)]
 pub struct Value {
     pub info: u64,
     pub obj: u64,
+}
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Value")
+            .field("type", &self.get_obj_type().map_err(|_| Error{})?.name())
+            .field("obj", &format_args!("{:#x}", self.obj)).finish()
+    }
 }
 
 impl Display for Value {
@@ -106,12 +114,20 @@ impl Value {
     }
 
     #[inline]
-    pub fn str(v: &&'static str) -> Self {
+    pub fn str(v: &'static &str) -> Self {
         Self {
             info: (VT_STR as u64) << TYPE_SHIFT,
             obj: v as *const &str as u64,
         }
     }
+
+    // #[inline]
+    // pub fn str(v: &str) -> Self {
+    //     Self {
+    //         info: (VT_STR as u64) << TYPE_SHIFT,
+    //         obj: v as *const &str as u64,
+    //     }
+    // }
 
     #[inline]
     pub fn get_str(&self) -> YsResult<&str> {
@@ -469,7 +485,7 @@ const fn to_raw_type<T>(t: &YsObjectType<T>) -> &YsObjectType<()> {
 }
 
 impl Value {
-    fn format(&self) -> YsResult<String> {
+    pub fn format(&self) -> YsResult<String> {
         let mut visited = HashSet::new();
         self.format_recursive(&mut visited)
     }
@@ -485,6 +501,10 @@ impl Value {
     }
 
     fn format_recursive(&self, visited: &mut HashSet<Value>) -> YsResult<String> {
+        if visited.contains(self) {
+            return Ok(format!("<Ref Cycle Object({:?})>", *self));
+        }
+        visited.insert(*self);
         let t = self.get_type();
         let s = match t {
             VT_NULL => "null".to_string(),
@@ -503,18 +523,14 @@ impl Value {
                 format!("ByteArray(<{} bytes>)", self.get_byte_array()?.len())
             }
             VT_OBJECT => {
-                if !visited.insert(*self) {
-                    format!("<Ref Cycle Object({:?})>", *self)
-                } else {
-                    let map = self.get_object()?;
-                    let mut parts = Vec::new();
-                    for (k, v) in map {
-                        let v_str = v.format_recursive(visited)?;
-                        parts.push(format!("\"{}\": {}", k, v_str));
-                    }
-                    parts.sort(); // Deterministic output
-                    format!("{{ {} }}", parts.join(", "))
+                let map = self.get_object()?;
+                let mut parts = Vec::new();
+                for (k, v) in map {
+                    let v_str = v.format_recursive(visited)?;
+                    parts.push(format!("\"{}\": {}", k, v_str));
                 }
+                parts.sort(); // Deterministic output
+                format!("{{ {} }}", parts.join(", "))
             }
             VT_TYPE => {
                 let t0 = self.get_obj_type()?;
@@ -536,7 +552,7 @@ impl Value {
                     Callable::ObjectMeth(m) => match m.method {
                         MethodCallable::Func(f) => {
                             let fstr = Self::format_func(f)?;
-                            format!("Method(this: {}, {})", m.this, fstr)
+                            format!("Method(this: {}, {})", m.this.format_recursive(visited)?, fstr)
                         }
                         MethodCallable::Closure(f) => {
                             let closure = f.get_closure()?;
@@ -1604,8 +1620,18 @@ impl ObjectType {
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         let h = this.get_object()?;
-        let k = key.get_string()?;
-        Ok(h.get(k).cloned())
+        let k = key.get_str()?;
+        let v = h.get(k);
+        if let Some(val) = v {
+            if val.is(VT_FUNC) {
+                return Ok(Some(Value::callable(Callable::ObjectMeth(ObjectMethodCall { 
+                    this, method: MethodCallable::Func(val.get_func()?) }))?));
+            } else if val.is(VT_CLOSURE) {
+                return Ok(Some(Value::callable(Callable::ObjectMeth(ObjectMethodCall { 
+                    this, method: MethodCallable::Closure(*val) }))?));
+            }
+        }
+        Ok(v.cloned())
     }
 }
 

@@ -210,9 +210,9 @@ impl ByteCodeBuilder {
     pub fn array_set(&mut self) {
         self.emit_op_code(OpCode::ARRAY_SET as u8);
     }
-    pub fn tostr(&mut self) {
-        self.emit_op_code(OpCode::TOSTR as u8);
-    }
+    // pub fn tostr(&mut self) {
+    //     self.emit_op_code(OpCode::TOSTR as u8);
+    // }
     pub fn is_obj(&mut self) {
         self.emit_op_code(OpCode::IS_OBJ as u8);
     }

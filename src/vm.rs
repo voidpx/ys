@@ -373,7 +373,7 @@ impl YsVM {
             if let Ok(rm) = mo {
                 let b = Box::new(rm);
                 return Ok(Box::leak(b));
-            } else {
+            } else if err.is_none() {
                 err = mo.err();
             }
         }
@@ -465,7 +465,8 @@ impl YsVM {
 
     fn handle_mod_err(self: &Arc<Self>, e: YsError) {
         eprintln!(
-            "Error: {}. trace:\n{}",
+            "{}: {}. trace:\n{}",
+            e.kind,
             e.message.as_deref().unwrap_or(""),
             e.stack_trace.format()
         );
@@ -1098,7 +1099,7 @@ impl YsVM {
             OpCode::SET_ATTR => {
                 let val = stack.pop()?;
                 let key_val = stack.pop()?;
-                let key = key_val.get_string()?;
+                let key = key_val.get_str()?;
                 let obj_val = stack.pop()?;
                 let obj_map = obj_val.get_object()?;
                 obj_map.insert(key.to_string(), val);
@@ -1504,28 +1505,28 @@ impl YsVM {
                 }
                 arr[index] = value;
             }
-            OpCode::TOSTR => {
-                let val = stack.pop()?;
-                let s = if val.is(VT_STRING) {
-                    stack.push(val);
-                } else {
-                    stack.push(Value::string(format!("{:?}", val)));
-                };
-                // let s = match val {
-                //     Value::StringRef(idx) => self.heap.get_string(idx)?.clone(),
-                //     Value::Integer(i) => i.to_string(),
-                //     Value::Float(f) => f.to_string(),
-                //     Value::Bool(b) => b.to_string(),
-                //     Value::Null => "null".to_string(),
-                //     other => {
-                //         return Err(YsError::with_kind_message(
-                //             RuntimeError,
-                //             format!("TOSTR target must be a string, got {:?}", other),
-                //         ));
-                //     }
-                // };
-                // let idx = self.heap.alloc_string(s);
-            }
+            // OpCode::TOSTR => {
+            //     let val = stack.pop()?;
+            //     let s = if val.is(VT_STRING) {
+            //         stack.push(val);
+            //     } else {
+            //         stack.push(Value::string(format!("{:?}", val)));
+            //     };
+            //     // let s = match val {
+            //     //     Value::StringRef(idx) => self.heap.get_string(idx)?.clone(),
+            //     //     Value::Integer(i) => i.to_string(),
+            //     //     Value::Float(f) => f.to_string(),
+            //     //     Value::Bool(b) => b.to_string(),
+            //     //     Value::Null => "null".to_string(),
+            //     //     other => {
+            //     //         return Err(YsError::with_kind_message(
+            //     //             RuntimeError,
+            //     //             format!("TOSTR target must be a string, got {:?}", other),
+            //     //         ));
+            //     //     }
+            //     // };
+            //     // let idx = self.heap.alloc_string(s);
+            // }
             OpCode::IS_OBJ => {
                 let val = stack.pop()?;
                 stack.push(Value::bool(val.is(VT_OBJECT)));

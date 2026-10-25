@@ -77,18 +77,15 @@ pub enum OpCode {
     ARRAY_PUSH = 0x30,
 
     // ── Type / Conversion ──
-    TOSTR = 0x31,
+    // TOSTR = 0x31,
     IS_OBJ = 0x32,
 
     // ── Exceptions ──
     THROW = 0x33,
-    // TRY = 0x34,
-    // CATCH_POP = 0x35,
     EXIT_FINALLY = 0x34,
 
     // ── Modules ──
     LOAD_MODULE = 0x35,
-
 
     // ── Ranges & Iterators ──
     /// `a .. b` (exclusive): pop end, pop start, push RangeRef.
@@ -160,7 +157,7 @@ impl ToString for OpCode {
             OpCode::ARRAY_GET => stringify!(ARRAY_GET).to_string(),
             OpCode::ARRAY_SET => stringify!(ARRAY_SET).to_string(),
             OpCode::ARRAY_PUSH => stringify!(ARRAY_PUSH).to_string(),
-            OpCode::TOSTR => stringify!(NTOSTROP).to_string(),
+            // OpCode::TOSTR => stringify!(NTOSTROP).to_string(),
             OpCode::IS_OBJ => stringify!(IS_OBJ).to_string(),
             OpCode::THROW => stringify!(THROW).to_string(),
             OpCode::EXIT_FINALLY => stringify!(EXIT_FINALLY).to_string(),
@@ -243,7 +240,7 @@ impl TryFrom<u8> for OpCode {
             0x2F => Ok(OpCode::ARRAY_SET),
             0x30 => Ok(OpCode::ARRAY_PUSH),
             // ── Type / Conversion ──
-            0x31 => Ok(OpCode::TOSTR),
+            // 0x31 => Ok(OpCode::TOSTR),
             0x32 => Ok(OpCode::IS_OBJ),
             // ── Exceptions ──
             0x33 => Ok(OpCode::THROW),
