@@ -491,8 +491,6 @@ impl<'a> CodeGen<'a> {
     pub fn generate(&mut self, program: &[Stmt]) -> Result<(), String> {
         let mut ca = CaptureAnalyzer {program, captures: HashMap::new() };
         let fns = ca.analyze_functions();
-        // Collect all module level function declarations, so that such functions can be used before definition
-        // let fns = Self::collect_module_funcs(program)?;
 
         self.mb.add_function(MODULE_INIT, 0);
         let analyses: HashMap<String, FnCaptures> = fns.iter().map(|(full_name, f)|{
@@ -502,14 +500,7 @@ impl<'a> CodeGen<'a> {
             }
             (full_name.clone(), f.caps.clone())
         }).collect();
-        // let mut analyses: HashMap<String, FnCaptures> = fns
-        //     .iter()
-        //     .map(|(name, params, body)| {
-        //         let cap = analyze_fn(params, body);
-        //         self.mb.get_or_add_function(name.as_str(), cap.captures.len() as u32);
-        //         (name.clone(), cap)
-        //     })
-        //     .collect();
+
         self.fn_captures = analyses;
 
         // Compile the module-level code into `__init__@0`.
@@ -534,9 +525,6 @@ impl<'a> CodeGen<'a> {
 
         // Compile each user function
         for (full_name, f) in fns {
-            // let a = analyses
-            //     .remove(name.as_str())
-            //     .unwrap_or_else(|| FnCaptures { captures: vec![] });
             self.compile_fn_def(full_name, f.params, f.body, &f.caps)?;
         }
 

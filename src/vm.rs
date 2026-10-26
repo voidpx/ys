@@ -1290,7 +1290,7 @@ impl YsVM {
             }
             OpCode::THROW => {
                 let msg_val = stack.pop()?;
-                let msg = msg_val.get_string()?;
+                let msg = msg_val.get_str()?;
                 // let msg = match msg_val {
                 //     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
                 //     _ => format!("{:?}", msg_val),

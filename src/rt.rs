@@ -1,5 +1,5 @@
 use std::{
-    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error, Pointer}, marker::PhantomData, sync::{Arc, LazyLock, atomic::AtomicU64},
+    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error, Pointer}, marker::PhantomData, string, sync::{Arc, LazyLock, atomic::AtomicU64},
 };
 
 use ys_macros::ys_type;
@@ -55,10 +55,14 @@ pub const VT_OPAQUE: u8 = VT_HEAP_OBJ + 9;
 pub const VT_MAX: u8 = VT_OPAQUE;
 
 // 6 bits type
-pub const TYPE_MASK: u64 = 0xff00000000000000;
+// pub const TYPE_MASK: u64 = 0xff00000000000000;
 pub const TYPE_SHIFT: u64 = 56;
+pub const AUX_TYPE_SHIFT: u64 = 48;
 
-pub const TYPE_FLAG: u64 = 0xc000000000000000;
+pub const TYPE_ATTR_MASK: u8 = 0xe0;
+pub const TYPE_ATTR_SHIFT: u8 = 5;
+
+pub const TYPE_ATTR_PRESENT_MASK: u8 = 0b100;
 
 #[derive(PartialEq, Eq, Copy, Clone, Hash)]
 pub struct Value {
@@ -69,14 +73,15 @@ pub struct Value {
 impl std::fmt::Debug for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Value")
-            .field("type", &self.get_obj_type().map_err(|_| Error{})?.name())
-            .field("obj", &format_args!("{:#x}", self.obj)).finish()
+            .field("type", &self.get_obj_type().map_err(|_| Error {})?.name())
+            .field("obj", &format_args!("{:#x}", self.obj))
+            .finish()
     }
 }
 
 impl Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.format().map_err(|e| Error{})?)
+        write!(f, "{}", self.format().map_err(|e| Error {})?)
     }
 }
 
@@ -121,19 +126,37 @@ impl Value {
         }
     }
 
-    // #[inline]
-    // pub fn str(v: &str) -> Self {
-    //     Self {
-    //         info: (VT_STR as u64) << TYPE_SHIFT,
-    //         obj: v as *const &str as u64,
-    //     }
-    // }
+    fn get_short_str(&self) -> Option<&str> {
+        if self.get_type() != VT_STRING {
+            return None;
+        }
+        let ta = self.get_type_attr();
+        if let Some(len) = ta {
+            // short string stored in place
+            assert!(len <= 8);
+            let p = &self.obj as *const u64 as *const u8;
+            let s = unsafe {
+                let b = std::slice::from_raw_parts(p, len as usize);
+                std::str::from_utf8_unchecked(b)
+            };
+            return Some(s);
+        }
+        None
+    }
 
     #[inline]
     pub fn get_str(&self) -> YsResult<&str> {
         let s = match self.get_type() {
-            VT_STR => unsafe { &*(self.obj as *const &str) },
-            VT_STRING => self.get_string()?.as_str(),
+            VT_STR => unsafe { *(self.obj as *const &str) },
+            VT_STRING => {
+                let ss = self.get_short_str();
+                if let Some(s) = ss {
+                    s
+                } else {
+                    let m = self.get_heap_obj::<String>()?;
+                    m.get_object().as_str()
+                }
+            },
             _ => {
                 return Err(type_error!("Value {:?} is not a String or StringRef", self));
             }
@@ -191,7 +214,7 @@ impl Value {
             VT_FUNC => Callable::Func(self.get_func()?),
             VT_CLOSURE => Callable::Closure(*self),
             VT_YMCALL | VT_CMCALL | VT_NMCALL => {
-                let this_type = ((self.info >> (TYPE_SHIFT - 8)) & 0xff) as u8;
+                let this_info = Self::with_type(Self::retain_attr(self.info), self.get_aux_type());
                 let meth = if t == VT_YMCALL {
                     let m_idx = ((self.info >> 32) & 0xffff) as u32;
                     let f_idx = (self.info & 0xffffffff) as u32;
@@ -214,7 +237,7 @@ impl Value {
                 };
                 Callable::ObjectMeth(ObjectMethodCall {
                     this: Self {
-                        info: (this_type as u64) << TYPE_SHIFT,
+                        info: this_info,
                         obj: self.obj,
                     },
                     method: meth,
@@ -231,19 +254,19 @@ impl Value {
             Callable::Closure(c) => Ok(c),
             Callable::ObjectMeth(m) => {
                 let this = m.this;
-                let mut vt = (this.get_type() as u64) << TYPE_SHIFT - 8;
+                let mut vt = Self::with_aux_type(Self::retain_attr(this.info), this.get_type());
                 match m.method {
                     MethodCallable::Func(f) => {
-                        vt |= (VT_YMCALL as u64) << TYPE_SHIFT;
+                        vt |= Self::with_type(vt, VT_YMCALL);
                         vt |= ((f.module_idx as u64) & 0xffff) << 32 | f.func_idx as u64;
                     }
                     MethodCallable::Closure(c) => {
                         let closure = c.get_closure()?;
-                        vt |= (VT_CMCALL as u64) << TYPE_SHIFT;
+                        vt |= Self::with_type(vt, VT_CMCALL);
                         vt |= closure as *const Closure as u64;
                     }
                     MethodCallable::Method(m) => {
-                        vt |= (VT_NMCALL as u64) << TYPE_SHIFT;
+                        vt |= Self::with_type(vt, VT_NMCALL);
                         vt |= m as u64;
                     }
                 };
@@ -257,6 +280,14 @@ impl Value {
 
     #[inline]
     pub fn string(v: String) -> Self {
+        let len = v.len();
+        if len <= size_of::<u64>() {
+            let info = Self::encode_info_with_attr(VT_STRING, len as u8);
+            let r = Self { info, obj: 0 };
+            let dst = &r.obj as *const u64 as *mut u8;
+            unsafe { std::ptr::copy_nonoverlapping(v.as_bytes().as_ptr(), dst, len) };
+            return r;
+        }
         Value::heap_alloc(VT_STRING, || cur_vm().heap.alloc_string(v))
     }
 
@@ -331,7 +362,52 @@ impl Value {
 
     #[inline]
     pub fn get_type(&self) -> u8 {
-        ((self.info & TYPE_MASK) >> TYPE_SHIFT) as u8
+        self.get_type_byte() & !TYPE_ATTR_MASK
+    }
+
+    fn get_aux_type(&self) -> u8 {
+        self.get_aux_type_byte() & !TYPE_ATTR_MASK
+    }
+
+    #[inline]
+    fn get_type_byte(&self) -> u8 {
+        (self.info >> TYPE_SHIFT) as u8
+    }
+
+    fn get_aux_type_byte(&self) -> u8 {
+        (self.info >> AUX_TYPE_SHIFT) as u8
+    }
+
+    fn retain_attr(info: u64) -> u64 {
+        ((info >> AUX_TYPE_SHIFT) & 0xe0e0) << AUX_TYPE_SHIFT
+    }
+
+    fn encode_info_with_attr(tp: u8, attr: u8) -> u64 {
+        assert!(tp <= VT_MAX && attr < 32); // only 5 bits
+        let t = (((0b100u8 | (attr >> 3)) << TYPE_ATTR_SHIFT) | tp) as u16;
+        let ta = (t << 8) | ((attr & 0b111) << TYPE_ATTR_SHIFT) as u16;
+        (ta as u64) << AUX_TYPE_SHIFT
+    }
+
+    fn with_type(info: u64, tp: u8) -> u64 {
+        assert!(tp <= VT_MAX);
+        info | (tp as u64) << TYPE_SHIFT
+    }
+
+    fn with_aux_type(info: u64, atp: u8) -> u64 {
+        assert!(atp <= VT_MAX);
+        info | (atp as u64) << AUX_TYPE_SHIFT
+    }
+
+    #[inline]
+    pub fn get_type_attr(&self) -> Option<u8> {
+        let mut a = self.get_type_byte() >> TYPE_ATTR_SHIFT ;
+        if a & 0b100 == 0 { // no attribute
+            return None;
+        }
+        a = (a & 0b11) << 3;
+        let ax = self.get_aux_type_byte() >> TYPE_ATTR_SHIFT;
+        Some(a | ax)
     }
 
     #[inline]
@@ -389,8 +465,15 @@ impl Value {
     }
 
     #[inline]
-    pub fn get_string(&self) -> YsResult<&'static mut String> {
+    pub fn get_string_mut(&mut self) -> YsResult<&'static mut String> {
         self.check_type(VT_STRING, "String")?;
+        let ss = self.get_short_str();
+        if let Some(s) = ss {
+            // move it to the heap where it's mutable
+            let hs = s.to_string();
+            *self = Value::heap_alloc(VT_STRING, || cur_vm().heap.alloc_string(hs));
+        }
+
         let m = self.get_heap_obj::<String>()?;
         Ok(m.get_object())
     }
@@ -552,7 +635,11 @@ impl Value {
                     Callable::ObjectMeth(m) => match m.method {
                         MethodCallable::Func(f) => {
                             let fstr = Self::format_func(f)?;
-                            format!("Method(this: {}, {})", m.this.format_recursive(visited)?, fstr)
+                            format!(
+                                "Method(this: {}, {})",
+                                m.this.format_recursive(visited)?,
+                                fstr
+                            )
                         }
                         MethodCallable::Closure(f) => {
                             let closure = f.get_closure()?;
@@ -883,12 +970,11 @@ impl<T: Sized + 'static> YsObjectType<T> {
         if let Some(l) = self.get_attr {
             l(obj, key)
         } else {
-            let k = key.get_string()?;
-            let a = self.methods_ref.get(k.as_str()).ok_or_else(|| argument_error!(
-                "Attribute not found: {}.{}",
-                self.name,
-                k
-            ))?;
+            let k = key.get_str()?;
+            let a = self
+                .methods_ref
+                .get(k)
+                .ok_or_else(|| argument_error!("Attribute not found: {}.{}", self.name, k))?;
             let c = Callable::ObjectMeth(ObjectMethodCall {
                 this: obj,
                 method: MethodCallable::Method(*a),
@@ -1110,11 +1196,9 @@ impl CallFrame {
                     }
                     MethodCallable::Method(m) => {
                         let t = this.get_obj_type()?;
-                        let meth = *t.methods.get(m as usize).ok_or_else(|| vm_error!(
-                            "Method not found, index: {}, type: {}",
-                            m,
-                            t.name
-                        ))?;
+                        let meth = *t.methods.get(m as usize).ok_or_else(|| {
+                            vm_error!("Method not found, index: {}, type: {}", m, t.name)
+                        })?;
                         let frame = Frame::NativeMethodFrame(NativeMethodFrame {
                             this,
                             method: meth,
@@ -1251,31 +1335,29 @@ impl StackTrace {
 
 /// order matters
 pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = LazyLock::new(|| {
-    std::array::from_fn(|i|{
-        match i as u8 {
-            VT_NULL =>     to_raw_type(*NULLTYPE),
-            VT_INTEGER =>  to_raw_type(*INTEGERTYPE),
-            VT_FLOAT =>    to_raw_type(*FLOATTYPE),
-            VT_BOOL =>     to_raw_type(*BOOLTYPE),
-            VT_STR =>      to_raw_type(*STRTYPE),
-            VT_FUNC =>     to_raw_type(*FUNCTYPE),
-            VT_NMCALL =>   to_raw_type(*NMCALLTYPE),
-            VT_YMCALL =>   to_raw_type(*YMCALLTYPE),
-            VT_CMCALL =>   to_raw_type(*CMCALLTYPE),
-            VT_MODULE =>   to_raw_type(*MODULETYPE),
-            VT_YR =>       to_raw_type(*YRTYPE),
-            VT_TYPE =>     to_raw_type(*YS_TYPE_TYPE),
-            VT_STRING =>   to_raw_type(*STRINGTYPE),
-            VT_OBJECT =>   to_raw_type(*OBJECTTYPE),
-            VT_ARRAY =>    to_raw_type(*ARRAYTYPE),
-            VT_BYTEARRAY =>to_raw_type(*BYTEARRAYTYPE),
-            VT_CLOSURE =>  to_raw_type(*CLOSURETYPE),
-            VT_UPVALUE =>  to_raw_type(*UPVALUETYPE),
-            VT_RANGE =>    to_raw_type(*RANGETYPE),
-            VT_ITERATOR => to_raw_type(*ITERATORTYPE),
-            VT_ERROR =>    to_raw_type(*YSERRORTYPE),
-            _ => unreachable!()
-        }
+    std::array::from_fn(|i| match i as u8 {
+        VT_NULL => to_raw_type(*NULLTYPE),
+        VT_INTEGER => to_raw_type(*INTEGERTYPE),
+        VT_FLOAT => to_raw_type(*FLOATTYPE),
+        VT_BOOL => to_raw_type(*BOOLTYPE),
+        VT_STR => to_raw_type(*STRTYPE),
+        VT_FUNC => to_raw_type(*FUNCTYPE),
+        VT_NMCALL => to_raw_type(*NMCALLTYPE),
+        VT_YMCALL => to_raw_type(*YMCALLTYPE),
+        VT_CMCALL => to_raw_type(*CMCALLTYPE),
+        VT_MODULE => to_raw_type(*MODULETYPE),
+        VT_YR => to_raw_type(*YRTYPE),
+        VT_TYPE => to_raw_type(*YS_TYPE_TYPE),
+        VT_STRING => to_raw_type(*STRINGTYPE),
+        VT_OBJECT => to_raw_type(*OBJECTTYPE),
+        VT_ARRAY => to_raw_type(*ARRAYTYPE),
+        VT_BYTEARRAY => to_raw_type(*BYTEARRAYTYPE),
+        VT_CLOSURE => to_raw_type(*CLOSURETYPE),
+        VT_UPVALUE => to_raw_type(*UPVALUETYPE),
+        VT_RANGE => to_raw_type(*RANGETYPE),
+        VT_ITERATOR => to_raw_type(*ITERATORTYPE),
+        VT_ERROR => to_raw_type(*YSERRORTYPE),
+        _ => unreachable!(),
     })
 });
 
@@ -1517,7 +1599,7 @@ impl ModuleType {
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         let id = this.get_module_id()?;
         let m = cur_vm().get_module(id as usize)?;
-        Ok(m.get_exports().get(key.get_string()?).cloned())
+        Ok(m.get_exports().get(key.get_str()?).cloned())
     }
 }
 
@@ -1578,6 +1660,12 @@ impl StrType {
             .map_err(|e| argument_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(Some(Value::bool(i))))
     }
+
+    #[method]
+    pub fn len(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let s1 = this.get_str()?;
+        Ok(CallResult::Return(Some(Value::int(s1.len() as i64))))
+    }
 }
 
 #[ys_type(String, "String", VT_STRING)]
@@ -1611,6 +1699,11 @@ impl StringType {
     pub fn parse_bool(this: Value, args: &[Value]) -> YsResult<CallResult> {
         StrType::parse_bool(this, args)
     }
+
+    #[method]
+    pub fn len(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::len(this, args)
+    }
 }
 
 // for the macro to work
@@ -1624,11 +1717,19 @@ impl ObjectType {
         let v = h.get(k);
         if let Some(val) = v {
             if val.is(VT_FUNC) {
-                return Ok(Some(Value::callable(Callable::ObjectMeth(ObjectMethodCall { 
-                    this, method: MethodCallable::Func(val.get_func()?) }))?));
+                return Ok(Some(Value::callable(Callable::ObjectMeth(
+                    ObjectMethodCall {
+                        this,
+                        method: MethodCallable::Func(val.get_func()?),
+                    },
+                ))?));
             } else if val.is(VT_CLOSURE) {
-                return Ok(Some(Value::callable(Callable::ObjectMeth(ObjectMethodCall { 
-                    this, method: MethodCallable::Closure(*val) }))?));
+                return Ok(Some(Value::callable(Callable::ObjectMeth(
+                    ObjectMethodCall {
+                        this,
+                        method: MethodCallable::Closure(*val),
+                    },
+                ))?));
             }
         }
         Ok(v.cloned())

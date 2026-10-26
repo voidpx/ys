@@ -66,7 +66,7 @@ impl Fs {
         let f = *args.iter().next().ok_or_else(|| argument_error!(
             "open() requires a file path",
         ))?;
-        let path = f.get_string()?;
+        let path = f.get_str()?;
         let file = File::open(path)
             .map_err(|e| YsError::with_kind_message(RuntimeError, e.to_string()))?;
         let ys_file = YsFile::new(file);
