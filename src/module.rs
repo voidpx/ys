@@ -3,7 +3,7 @@ use std::{collections::HashMap, fmt::Debug, sync::Arc};
 use crate::error::YsError;
 use crate::rt::{CallResult, Value};
 use crate::vm::{YsVM};
-use crate::utility::Monitored;
+use crate::utility::{Monitored, Notify};
 
 /// Function not implemented in YS, e.g. native
 pub type ExFunction = fn(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError>;
@@ -242,16 +242,12 @@ impl Module {
         }
     }
 
-    pub fn is_ext_mode(&self) -> bool {
-        self.flags & MOD_EXT > 0
-    }
-
     pub fn wait_for_init(&self) {
         self.initialized.wait_until(|b| *b);
     }
 
     pub fn init_done(&self) {
-        self.initialized.do_mut(|b| {*b = true}, true);
+        self.initialized.do_mut(|b| {*b = true}, Notify::All);
     }
 
     pub fn load_function(&self, name: &str) -> Option<(usize, &Function)> {

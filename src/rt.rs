@@ -597,7 +597,8 @@ impl Value {
             VT_STR | VT_STRING => self.get_str()?.to_string(),
             VT_ARRAY => {
                 let mut parts = Vec::new();
-                for v in self.get_array()? {
+                let a = self.get_array()?;
+                for v in a {
                     parts.push(v.format_recursive(visited)?);
                 }
                 format!("[ {} ]", parts.join(", "))
@@ -1744,7 +1745,17 @@ impl ClosureType {}
 
 type Array = Vec<Value>;
 #[ys_type(Array, "Array", VT_ARRAY)]
-impl ArrayType {}
+impl ArrayType {
+
+    #[method]
+    pub fn push(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let a = this.get_array()?;
+        a.push(args[0]);
+        Ok(CallResult::Return(Some(this)))
+    }
+
+}
 
 type ByteArray = Vec<u8>;
 #[ys_type(ByteArray, "ByteArray", VT_BYTEARRAY)]

@@ -6,7 +6,15 @@ pub struct Monitored<T> {
     queue: Condvar 
 }
 
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+pub enum Notify {
+    All,
+    One,
+    None
+}
+
 impl<T> Monitored<T> {
+
     pub fn new(t: T) -> Self {
         Monitored { mutex: Mutex::new(t), queue: Condvar::new() }
     }
@@ -18,14 +26,14 @@ impl<T> Monitored<T> {
         }
     }
 
-    pub fn do_mut<F>(&self, f: F, notify_all: bool) where F: FnOnce(&mut T) {
+    pub fn do_mut<F>(&self, f: F, notify: Notify) where F: FnOnce(&mut T) {
         let mut l = self.mutex.lock().unwrap();
         f(&mut *l);
-        if notify_all {
-            self.queue.notify_all();
-        } else {
-            self.queue.notify_one();
-        }
+        match notify {
+            Notify::All => self.queue.notify_all(),
+            Notify::One => self.queue.notify_one(),
+            Notify::None => {}
+        } 
     }
 
     pub fn do_read<F, R>(&self, f: F) -> R where F: Fn(&T) -> R {

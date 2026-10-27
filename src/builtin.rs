@@ -47,7 +47,7 @@ impl Builtin {
         Ok(CallResult::Return(None))
     }
 
-    #[native]
+    #[native("printVmDump")]
     fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
         println!("\n================ VM STATE ================");
         println!("Number of workers:    {}", vm.workers.read().unwrap().len());

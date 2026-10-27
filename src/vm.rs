@@ -13,27 +13,14 @@ use std::{
 };
 
 use crate::{
-    argument_error, builtin,
-    error::{
+    argument_error, builtin, error::{
         YsError,
         YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
-    },
-    event::start_event_poller,
-    file,
-    heap::Heap,
-    mloader::{ModuleLoader, YS_MLOADER},
-    module::{Constant, Function, Module},
-    native::{self, NATIVE_MODULE_LOADER},
-    opcodes::OpCode,
-    rt::{
+    }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue,
         RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_OBJECT, VT_RANGE, VT_STRING,
         VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult,
-    },
-    runtime_error, type_error,
-    utility::Monitored,
-    vm_error,
-    yr::{
+    }, runtime_error, type_error, utility::{Monitored, Notify}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
         YsRoutine,
@@ -107,7 +94,7 @@ pub struct YsVM {
     pub _lock: Mutex<()>,
     pub heap: Heap,
 
-    pub workers: RwLock<HashMap<u64, Arc<YsThread>>>,
+    pub workers: RwLock<HashMap<u64, Arc<Mutex<YsThread>>>>,
     pub modules: RwLock<ModuleList>,
 
     // mutate only before any new threads are started
@@ -117,7 +104,7 @@ pub struct YsVM {
     pub ys_routines: Monitored<HashMap<u64, Arc<YsRoutine>>>,
     pub config: YsVMConfig,
 
-    next_id: AtomicU64,
+    next_yr_id: AtomicU64,
 }
 
 unsafe impl Send for YsVM {}
@@ -247,7 +234,7 @@ impl YsVM {
             runq: RunQueue::new(),
             ys_routines: Monitored::new(HashMap::new()),
             // yr_exit_monitor: Condvar::new(),
-            next_id: AtomicU64::new(0),
+            next_yr_id: AtomicU64::new(0),
             config,
         });
         vm
@@ -264,7 +251,7 @@ impl YsVM {
         add_to_runq: bool,
     ) -> Result<Arc<YsRoutine>, YsError> {
         let id = self
-            .next_id
+            .next_yr_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let r = Arc::new(YsRoutine::new(id, callable.clone(), args.clone()));
 
@@ -284,7 +271,7 @@ impl YsVM {
             |yl| {
                 yl.insert(id, r.clone());
             },
-            false,
+            Notify::One,
         );
 
         if add_to_runq {
@@ -555,40 +542,16 @@ impl YsVM {
         t
     }
 
-    pub fn new_worker(self: &Arc<Self>) -> Arc<Mutex<YsThread>> {
-        self.new_thread(|| {
+    pub fn new_worker(self: &Arc<Self>) {
+        let t = self.new_thread(|| {
             let v = cur_vm();
             loop {
                 let y = v.runq.next_yr();
                 _ = v.run_yroutine(y, false);
             }
-        })
-    }
-
-    // fn make_closure(
-    //     &self,
-    //     module_idx: u32,
-    //     func_idx: u32,
-    //     upvalues: Vec<Value>,
-    // ) -> Value {
-    //     Value::closure(Closure {
-    //         func: Func{module_idx: module_idx, func_idx: func_idx},
-    //         upvalues,
-    //     })
-    // }
-
-    fn get_closure(&self, c: Value) -> Result<&mut Closure, YsError> {
-        c.get_closure()
-        // let idx = match c {
-        //     ClosureRef(i) => i,
-        //     _ => {
-        //         return Err(YsError::with_kind_message(
-        //             RuntimeError,
-        //             "Invalid closure reference".to_string(),
-        //         ));
-        //     }
-        // };
-        // return self.heap.get_closure(idx);
+        });
+        let mut l = self.workers.write().unwrap();
+        l.insert(t.lock().unwrap().id, t.clone());
     }
 
     pub fn call_func(
@@ -641,7 +604,7 @@ impl YsVM {
             |yl| {
                 // yl.remove(&r.id); // don't remove it yet as others might be waiting on it
             },
-            false,
+            Notify::None,
         );
     }
 
@@ -1056,7 +1019,10 @@ impl YsVM {
                         let _lock = y.lock();
                         let state = y.state();
                         if state.state == STOPPED {
-                            stack.push(state.ret_value.unwrap_or(Value::null()));
+                            stack.push(state.ret_value.unwrap_or_else(|| Value::null()));
+                            self.ys_routines.do_mut(|reg| {
+                                reg.remove(&y.id);
+                            }, Notify::None);
                         } else {
                             let me = cur.clone();
                             let my_state = me.state();

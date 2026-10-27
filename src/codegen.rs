@@ -185,16 +185,17 @@ impl<'a> CaptureAnalyzer<'a> {
                 if let Some(e) = value { self.analyze_expr(fn_name, e, scopes, captures); }
             }
             Stmt::ExprStmt { expr, .. } => self.analyze_expr(fn_name, expr, scopes, captures),
-            Stmt::FnDecl { name, params, body, .. } => {
+            Stmt::FnDecl { name, params, body, .. } | Stmt::Export { name, params, body, .. } => {
                 scopes.last_mut().unwrap().insert(name.clone());
-                let child_name = if fn_name.is_empty() { name.to_owned() } else {fn_name.to_owned() + SYMBOL_DELIMITER + name};
+                let child_name = if fn_name.is_empty() { name.to_owned() } else { fn_name.to_owned() + SYMBOL_DELIMITER + name };
                 let child = self.analyze_fn(&child_name, params, body);
                 for cap in &child.captures {
                     if !is_declared(scopes, cap) {
                         record_capture(captures, cap);
                     }
                 }
-                self.captures.insert(child_name, FuncRef { name, export: false, params, body, caps: child });
+                let export = matches!(stmt, Stmt::Export { .. });
+                self.captures.insert(child_name, FuncRef { name, export, params, body, caps: child });
 
             }
             Stmt::Import { names, .. } => {
@@ -202,18 +203,6 @@ impl<'a> CaptureAnalyzer<'a> {
             }
             Stmt::ImportModule { alias, .. } => {
                 if !alias.is_empty() { scopes.last_mut().unwrap().insert(alias.clone()); }
-            }
-            Stmt::Export { name, params, body, .. } => {
-                scopes.last_mut().unwrap().insert(name.clone());
-                let child_name = if fn_name.is_empty() { name.to_owned() } else {fn_name.to_owned() + SYMBOL_DELIMITER + name};
-                let child = self.analyze_fn(&child_name, params, body);
-                for cap in &child.captures {
-                    if !is_declared(scopes, cap) {
-                        record_capture(captures, cap);
-                    }
-                }
-                self.captures.insert(child_name, FuncRef { name, export: true, params, body, caps: child });
-
             }
             Stmt::Try { try_block, catch_block, finally_block, .. } => {
                 scopes.push(ScopeSet::new());
@@ -492,7 +481,6 @@ impl<'a> CodeGen<'a> {
         let mut ca = CaptureAnalyzer {program, captures: HashMap::new() };
         let fns = ca.analyze_functions();
 
-        self.mb.add_function(MODULE_INIT, 0);
         let analyses: HashMap<String, FnCaptures> = fns.iter().map(|(full_name, f)|{
             let i = self.mb.get_or_add_function(full_name.as_str(), f.caps.captures.len() as u32);
             if f.export {
@@ -500,55 +488,40 @@ impl<'a> CodeGen<'a> {
             }
             (full_name.clone(), f.caps.clone())
         }).collect();
-
+        
         self.fn_captures = analyses;
-
-        // Compile the module-level code into `__init__@0`.
-        self.scope_path = Vec::new();
-        self.reset_for_function();
-        let mut init_scope = Scope::new();
-
-        for stmt in program {
-            self.gen_stmt(stmt, &mut init_scope)?;
-        }
-        self.emit_implicit_return();
-
-        self.resolve_patches()?;
-        let init_idx = *self.mb.func_name_to_idx.get(MODULE_INIT).unwrap();
-        let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
-        self.mb.finish_function_with_lines(
-            init_idx,
-            std::mem::take(&mut self.bc.code),
-            exn_table,
-            std::mem::take(&mut self.bc.line_entries),
-        );
-
+        
+        
         // Compile each user function
         for (full_name, f) in fns {
-            self.compile_fn_def(full_name, f.params, f.body, &f.caps)?;
+            let idx = self.mb.func_name_to_idx.get(full_name).unwrap();
+            self.compile_fn_def(full_name, *idx, f.params, f.body, &f.caps)?;
         }
+        
+        // Compile the module-level code into `__init__@0`.
+        let init_idx = self.mb.add_function(MODULE_INIT, 0);
+        self.compile_fn_def("", init_idx, &[], program, &FnCaptures { captures: Vec::new() })?;
 
         Ok(())
     }
 
     fn compile_fn_def(
-        &mut self, scoped_name: &str, params: &[String], body: &[Stmt], a: &FnCaptures
+        &mut self, scoped_name: &str, idx: usize, params: &[String], body: &[Stmt], a: &FnCaptures
     ) -> Result<(), String> {
         // Set the scope path from the fully-qualified name so that nested
         // functions compile with the right `$`-joined chain.
         let saved_path = self.scope_path.clone();
-        self.scope_path = scoped_name.split(SYMBOL_DELIMITER).map(|s| s.to_string()).collect();
+        self.scope_path = if scoped_name.is_empty() { Vec::new() } else { scoped_name.split(SYMBOL_DELIMITER).map(|s| s.to_string()).collect() };
 
         self.reset_for_function();
 
         let mut fs = Scope::with_params(params);
         fs.captures = a.captures.clone();
-        self.gen_stmts_slice(body, &mut fs)?;
+        self.gen_stmts(body, &mut fs)?;
         self.emit_implicit_return();
 
         self.resolve_patches()?;
 
-        let idx = *self.mb.func_name_to_idx.get(scoped_name).unwrap();
         let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
         self.mb.finish_function_with_lines(
             idx,
@@ -564,12 +537,7 @@ impl<'a> CodeGen<'a> {
 
     // ---- Statement emission ----
 
-    fn gen_stmts_slice(&mut self, stmts: &[Stmt], scope: &mut Scope) -> Result<(), String> {
-        let refs: Vec<&Stmt> = stmts.iter().collect();
-        self.gen_stmts(&refs, scope)
-    }
-
-    fn gen_stmts(&mut self, stmts: &[&Stmt], scope: &mut Scope) -> Result<(), String> {
+    fn gen_stmts(&mut self, stmts: &[Stmt], scope: &mut Scope) -> Result<(), String> {
         for stmt in stmts {
             self.gen_stmt(stmt, scope)?;
         }
@@ -578,12 +546,12 @@ impl<'a> CodeGen<'a> {
 
     fn gen_closure(&mut self, name: &String, scope: &mut Scope) -> Result<(), String> {
         let scoped_fn= self.full_fn_name(name);
-        let child_a = self.fn_captures.get(&scoped_fn).ok_or_else(||format!("function not defined: {}", &scoped_fn))?;
+        let caps = self.fn_captures.get(&scoped_fn).ok_or_else(||format!("function not defined: {}", &scoped_fn))?;
         let fn_idx = self.mb.get_function(&scoped_fn)?;
         let fn_pool_idx = self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
 
         let mut descriptors: Vec<(bool, u32)> = Vec::new();
-        for cap_name in &child_a.captures {
+        for cap_name in &caps.captures {
             match scope.lookup(cap_name) {
                 Some(VarRef::Local(s)) => descriptors.push((true, s as u32)),
                 Some(VarRef::Upvalue(uv)) => descriptors.push((false, uv as u32)),
@@ -681,7 +649,7 @@ impl<'a> CodeGen<'a> {
                 self.gen_expr(condition, scope)?;
                 self.emit_jz(&next_label);
                 scope.push();
-                self.gen_stmts_slice(then_block, scope)?;
+                self.gen_stmts(then_block, scope)?;
                 scope.pop();
                 self.emit_jmp(&end_label);
 
@@ -691,14 +659,14 @@ impl<'a> CodeGen<'a> {
                     self.gen_expr(cond, scope)?;
                     self.emit_jz(&next_label);
                     scope.push();
-                    self.gen_stmts_slice(block, scope)?;
+                    self.gen_stmts(block, scope)?;
                     scope.pop();
                     self.emit_jmp(&end_label);
                 }
                 self.emit_label(&next_label);
                 if let Some(block) = else_block {
                     scope.push();
-                    self.gen_stmts_slice(block, scope)?;
+                    self.gen_stmts(block, scope)?;
                     scope.pop();
                 }
                 self.emit_label(&end_label);
@@ -714,7 +682,7 @@ impl<'a> CodeGen<'a> {
                 if var.is_empty() {
                     // Infinite loop: `for { ... }`
                     self.emit_label(&start_label);
-                    self.gen_stmts_slice(body, scope)?;
+                    self.gen_stmts(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
                 } else if let Some(val_var) = var2 {
@@ -746,7 +714,7 @@ impl<'a> CodeGen<'a> {
                     self.bc.get_attr();
                     self.bc.store(val_slot);
 
-                    self.gen_stmts_slice(body, scope)?;
+                    self.gen_stmts(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
                 } else {
@@ -765,7 +733,7 @@ impl<'a> CodeGen<'a> {
                     self.emit_jz(&end_label);
                     self.bc.store(var_slot);
 
-                    self.gen_stmts_slice(body, scope)?;
+                    self.gen_stmts(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
                 }
@@ -850,7 +818,7 @@ impl<'a> CodeGen<'a> {
                     let inner_depth = outer_depth + 1;
 
                     scope.push();
-                    self.gen_stmts_slice(try_block, scope)?;
+                    self.gen_stmts(try_block, scope)?;
                     scope.pop();
 
                     let inner_end = self.bc.len() as u32;
@@ -861,7 +829,7 @@ impl<'a> CodeGen<'a> {
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         scope.push();
-                        self.gen_stmts_slice(catch_body, scope)?;
+                        self.gen_stmts(catch_body, scope)?;
                         scope.pop();
                         if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
                     }
@@ -887,7 +855,7 @@ impl<'a> CodeGen<'a> {
 
                     if let Some(finally_body) = finally_block {
                         scope.push();
-                        self.gen_stmts_slice(finally_body, scope)?;
+                        self.gen_stmts(finally_body, scope)?;
                         scope.pop();
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
@@ -899,7 +867,7 @@ impl<'a> CodeGen<'a> {
                     let start_ip = self.bc.len() as u32;
 
                     scope.push();
-                    self.gen_stmts_slice(try_block, scope)?;
+                    self.gen_stmts(try_block, scope)?;
                     scope.pop();
 
                     let end_ip = self.bc.len() as u32;
@@ -914,7 +882,7 @@ impl<'a> CodeGen<'a> {
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         scope.push();
-                        self.gen_stmts_slice(catch_body, scope)?;
+                        self.gen_stmts(catch_body, scope)?;
                         scope.pop();
                         if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
                     }
@@ -924,7 +892,7 @@ impl<'a> CodeGen<'a> {
                         let finally_body = finally_block.as_ref().unwrap();
                         self.emit_label(fl);
                         scope.push();
-                        self.gen_stmts_slice(finally_body, scope)?;
+                        self.gen_stmts(finally_body, scope)?;
                         scope.pop();
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
@@ -1045,7 +1013,7 @@ impl<'a> CodeGen<'a> {
                 self.emit_jz(&next_arm);
             }
 
-            self.gen_stmts_slice(&arm.body, scope)?;
+            self.gen_stmts(&arm.body, scope)?;
             scope.pop();
 
             self.emit_jmp(&end_label);
