@@ -104,6 +104,15 @@ impl Scope {
         }
         false
     }
+
+    pub fn cleaup(&mut self) {
+        while self.vars.len() > 1 {
+            self.vars.pop();
+        }
+        self.captures = Vec::new();
+        self.loop_stack = Vec::new();
+
+    }
 }
 
 // ---- Capture analysis for closures ----
@@ -1126,9 +1135,9 @@ impl<'a> CodeGen<'a> {
 
                     if let Some(ref cl) = catch_label {
                         self.emit_label(cl);
+                        scope.push();
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
-                        scope.push();
                         self.gen_stmts(catch_body, scope)?;
                         scope.pop();
                         if let Some(ref fl) = finally_label {
@@ -1191,9 +1200,10 @@ impl<'a> CodeGen<'a> {
                         let cl = catch_label.as_ref().unwrap();
                         let (var_name, catch_body) = catch_block.as_ref().unwrap();
                         self.emit_label(cl);
+
+                        scope.push();
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
-                        scope.push();
                         self.gen_stmts(catch_body, scope)?;
                         scope.pop();
                         if let Some(ref fl) = finally_label {

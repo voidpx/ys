@@ -676,7 +676,7 @@ impl Value {
                 format!("Module({})", self.get_module_id()?)
             }
             VT_ERROR => {
-                format!("Error({})", self.get_error()?.kind)
+                self.get_error()?.to_string()
             }
             VT_RANGE => {
                 let range = self.get_range()?;
@@ -1767,7 +1767,7 @@ impl IteratorType {}
 #[ys_type(RangeValue, "Range", VT_RANGE)]
 impl RangeType {}
 
-#[ys_type(YsError, "Range", VT_ERROR)]
+#[ys_type(YsError, "Error", VT_ERROR)]
 impl YsErrorType {}
 
 #[inline]

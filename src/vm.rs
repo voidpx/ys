@@ -11,9 +11,7 @@ use crate::{
         YsError,
         YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
     }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
-        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue,
-        RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_OBJECT, VT_RANGE, VT_STRING,
-        VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult,
+        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue, RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult,
     }, runtime_error, type_error, utility::{Monitored, Notify}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
@@ -1295,14 +1293,13 @@ impl YsVM {
                 // }
             }
             OpCode::THROW => {
-                let msg_val = stack.pop()?;
-                let msg = msg_val.get_str()?;
-                // let msg = match msg_val {
-                //     Value::StringRef(idx) => self.heap.get_string(idx)?.to_string(),
-                //     _ => format!("{:?}", msg_val),
-                // };
+                let err = stack.pop()?;
+                if err.is(VT_ERROR) {
+                    return Err(err.get_error()?.clone());
+                }
+                let msg = err.get_str()?;
                 return Err(YsError::with_kind_message(
-                    CustomError("CUSTOM ERROR".to_string()),
+                    CustomError("UserError".to_string()),
                     msg.to_string(),
                 ));
             }

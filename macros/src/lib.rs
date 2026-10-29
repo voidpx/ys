@@ -114,7 +114,7 @@ pub fn ys_type(
 
     let vt = args.tp;
     let tn = args.name;
-    let vti = args.id.unwrap_or(parse2::<Ident>(quote! {VT_OPAQUE}).unwrap());
+    let vti = args.id.unwrap_or_else(|| parse2::<Ident>(quote! {VT_OPAQUE}).unwrap());
 
     let mut get_attr = quote! {None};
     let mut entries = Vec::new();

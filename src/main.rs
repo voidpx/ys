@@ -19,15 +19,18 @@ mod utility;
 mod vm;
 mod yr;
 
-use std::fs;
+use std::{fs, io::Read};
 use std::path::PathBuf;
 use std::process;
 
-use clap::{Parser, Subcommand};
+use clap::{Error, Parser, Subcommand};
 use libc::passwd;
 use rustyline::history::FileHistory;
 
-use crate::{lexer::{Lexer, Token}, parser::{Stmt::{self, ExprStmt}}, repl::{Repl, ReplControl}, vm::YsVMConfig};
+use crate::codegen::CodeGen;
+use crate::module::ModuleBuilder;
+use crate::parser::Expr;
+use crate::{compiler::{compile, compile_to_module}, lexer::{Lexer, Token}, module::Module, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
@@ -53,7 +56,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start the interactive REPL.
-    Repl,
+    Repl {
+        file: Option<PathBuf>
+    },
 
     /// Compile a YS source file to textual assembly.
     Compile {
@@ -118,11 +123,17 @@ fn main() {
             // otherwise fall back to the interactive REPL.
             match &cli.file {
                 Some(file) => run_ys_file(&file.to_string_lossy(), debug),
-                None => run_repl(debug),
+                None => run_repl(debug, None),
             }
         }
-        Some(Command::Repl) => {
-            run_repl(debug);
+        Some(Command::Repl { file }) => {
+            let f: Option<&str> = if let Some(p) = file {
+                let r = unsafe { std::mem::transmute::<&str, &'static str>(&p.to_string_lossy()) };
+                Some(r)
+            } else {
+                None
+            };
+            run_repl(debug, f);
         }
         Some(Command::Compile { file }) => {
             match compiler::compile_file(&file.to_string_lossy()) {
@@ -225,7 +236,7 @@ fn main() {
     }
 }
 
-fn run_repl(debug: bool) {
+fn run_repl(debug: bool, file: Option<&'static str>) {
     use rustyline::Context;
     use rustyline::Helper;
     use rustyline::completion::{Completer, Pair};
@@ -463,6 +474,7 @@ fn run_repl(debug: bool) {
     struct SourceReader<'a> {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
         parser: crate::parser::Parser,
+        init_file: Option<&'a str>,
     }
     
     unsafe impl<'a> Sync for SourceReader<'a> {}
@@ -492,8 +504,35 @@ fn run_repl(debug: bool) {
     }
 
     impl<'a> SourceReader<'a> {
-        fn new(rl: &'a mut rustyline::Editor<YsHelper, FileHistory>) -> Self {
-            Self {rl, parser: crate::parser::Parser::new(Vec::new())}
+        fn new(rl: &'a mut rustyline::Editor<YsHelper, FileHistory>, file: Option<&'a str>) -> Self {
+            Self {rl, parser: crate::parser::Parser::new(Vec::new()), init_file: file}
+        }
+
+        fn check_tokens(&self, stmt: &str) -> Result<Option<Vec<(Token, usize)>>, String> {
+            let mut lexer = Lexer::new(stmt);
+            let tok = lexer.tokenize()?;
+            if stmt_completed(&tok) {
+                Ok(Some(tok))
+            } else {
+                Ok(None)
+            }
+        }
+
+        /// compile and record parser state
+        fn compile(&mut self, source: &str) -> Result<Vec<Stmt>, String> {
+            let mut lexer = Lexer::new(source);
+            let tokens = lexer.tokenize()?;
+            let mut p = self.parser(tokens);
+            let program = p.parse()?;
+            self.save_parser_state(&p);
+            Ok(program)
+        }
+
+        fn init_program(&mut self, f: &str) -> Result<Vec<Stmt>, String> {
+            let mut src = String::new();
+            fs::File::open(f).map_err(|e| e.to_string())?
+            .read_to_string(&mut src).map_err(|e| e.to_string())?;
+            self.compile(&src)
         }
 
         fn parser(&mut self, tokens: Vec<(Token, usize)>) -> crate::parser::Parser {
@@ -512,17 +551,29 @@ fn run_repl(debug: bool) {
     
     impl<'a> ReplControl for SourceReader<'a> {
 
-
+        fn init_program(&mut self) -> Vec<Stmt> {
+            if let Some(f) = self.init_file {
+                self.init_program(f).unwrap_or_else(|e| {
+                    eprintln!("{}", e);
+                    self.compile("").unwrap()
+                })
+            } else {
+                self.compile("").unwrap()
+            }
+        }
 
         fn read_stmts(&mut self, error: Option<String>) -> Vec<Stmt> {
             let mut buffer = String::new(); // current multi-line input
             let prompt_normal = ">>>";
             let prompt_more = "...";
             let mut prompt = prompt_normal;
-            if let Some(err) = error {
-                eprintln!("{}", err);
-            }
+            let mut err = error;
             loop {
+                if let Some(e) = err.take() {
+                    eprintln!("{}", e);
+                    buffer.clear();
+                    prompt = prompt_normal;
+                }
                 match self.rl.readline(prompt) {
                     Ok(line) => {
                         let trimmed = line.trim();
@@ -537,30 +588,44 @@ fn run_repl(debug: bool) {
 
                         self.rl.add_history_entry(&line).ok();
 
-                        let mut lexer = Lexer::new(&buffer);
-                        let tok = lexer.tokenize();
+                        let tok = self.check_tokens(&buffer);
                         if tok.is_err() {
-                            prompt = prompt_more;
+                            err = Some(tok.unwrap_err());
                             continue;
                         }
+
                         let tokens = tok.unwrap();
-                        if !stmt_completed(&tokens) {
+
+                        if tokens.is_none() {
                             prompt = prompt_more;
                             continue;
+                        } else {
+                            prompt = prompt_normal;
                         }
                         
-                        let mut p = self.parser(tokens);
+                        let mut p = self.parser(tokens.unwrap());
                         let pr = p.parse();
                         if pr.is_err() {
-                            eprintln!("{}", pr.unwrap_err());
-                            buffer.clear();
+                            err = Some(pr.unwrap_err());
                             continue;
                         } else {
                             let mut stmt = pr.unwrap();
-                            if stmt.len() == 1 && matches!(&stmt[0], ExprStmt {..}) {
-                                let s = "print(".to_owned() + buffer.trim() + ")";
-                                p = self.parser(Lexer::new(&s).tokenize().unwrap());
-                                stmt = p.parse().unwrap();
+                            if stmt.len() == 1 && matches!(&stmt[0], ExprStmt { .. }) {
+                                let mut prnt = false;
+                                match &stmt[0] {
+                                    ExprStmt { expr, .. } => {
+                                        match expr {
+                                            Expr::Ident(name) if name != "print" => prnt = true,
+                                            _ => {}
+                                        }
+                                    }
+                                    _ => unreachable!()
+                                }
+                                if prnt {
+                                    let s = "print(".to_owned() + buffer.trim() + ")";
+                                    p = self.parser(Lexer::new(&s).tokenize().unwrap());
+                                    stmt = p.parse().unwrap();
+                                }
                             }
                             self.save_parser_state(&p);
                             buffer.clear();
@@ -569,7 +634,7 @@ fn run_repl(debug: bool) {
                     }
                     Err(ReadlineError::Interrupted) => {
                         buffer.clear();
-                        prompt = ">>> ";
+                        prompt = prompt_normal;
                         continue;
                     }
                     Err(ReadlineError::Eof) => {break;}
@@ -585,79 +650,9 @@ fn run_repl(debug: bool) {
         }
     }
 
-    let repl = Box::leak(Box::new(Repl::new(SourceReader::new(rl))));
+    let repl = Box::leak(Box::new(Repl::new(SourceReader::new(rl, file))));
     _ = repl.run();
 
-}
-
-/// Check if input contains an assignment: bare `=` or compound `+=`, `-=`, etc.
-/// Returns false for `==`, `!=`, `<=`, `>=`, `=>` which are comparisons/arrows.
-fn has_assign(input: &str) -> bool {
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    // Skip past string literals
-    while i < chars.len() {
-        if chars[i] == '"' {
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if i < chars.len() {
-                i += 1;
-            } // skip closing "
-            continue;
-        }
-        if chars[i] == '\'' {
-            i += 1;
-            while i < chars.len() && chars[i] != '\'' {
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if i < chars.len() {
-                i += 1;
-            }
-            continue;
-        }
-        if chars[i] == '=' {
-            // Check preceding char — if it's one of !<>=+-*/&|^%, it's compound assignment
-            if i > 0 {
-                let prev = chars[i - 1];
-                if prev == '!'
-                    || prev == '<'
-                    || prev == '>'
-                    || prev == '='
-                    || prev == '+'
-                    || prev == '-'
-                    || prev == '*'
-                    || prev == '/'
-                    || prev == '%'
-                    || prev == '&'
-                    || prev == '|'
-                    || prev == '^'
-                {
-                    return true; // compound assignment: +=, -=, *=, etc.
-                }
-            }
-            // Check next char — if it's '=', it's ==
-            if i + 1 < chars.len() && chars[i + 1] == '=' {
-                i += 2;
-                continue;
-            }
-            // Check next char — if it's '>', it's =>
-            if i + 1 < chars.len() && chars[i + 1] == '>' {
-                i += 2;
-                continue;
-            }
-            return true; // bare assignment: =
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Extract variable and function names from a declaration for autocomplete.

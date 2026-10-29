@@ -33,6 +33,15 @@ impl ModuleBuilder {
         }
     }
 
+    pub fn from_module(m: &Module) -> Self {
+        let module = m.clone();
+        let mut n2i = HashMap::new();
+        m.functions.iter().enumerate().for_each(|(i, f)| {
+            n2i.insert(f.name.clone(), i);
+        });
+        Self {module, func_name_to_idx: n2i}
+    }
+
     /// Add a constant to the pool and return its index.
     pub fn add_constant(&mut self, c: Constant) -> usize {
         self.module.add_constant(c)
@@ -229,7 +238,7 @@ pub struct Module {
 
 impl Module {
     pub fn new(name: String, version: u16) -> Self {
-        Module {
+        Self {
             name,
             version,
             flags: 0,
@@ -237,6 +246,20 @@ impl Module {
             functions: Vec::new(),
             exports: Vec::new(),
             ex_module: None,
+
+            initialized: Monitored::new(false)
+        }
+    }
+
+    pub fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            version: self.version,
+            flags: self.flags,
+            constants: self.constants.clone(),
+            functions: self.functions.clone(),
+            exports: self.exports.clone(),
+            ex_module: self.ex_module,
 
             initialized: Monitored::new(false)
         }

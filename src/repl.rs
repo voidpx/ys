@@ -4,7 +4,10 @@ use crate::{codegen::{CodeGen, Scope}, error::YsError, lexer::Lexer, module::{Mo
 
 
 pub trait ReplControl: std::fmt::Debug + Send + Sync {
+    
     fn read_stmts(&mut self, error: Option<String>) -> Vec<Stmt>;
+
+    fn init_program(&mut self) -> Vec<Stmt>;
 }
 
 pub struct Repl<S: ReplControl> {
@@ -26,34 +29,31 @@ impl<S: ReplControl> std::fmt::Debug for Repl<S> {
 
 impl<S: ReplControl> InteractiveModule for Repl<S> {
     fn done_eval(&self, error: Option<YsError>) {
-        let mut err = error.map_or(None, |e| e.message.clone());
+        let mut err = error.map_or(None, |e| Some(e.to_string()));
         loop {
             let stmts = self.get_ss().read_stmts(err);
           
             let mb = self.get_mb();
             let mut codegen = CodeGen::new(mb);
             
-            let c = self.ctx.take();
-    
-            let ctx = codegen.extend_module(&stmts, c);
+            let mut c = self.ctx.take();
+            c.cleaup();
+            let ctx = codegen.extend_module(&stmts, c.clone());
             if ctx.is_err() {
                 err = Some(ctx.unwrap_err());
-                continue;
+                self.ctx.set(c); // restore in case of error
+            } else {
+                self.ctx.set(ctx.unwrap());
+                return;
             }
-            self.ctx.set(ctx.unwrap());
-        
-            return;
         }
     }
 }
 
 impl<S: ReplControl> Repl<S> {
     
-    pub fn new(s: S) -> Self {
-        let mut lexer = Lexer::new("");
-        let tokens = lexer.tokenize().unwrap();
-        let mut parser = Parser::new(tokens);
-        let program = parser.parse().unwrap();
+    pub fn new(mut s: S) -> Self {
+        let program = s.init_program();
         let mut mb = ModuleBuilder::new("<REPL>");
         let mut codegen = CodeGen::new(&mut mb);
         let scope = codegen.generate(&program).unwrap();

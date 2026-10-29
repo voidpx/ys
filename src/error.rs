@@ -270,3 +270,9 @@ impl YsError {
         self.stack_trace_value.get().unwrap()
     }
 }
+
+impl ToString for YsError {
+    fn to_string(&self) -> String {
+        format!("{}: {}", self.kind.as_str(), self.message.as_ref().map(|s| s.as_str()).unwrap_or(""))
+    }
+}
