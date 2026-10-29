@@ -615,7 +615,7 @@ impl YsVM {
             |yl| {
                 // yl.remove(&r.id); // don't remove it yet as others might be waiting on it
             },
-            Notify::None,
+            Notify::All,
         );
     }
 

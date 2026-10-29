@@ -19,6 +19,7 @@ mod utility;
 mod vm;
 mod yr;
 
+use std::collections::HashMap;
 use std::{fs, io::Read};
 use std::path::PathBuf;
 use std::process;
@@ -244,9 +245,14 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     use rustyline::highlight::Highlighter;
     use rustyline::hint::Hinter;
     use rustyline::validate::{self, ValidationResult, Validator};
+    use rustyline::{
+        Cmd, ConditionalEventHandler, Event, EventContext, EventHandler, KeyEvent, Movement,
+        RepeatCount,
+    };
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::{Arc, LazyLock, Mutex};
 
     const KEYWORDS: &[&str] = &[
         "let", "const", "fn", "if", "else", "match", "for", "return", "break", "continue", "try",
@@ -257,6 +263,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     struct YsHelper {
         highlighter: YsHL,
         declared: Rc<RefCell<Vec<String>>>,
+        members: Rc<RefCell<HashMap<String, Vec<String>>>>,
     }
 
     impl Helper for YsHelper {}
@@ -296,6 +303,42 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         }
     }
 
+    /// Tab candidate used when the cursor is not on a completable identifier:
+    /// a single replacement of a literal tab, which rustyline inserts verbatim.
+    fn literal_tab(pos: usize) -> (usize, Vec<Pair>) {
+        (
+            pos,
+            vec![Pair {
+                display: "\t".to_string(),
+                replacement: "\t".to_string(),
+            }],
+        )
+    }
+
+    /// Member names provided by the VM's built-in types (`.readAsString`, `.parseInt`, ...).
+    static MEMBER_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        let mut names: Vec<&'static str> = crate::rt::YS_TYPES
+            .iter()
+            .flat_map(|ty| ty.methods_ref.keys().copied())
+            .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+
+    /// Identifier right before a trailing `.` (the receiver of a member access).
+    fn member_receiver(prefix: &str) -> Option<&str> {
+        let before = prefix.strip_suffix('.')?;
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_alphanumeric() && *c != '_')
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let ident = &before[start..];
+        (!ident.is_empty()).then_some(ident)
+    }
+
     impl Completer for YsHelper {
         type Candidate = Pair;
         fn complete(
@@ -306,39 +349,63 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         ) -> rustyline::Result<(usize, Vec<Pair>)> {
             let up_to_cursor = &line[..pos.min(line.len())];
             let start = up_to_cursor
-                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-                .map_or(0, |i| i + 1);
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !c.is_alphanumeric() && *c != '_')
+                .map_or(0, |(i, c)| i + c.len_utf8());
             let partial = &up_to_cursor[start..];
+            let prefix = &up_to_cursor[..start];
 
-            if partial.is_empty() {
-                return Ok((pos, vec![]));
+            // `obj.` / `obj.part` is member access and always completes.
+            let member = prefix.ends_with('.');
+            let at_word_start = start == 0
+                || prefix
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            let at_word_end = line[pos.min(line.len())..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            let is_ident = partial.starts_with(|c: char| c.is_alphabetic() || c == '_');
+
+            // Only complete a whole identifier that starts the line, follows
+            // whitespace, or is a member access; anywhere else Tab is a plain
+            // tab (indentation, etc.).
+            let completable = at_word_end
+                && if member {
+                    partial.is_empty() || is_ident
+                } else {
+                    !partial.is_empty() && is_ident && at_word_start
+                };
+            if !completable {
+                return Ok(literal_tab(pos));
             }
 
-            let mut matches: Vec<Pair> = Vec::new();
-            for kw in KEYWORDS {
-                if kw.starts_with(partial) {
-                    matches.push(Pair {
-                        display: kw.to_string(),
-                        replacement: kw.to_string(),
-                    });
+            let declared = self.declared.borrow();
+            let members = self.members.borrow();
+            let mut names: Vec<&str> = Vec::new();
+            if member {
+                if let Some(keys) = member_receiver(prefix).and_then(|recv| members.get(recv)) {
+                    names.extend(keys.iter().map(String::as_str));
                 }
+                names.extend(MEMBER_NAMES.iter().copied());
+            } else {
+                names.extend(declared.iter().map(String::as_str));
+                names.extend(KEYWORDS.iter().copied());
+                names.extend(builtin::BUILTIN_FUNCTIONS.keys().copied());
             }
-            for name in self.declared.borrow().iter() {
-                if name.starts_with(partial) && !matches.iter().any(|p| &p.display == name) {
-                    matches.push(Pair {
-                        display: name.clone(),
-                        replacement: name.clone(),
-                    });
-                }
-            }
-            for name in builtin::BUILTIN_FUNCTIONS.keys() {
-                if name.starts_with(partial) && !matches.iter().any(|p| &p.display == *name) {
-                    matches.push(Pair {
-                        display: name.to_string().clone(),
-                        replacement: name.to_string().clone(),
-                    });
-                }
-            }
+            names.sort_unstable();
+            names.dedup();
+
+            let matches = names
+                .into_iter()
+                .filter(|name| name.starts_with(partial))
+                .map(|name| Pair {
+                    display: name.to_string(),
+                    replacement: name.to_string(),
+                })
+                .collect();
             Ok((start, matches))
         }
     }
@@ -454,15 +521,61 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         result
     }
 
+    /// Typing `}` at the start of an auto-indented continuation line removes
+    /// one indentation level, so closing braces line up with their block.
+    struct ClosingBrace {
+        indent: Arc<Mutex<String>>,
+    }
+
+    impl ConditionalEventHandler for ClosingBrace {
+        fn handle(
+            &self,
+            _evt: &Event,
+            _n: RepeatCount,
+            _positive: bool,
+            ctx: &EventContext<'_>,
+        ) -> Option<Cmd> {
+            let indent = self.indent.lock().unwrap();
+            let line = ctx.line();
+            // Nothing typed yet on this line, and there is an indent to drop.
+            if !indent.is_empty()
+                && line == indent.as_str()
+                && ctx.pos() == line.len()
+                && indent.ends_with('\t')
+            {
+                Some(Cmd::Replace(
+                    Movement::BackwardChar(1),
+                    Some("}".to_string()),
+                ))
+            } else {
+                None
+            }
+        }
+    }
+
     let declared = Rc::new(RefCell::new(Vec::<String>::new()));
+    let members = Rc::new(RefCell::new(HashMap::<String, Vec<String>>::new()));
+    let line_indent = Arc::new(Mutex::new(String::new()));
     let helper = YsHelper {
         highlighter: YsHL,
         declared: declared.clone(),
+        members: members.clone(),
     };
 
-    let rl = rustyline::Editor::<YsHelper, rustyline::history::DefaultHistory>::new().unwrap();
+    let config = rustyline::Config::builder()
+        .completion_type(rustyline::CompletionType::List)
+        .completion_show_all_if_ambiguous(true)
+        .build();
+    let rl = rustyline::Editor::<YsHelper, rustyline::history::DefaultHistory>::with_config(config)
+        .unwrap();
     let rl = Box::leak(Box::new(rl));
     rl.set_helper(Some(helper));
+    rl.bind_sequence(
+        KeyEvent::from('}'),
+        EventHandler::Conditional(Box::new(ClosingBrace {
+            indent: line_indent.clone(),
+        })),
+    );
     let _ = rl.load_history(".ys_history");
 
     println!("Y scripting language, Ctrl+D to exit.");
@@ -475,6 +588,9 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
         parser: crate::parser::Parser,
         init_file: Option<&'a str>,
+        declared: Rc<RefCell<Vec<String>>>,
+        members: Rc<RefCell<HashMap<String, Vec<String>>>>,
+        line_indent: Arc<Mutex<String>>,
     }
     
     unsafe impl<'a> Sync for SourceReader<'a> {}
@@ -503,19 +619,42 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
 
     }
 
+    /// Indentation for the next line of a multi-line entry: the previous
+    /// line's indentation, plus one level when it ended with an opening brace.
+    fn next_indent(buffer: &str, open_block: bool) -> String {
+        let last_line = buffer.lines().last().unwrap_or("");
+        let indent = &last_line[..last_line.len() - last_line.trim_start().len()];
+        if open_block {
+            format!("{indent}\t")
+        } else {
+            indent.to_string()
+        }
+    }
+
     impl<'a> SourceReader<'a> {
-        fn new(rl: &'a mut rustyline::Editor<YsHelper, FileHistory>, file: Option<&'a str>) -> Self {
-            Self {rl, parser: crate::parser::Parser::new(Vec::new()), init_file: file}
+        fn new(
+            rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
+            file: Option<&'a str>,
+            declared: Rc<RefCell<Vec<String>>>,
+            members: Rc<RefCell<HashMap<String, Vec<String>>>>,
+            line_indent: Arc<Mutex<String>>,
+        ) -> Self {
+            Self {
+                rl,
+                parser: crate::parser::Parser::new(Vec::new()),
+                init_file: file,
+                declared,
+                members,
+                line_indent,
+            }
         }
 
-        fn check_tokens(&self, stmt: &str) -> Result<Option<Vec<(Token, usize)>>, String> {
+        /// Tokenize `stmt` and report whether it forms a complete statement.
+        fn check_tokens(&self, stmt: &str) -> Result<(bool, Vec<(Token, usize)>), String> {
             let mut lexer = Lexer::new(stmt);
-            let tok = lexer.tokenize()?;
-            if stmt_completed(&tok) {
-                Ok(Some(tok))
-            } else {
-                Ok(None)
-            }
+            let tokens = lexer.tokenize()?;
+            let completed = stmt_completed(&tokens);
+            Ok((completed, tokens))
         }
 
         /// compile and record parser state
@@ -525,7 +664,15 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             let mut p = self.parser(tokens);
             let program = p.parse()?;
             self.save_parser_state(&p);
+            self.record_declared(&program);
             Ok(program)
+        }
+
+        /// Remember declared names so they can be tab-completed later.
+        fn record_declared(&self, stmts: &[Stmt]) {
+            let mut declared = self.declared.borrow_mut();
+            let mut members = self.members.borrow_mut();
+            collect_declared_names(stmts, &mut declared, &mut members);
         }
 
         fn init_program(&mut self, f: &str) -> Result<Vec<Stmt>, String> {
@@ -568,13 +715,19 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             let prompt_more = "...";
             let mut prompt = prompt_normal;
             let mut err = error;
+            let mut open_block = false; // previous line ended with `{`
             loop {
                 if let Some(e) = err.take() {
                     eprintln!("{}", e);
                     buffer.clear();
+                    open_block = false;
                     prompt = prompt_normal;
                 }
-                match self.rl.readline(prompt) {
+                // Continuation lines keep the previous indentation, plus one
+                // level when the previous line opened a block.
+                let indent = next_indent(&buffer, open_block);
+                *self.line_indent.lock().unwrap() = indent.clone();
+                match self.rl.readline_with_initial(prompt, (indent.as_str(), "")) {
                     Ok(line) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() && buffer.is_empty() {
@@ -588,34 +741,44 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
 
                         self.rl.add_history_entry(&line).ok();
 
-                        let tok = self.check_tokens(&buffer);
-                        if tok.is_err() {
-                            err = Some(tok.unwrap_err());
-                            continue;
-                        }
+                        let (completed, tokens) = match self.check_tokens(&buffer) {
+                            Ok(tokens) => tokens,
+                            Err(e) => {
+                                err = Some(e);
+                                continue;
+                            }
+                        };
 
-                        let tokens = tok.unwrap();
-
-                        if tokens.is_none() {
+                        if !completed {
+                            open_block = tokens
+                                .iter()
+                                .rev()
+                                .find(|(token, _)| !matches!(token, Token::Eof))
+                                .is_some_and(|(token, _)| matches!(token, Token::LBrace));
                             prompt = prompt_more;
                             continue;
-                        } else {
-                            prompt = prompt_normal;
                         }
-                        
-                        let mut p = self.parser(tokens.unwrap());
+                        prompt = prompt_normal;
+
+                        let mut p = self.parser(tokens);
                         let pr = p.parse();
                         if pr.is_err() {
                             err = Some(pr.unwrap_err());
                             continue;
                         } else {
                             let mut stmt = pr.unwrap();
+                            self.record_declared(&stmt);
                             if stmt.len() == 1 && matches!(&stmt[0], ExprStmt { .. }) {
                                 let mut prnt = true;
                                 match &stmt[0] {
                                     ExprStmt { expr, .. } => {
                                         match expr {
-                                            Expr::Ident(name) => prnt = name != "print",
+                                            Expr::Call{callee, ..} => {
+                                                match callee.as_ref() {
+                                                    Expr::Ident(name) => prnt = !name.starts_with("print"),
+                                                    _ => {}
+                                                }
+                                            },
                                             _ => {}
                                         }
                                     }
@@ -634,6 +797,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                     }
                     Err(ReadlineError::Interrupted) => {
                         buffer.clear();
+                        open_block = false;
                         prompt = prompt_normal;
                         continue;
                     }
@@ -650,49 +814,100 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         }
     }
 
-    let repl = Box::leak(Box::new(Repl::new(SourceReader::new(rl, file))));
+    let repl = Box::leak(Box::new(Repl::new(SourceReader::new(
+        rl,
+        file,
+        declared.clone(),
+        members.clone(),
+        line_indent.clone(),
+    ))));
     _ = repl.run();
 
 }
 
-/// Extract variable and function names from a declaration for autocomplete.
-fn extract_names(input: &str, names: &mut Vec<String>) {
-    let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix("let ") {
-        // let x = 1, y = 2;
-        for part in rest.split(',') {
-            if let Some(name) = part.trim().split('=').next() {
-                let name = name.trim().to_string();
-                if !name.is_empty() && !names.contains(&name) {
-                    names.push(name);
-                }
+/// Collect names declared by `stmts` (including nested blocks) for autocomplete,
+/// along with the keys of object literals bound to variables (for `obj.<TAB>`).
+fn collect_declared_names(
+    stmts: &[Stmt],
+    names: &mut Vec<String>,
+    members: &mut HashMap<String, Vec<String>>,
+) {
+    fn add(name: &str, names: &mut Vec<String>) {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+
+    fn add_members(name: &str, fields: &[(String, Expr)], members: &mut HashMap<String, Vec<String>>) {
+        let keys = members.entry(name.to_string()).or_default();
+        for (key, _) in fields {
+            if !keys.contains(key) {
+                keys.push(key.clone());
             }
         }
-    } else if let Some(rest) = trimmed.strip_prefix("const ") {
-        for part in rest.split(',') {
-            if let Some(name) = part.trim().split('=').next() {
-                let name = name.trim().to_string();
-                if !name.is_empty() && !names.contains(&name) {
-                    names.push(name);
+    }
+
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } | Stmt::Const { name, value, .. } => {
+                add(name, names);
+                if let Expr::ObjectLit(fields) = value {
+                    add_members(name, fields, members);
                 }
             }
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("fn ") {
-        if let Some(name) = rest.split('(').next() {
-            let name = name.trim().to_string();
-            if !name.is_empty() && !names.contains(&name) {
-                names.push(name);
+            Stmt::FnDecl { name, body, .. } | Stmt::Export { name, body, .. } => {
+                add(name, names);
+                collect_declared_names(body, names, members);
             }
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("import ") {
-        // import { a, b } from "mod"
-        if let Some(brace_end) = rest.find('}') {
-            for part in rest[1..brace_end].split(',') {
-                let name = part.trim().to_string();
-                if !name.is_empty() && !names.contains(&name) {
-                    names.push(name);
+            Stmt::Import { names: imports, .. } => {
+                for name in imports {
+                    add(name, names);
                 }
             }
+            Stmt::ImportModule { alias, .. } => add(alias, names),
+            Stmt::If {
+                then_block,
+                else_if_blocks,
+                else_block,
+                ..
+            } => {
+                collect_declared_names(then_block, names, members);
+                for (_, block) in else_if_blocks {
+                    collect_declared_names(block, names, members);
+                }
+                if let Some(block) = else_block {
+                    collect_declared_names(block, names, members);
+                }
+            }
+            Stmt::For { var, var2, body, .. } => {
+                add(var, names);
+                if let Some(var2) = var2 {
+                    add(var2, names);
+                }
+                collect_declared_names(body, names, members);
+            }
+            Stmt::Try {
+                try_block,
+                catch_block,
+                finally_block,
+                ..
+            } => {
+                collect_declared_names(try_block, names, members);
+                if let Some((var, block)) = catch_block {
+                    add(var, names);
+                    collect_declared_names(block, names, members);
+                }
+                if let Some(block) = finally_block {
+                    collect_declared_names(block, names, members);
+                }
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    collect_declared_names(&arm.body, names, members);
+                }
+            }
+            _ => {}
         }
     }
 }
