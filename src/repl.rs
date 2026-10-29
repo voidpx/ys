@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell, UnsafeCell};
+use std::{cell::{Cell, RefCell, UnsafeCell}, mem::take};
 
 use crate::{codegen::{CodeGen, Scope}, error::YsError, lexer::Lexer, module::{Module, ModuleBuilder}, parser::{Parser, Stmt}, rt::{CallFrame, Frame, YsResult}, vm::{InteractiveModule, YsVM, YsVMConfig}};
 
@@ -10,7 +10,7 @@ pub trait ReplControl: std::fmt::Debug + Send + Sync {
 pub struct Repl<S: ReplControl> {
     ss: UnsafeCell<S>,
     mb: UnsafeCell<ModuleBuilder>,
-    ctx: UnsafeCell<Scope>,
+    ctx: Cell<Scope>,
 
 }
 
@@ -20,7 +20,7 @@ unsafe impl<S: ReplControl> Sync for Repl<S>{}
 impl<S: ReplControl> std::fmt::Debug for Repl<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Repl").field("ss", &self.ss).field("mb", &self.mb)
-        .field("ctx", &self.ctx.get()).finish()
+        .field("ctx", &self.ctx.as_ptr()).finish()
     }
 }
 
@@ -33,14 +33,14 @@ impl<S: ReplControl> InteractiveModule for Repl<S> {
             let mb = self.get_mb();
             let mut codegen = CodeGen::new(mb);
             
-            let c = self.get_ctx();
+            let c = self.ctx.take();
     
-            let ctx = codegen.extend_module(&stmts, c.clone());
+            let ctx = codegen.extend_module(&stmts, c);
             if ctx.is_err() {
                 err = Some(ctx.unwrap_err());
                 continue;
             }
-            *c = ctx.unwrap();
+            self.ctx.set(ctx.unwrap());
         
             return;
         }
@@ -57,11 +57,11 @@ impl<S: ReplControl> Repl<S> {
         let mut mb = ModuleBuilder::new("<REPL>");
         let mut codegen = CodeGen::new(&mut mb);
         let scope = codegen.generate(&program).unwrap();
-        Self {ss: UnsafeCell::new(s), mb: UnsafeCell::new(mb), ctx: UnsafeCell::new(scope)}
+        Self {ss: UnsafeCell::new(s), mb: UnsafeCell::new(mb), ctx: Cell::new(scope)}
     }
 
     pub fn run(&'static self) -> Result<(), String> {
-        let mut config = YsVMConfig::new(true);
+        let mut config = YsVMConfig::new(false);
         config.interactive = Some(self);
 
         let vm = YsVM::new(config);
@@ -74,13 +74,6 @@ impl<S: ReplControl> Repl<S> {
             &mut *self.mb.get()
         };
         mb
-    }
-
-    fn get_ctx(&self) -> &mut Scope {
-        let c = unsafe {
-            &mut *self.ctx.get()
-        };
-        c
     }
 
     fn get_ss(&self) -> &mut S {

@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
+use libc::passwd;
 use rustyline::history::FileHistory;
 
 use crate::{lexer::{Lexer, Token}, parser::{Stmt::{self, ExprStmt}}, repl::{Repl, ReplControl}, vm::YsVMConfig};
@@ -461,6 +462,7 @@ fn run_repl(debug: bool) {
     #[derive(Debug)]
     struct SourceReader<'a> {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
+        parser: crate::parser::Parser,
     }
     
     unsafe impl<'a> Sync for SourceReader<'a> {}
@@ -488,8 +490,30 @@ fn run_repl(debug: bool) {
         open_braces == closed_braces && open_brakets == closed_brakets && open_parens == closed_parens
 
     }
+
+    impl<'a> SourceReader<'a> {
+        fn new(rl: &'a mut rustyline::Editor<YsHelper, FileHistory>) -> Self {
+            Self {rl, parser: crate::parser::Parser::new(Vec::new())}
+        }
+
+        fn parser(&mut self, tokens: Vec<(Token, usize)>) -> crate::parser::Parser {
+            // manage some parser state
+            let c = self.parser.lambda_counter;
+            let mut parser = crate::parser::Parser::new(tokens);
+            parser.lambda_counter = c;
+            parser
+        }
+
+        fn save_parser_state(&mut self, p: &crate::parser::Parser) {
+            self.parser.lambda_counter = p.lambda_counter;
+        }
+
+    }
     
     impl<'a> ReplControl for SourceReader<'a> {
+
+
+
         fn read_stmts(&mut self, error: Option<String>) -> Vec<Stmt> {
             let mut buffer = String::new(); // current multi-line input
             let prompt_normal = ">>>";
@@ -525,8 +549,8 @@ fn run_repl(debug: bool) {
                             continue;
                         }
                         
-                        let mut p = crate::parser::Parser::new(tokens);
-                        let pr: Result<Vec<Stmt>, String> = p.parse();
+                        let mut p = self.parser(tokens);
+                        let pr = p.parse();
                         if pr.is_err() {
                             eprintln!("{}", pr.unwrap_err());
                             buffer.clear();
@@ -535,8 +559,10 @@ fn run_repl(debug: bool) {
                             let mut stmt = pr.unwrap();
                             if stmt.len() == 1 && matches!(&stmt[0], ExprStmt {..}) {
                                 let s = "print(".to_owned() + buffer.trim() + ")";
-                                stmt = crate::parser::Parser::new(Lexer::new(&s).tokenize().unwrap()).parse().unwrap();
+                                p = self.parser(Lexer::new(&s).tokenize().unwrap());
+                                stmt = p.parse().unwrap();
                             }
+                            self.save_parser_state(&p);
                             buffer.clear();
                             return stmt;
                         }
@@ -559,8 +585,8 @@ fn run_repl(debug: bool) {
         }
     }
 
-    let repl = Box::leak(Box::new(Repl::new(SourceReader {rl})));
-    repl.run();
+    let repl = Box::leak(Box::new(Repl::new(SourceReader::new(rl))));
+    _ = repl.run();
 
 }
 

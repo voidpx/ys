@@ -484,7 +484,7 @@ impl<'a> CaptureAnalyzer<'a> {
 
 use crate::assembler::ByteCodeBuilder;
 use crate::module::{
-    Constant, ExceptionEntry, ExceptionTable, FUNC_EXPORTED, Module, ModuleBuilder,
+    Constant, ExceptionEntry, ExceptionTable, FUNC_EXPORTED, Function, Module, ModuleBuilder,
 };
 use crate::opcodes::OpCode;
 
@@ -645,7 +645,6 @@ impl<'a> CodeGen<'a> {
             .collect();
 
         self.fn_captures = analyses;
-
         
         {
             for (full_name, f) in fns {
@@ -677,11 +676,11 @@ impl<'a> CodeGen<'a> {
             );
         }
 
-        let (_, f) = self.mb
-                .module
-                .load_function(MODULE_INIT)
-                .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
-        println!("func after: {:?}", f);
+        // let (_, f) = self.mb
+        //         .module
+        //         .load_function(MODULE_INIT)
+        //         .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
+        // println!("func at {:#x} {:?}", f as *const Function as usize, f);
 
         Ok(scope)
     }

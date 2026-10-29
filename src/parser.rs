@@ -106,11 +106,12 @@ pub enum Stmt {
 
 // ===== Parser =====
 
+#[derive(Debug)]
 pub struct Parser {
     tokens: Vec<(Token, usize)>,
     pos: usize,
     fn_level: u32,
-    lambda_counter: u32,
+    pub lambda_counter: u32,
 }
 
 pub const LAMBDA_NAME: &str = "__lambda_@";

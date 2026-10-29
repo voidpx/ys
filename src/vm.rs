@@ -1,15 +1,9 @@
 use std::{
-    cell::{RefCell, UnsafeCell},
-    collections::{HashMap, VecDeque},
-    ops::DerefMut,
-    sync::{
-        Arc, Condvar, Mutex, RwLock,
-        atomic::{
-            AtomicU32, AtomicU64,
-            Ordering::{Acquire, Release},
+    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, sync::{
+        Arc, Condvar, Mutex, RwLock, atomic::{
+            AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release},
         },
-    },
-    thread::{self, JoinHandle},
+    }, thread::{self, JoinHandle},
 };
 
 use crate::{
@@ -146,6 +140,7 @@ pub fn set_cur_yr(yr: Option<Arc<YsRoutine>>) {
 pub struct RunQueue {
     q: Mutex<VecDeque<Arc<YsRoutine>>>,
     cond: Condvar,
+    yrs: AtomicU64,
     waiters: AtomicU32,
 }
 
@@ -154,7 +149,9 @@ impl RunQueue {
         RunQueue {
             q: Mutex::new(VecDeque::new()),
             cond: Condvar::new(),
+            yrs: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
+
         }
     }
 
@@ -169,6 +166,7 @@ impl RunQueue {
             });
             if let Some(i) = found {
                 let yr = l.remove(i).unwrap();
+                self.yrs.fetch_sub(1, Relaxed);
                 // println!("thread: {} picked yr: {}", ctid, yr.id);
                 return yr;
             } else if !l.is_empty() {
@@ -186,6 +184,7 @@ impl RunQueue {
         let mut l = self.q.lock().unwrap();
         // println!("enqueueing yr: {}", r.id);
         l.push_back(r);
+        self.yrs.fetch_add(1, Relaxed);
         if self.waiters.load(Acquire) == 0
             && cur_vm().workers.read().unwrap().len()
                 < thread::available_parallelism().unwrap().get()
@@ -194,6 +193,7 @@ impl RunQueue {
             cur_vm().new_worker();
         }
         self.cond.notify_one();
+    
     }
 }
 
@@ -635,15 +635,18 @@ impl YsVM {
 
     fn handle_interactive(self: &Arc<Self>,  yr: &Arc<YsRoutine>, cs: &mut CallStack, stack: &mut Stack, error: Option<YsError>) -> bool {
          if yr.id == 0 && cs.len() == 1 && self.config.interactive.is_some() {
-            // interactive module
-            let frame = cs.frames.last_mut().unwrap();
-            match &mut frame.frame {
-                Frame::YsCallFrame(f) => f.ip = 0,
-                _ => unreachable!()
-            }
             stack.data.clear();
             let im = self.config.interactive.unwrap();
             im.done_eval(error);
+            // resume: reset ip, module & function
+            let frame = cs.frames.last_mut().unwrap();
+            match &mut frame.frame {
+                Frame::YsCallFrame(f) => {
+                    f.ip = 0;
+                    f.func = f.module.get_function(f.func_index).unwrap();
+                },
+                _ => unreachable!()
+            }
             true
          } else {
             false
@@ -693,7 +696,7 @@ impl YsVM {
                         return Err(e);
                     }
                 }
-                if !no_yield && steps >= self.config.sched_quota {
+                if !no_yield && steps >= self.config.sched_quota && self.runq.yrs.load(Relaxed) > 0 {
                     self.runq.enqueue(yr.clone());
                     return Ok(()); // yield to next routine
                 }
