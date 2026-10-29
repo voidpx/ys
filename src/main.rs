@@ -611,11 +611,11 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                         } else {
                             let mut stmt = pr.unwrap();
                             if stmt.len() == 1 && matches!(&stmt[0], ExprStmt { .. }) {
-                                let mut prnt = false;
+                                let mut prnt = true;
                                 match &stmt[0] {
                                     ExprStmt { expr, .. } => {
                                         match expr {
-                                            Expr::Ident(name) if name != "print" => prnt = true,
+                                            Expr::Ident(name) => prnt = name != "print",
                                             _ => {}
                                         }
                                     }

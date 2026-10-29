@@ -267,6 +267,9 @@ impl Parser {
             }
             // Fell through — string alone isn't valid; fall back to error below.
             return Err(format!("Expected 'as' after module path on line {}", self.line()));
+        } else if matches!(self.peek(), Token::Ident(_)) {
+            let name = if let (Token::Ident(n), _) = self.advance() { n } else {unreachable!()};
+            return Ok(Stmt::ImportModule { path: name.clone(), alias: name, line });
         }
 
         // Original named-import syntax: import { names } from module

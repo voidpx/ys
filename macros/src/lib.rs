@@ -25,7 +25,6 @@ pub fn native_module(
             continue;
         };
 
-
         method.attrs.retain(|attr| {
             if !attr.path().is_ident("native") {
                 return true;
