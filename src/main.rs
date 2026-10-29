@@ -1,31 +1,32 @@
-mod lexer;
-mod parser;
+mod assembler;
+mod builtin;
 mod codegen;
 mod compiler;
-mod rt;
-mod error;
-mod heap;
-mod yr;
-mod vm;
-mod assembler;
-mod module;
-mod mloader;
-mod native;
-mod builtin;
 mod disassembler;
-mod opcodes;
-mod utility;
+mod error;
 mod event;
 mod file;
+mod heap;
+mod lexer;
+mod mloader;
+mod module;
+mod native;
+mod opcodes;
+mod parser;
 mod repl;
+mod rt;
+mod utility;
+mod vm;
+mod yr;
 
 use std::fs;
 use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
+use rustyline::history::FileHistory;
 
-use crate::vm::YsVMConfig;
+use crate::{lexer::{Lexer, Token}, parser::{Stmt::{self, ExprStmt}}, repl::{Repl, ReplControl}, vm::YsVMConfig};
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
@@ -153,7 +154,11 @@ fn main() {
                         eprintln!("Error writing bytecode to '{}': {}", dest, e);
                         process::exit(1);
                     }
-                    println!("Successfully assembled to '{}' ({} bytes)", dest, bytecode.len());
+                    println!(
+                        "Successfully assembled to '{}' ({} bytes)",
+                        dest,
+                        bytecode.len()
+                    );
                 }
                 Err(e) => {
                     eprintln!("Assembler Error:\n{}", e);
@@ -220,22 +225,21 @@ fn main() {
 }
 
 fn run_repl(debug: bool) {
-    use rustyline::error::ReadlineError;
-    use rustyline::highlight::Highlighter;
-    use rustyline::validate::{self, ValidationResult, Validator};
-    use rustyline::completion::{Completer, Pair};
-    use rustyline::hint::Hinter;
     use rustyline::Context;
     use rustyline::Helper;
+    use rustyline::completion::{Completer, Pair};
+    use rustyline::error::ReadlineError;
+    use rustyline::highlight::Highlighter;
+    use rustyline::hint::Hinter;
+    use rustyline::validate::{self, ValidationResult, Validator};
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     const KEYWORDS: &[&str] = &[
-        "let", "const", "fn", "if", "else", "match", "for", "return",
-        "break", "continue", "try", "catch", "finally", "throw",
-        "import", "from", "export", "in", "true", "false", "null",
-        "as", "yr", "await"
+        "let", "const", "fn", "if", "else", "match", "for", "return", "break", "continue", "try",
+        "catch", "finally", "throw", "import", "from", "export", "in", "true", "false", "null",
+        "as", "yr", "await",
     ];
 
     struct YsHelper {
@@ -245,27 +249,49 @@ fn run_repl(debug: bool) {
 
     impl Helper for YsHelper {}
     impl Validator for YsHelper {
-        fn validate(&self, _ctx: &mut validate::ValidationContext) -> rustyline::Result<ValidationResult> {
+        fn validate(
+            &self,
+            _ctx: &mut validate::ValidationContext,
+        ) -> rustyline::Result<ValidationResult> {
             Ok(ValidationResult::Valid(None))
         }
     }
     impl Hinter for YsHelper {
         type Hint = String;
-        fn hint(&self, _line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<String> { None }
+        fn hint(&self, _line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<String> {
+            None
+        }
     }
     impl Highlighter for YsHelper {
         fn highlight<'l>(&self, line: &'l str, pos: usize) -> Cow<'l, str> {
             self.highlighter.highlight(line, pos)
         }
-        fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, p: &'p str, d: bool) -> Cow<'b, str> { self.highlighter.highlight_prompt(p, d) }
-        fn highlight_hint<'h>(&self, h: &'h str) -> Cow<'h, str> { self.highlighter.highlight_hint(h) }
-        fn highlight_candidate<'c>(&self, c: &'c str, t: rustyline::CompletionType) -> Cow<'c, str> { self.highlighter.highlight_candidate(c, t) }
-        fn highlight_char(&self, l: &str, p: usize, k: rustyline::highlight::CmdKind) -> bool { self.highlighter.highlight_char(l, p, k) }
+        fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, p: &'p str, d: bool) -> Cow<'b, str> {
+            self.highlighter.highlight_prompt(p, d)
+        }
+        fn highlight_hint<'h>(&self, h: &'h str) -> Cow<'h, str> {
+            self.highlighter.highlight_hint(h)
+        }
+        fn highlight_candidate<'c>(
+            &self,
+            c: &'c str,
+            t: rustyline::CompletionType,
+        ) -> Cow<'c, str> {
+            self.highlighter.highlight_candidate(c, t)
+        }
+        fn highlight_char(&self, l: &str, p: usize, k: rustyline::highlight::CmdKind) -> bool {
+            self.highlighter.highlight_char(l, p, k)
+        }
     }
 
     impl Completer for YsHelper {
         type Candidate = Pair;
-        fn complete(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+        fn complete(
+            &self,
+            line: &str,
+            pos: usize,
+            _ctx: &Context<'_>,
+        ) -> rustyline::Result<(usize, Vec<Pair>)> {
             let up_to_cursor = &line[..pos.min(line.len())];
             let start = up_to_cursor
                 .rfind(|c: char| !c.is_alphanumeric() && c != '_')
@@ -279,17 +305,26 @@ fn run_repl(debug: bool) {
             let mut matches: Vec<Pair> = Vec::new();
             for kw in KEYWORDS {
                 if kw.starts_with(partial) {
-                    matches.push(Pair { display: kw.to_string(), replacement: kw.to_string() });
+                    matches.push(Pair {
+                        display: kw.to_string(),
+                        replacement: kw.to_string(),
+                    });
                 }
             }
             for name in self.declared.borrow().iter() {
                 if name.starts_with(partial) && !matches.iter().any(|p| &p.display == name) {
-                    matches.push(Pair { display: name.clone(), replacement: name.clone() });
+                    matches.push(Pair {
+                        display: name.clone(),
+                        replacement: name.clone(),
+                    });
                 }
             }
             for name in builtin::BUILTIN_FUNCTIONS.keys() {
                 if name.starts_with(partial) && !matches.iter().any(|p| &p.display == *name) {
-                    matches.push(Pair { display: name.to_string().clone(), replacement: name.to_string().clone() });
+                    matches.push(Pair {
+                        display: name.to_string().clone(),
+                        replacement: name.to_string().clone(),
+                    });
                 }
             }
             Ok((start, matches))
@@ -303,7 +338,9 @@ fn run_repl(debug: bool) {
             Cow::Owned(highlight_ys(line))
         }
         fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
-            &'s self, prompt: &'p str, _default: bool,
+            &'s self,
+            prompt: &'p str,
+            _default: bool,
         ) -> Cow<'b, str> {
             Cow::Borrowed(prompt)
         }
@@ -311,11 +348,18 @@ fn run_repl(debug: bool) {
             Cow::Borrowed(hint)
         }
         fn highlight_candidate<'c>(
-            &self, candidate: &'c str, _completion: rustyline::CompletionType,
+            &self,
+            candidate: &'c str,
+            _completion: rustyline::CompletionType,
         ) -> Cow<'c, str> {
             Cow::Borrowed(candidate)
         }
-        fn highlight_char(&self, _line: &str, _pos: usize, _kind: rustyline::highlight::CmdKind) -> bool {
+        fn highlight_char(
+            &self,
+            _line: &str,
+            _pos: usize,
+            _kind: rustyline::highlight::CmdKind,
+        ) -> bool {
             true
         }
     }
@@ -342,7 +386,10 @@ fn run_repl(debug: bool) {
                         i += 1;
                     }
                 }
-                if i < chars.len() { result.push('"'); i += 1; }
+                if i < chars.len() {
+                    result.push('"');
+                    i += 1;
+                }
                 result.push_str("\x1b[0m");
                 continue;
             }
@@ -359,7 +406,13 @@ fn run_repl(debug: bool) {
             // Numbers
             if c.is_ascii_digit() {
                 result.push_str("\x1b[36m"); // cyan
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == 'x' || chars[i] == 'X' || chars[i].is_ascii_hexdigit()) {
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit()
+                        || chars[i] == '.'
+                        || chars[i] == 'x'
+                        || chars[i] == 'X'
+                        || chars[i].is_ascii_hexdigit())
+                {
                     result.push(chars[i]);
                     i += 1;
                 }
@@ -395,108 +448,120 @@ fn run_repl(debug: bool) {
         declared: declared.clone(),
     };
 
-    let mut rl = rustyline::Editor::<YsHelper, rustyline::history::DefaultHistory>::new().unwrap();
+    let rl = rustyline::Editor::<YsHelper, rustyline::history::DefaultHistory>::new().unwrap();
+    let rl = Box::leak(Box::new(rl));
     rl.set_helper(Some(helper));
     let _ = rl.load_history(".ys_history");
 
     println!("Y scripting language, Ctrl+D to exit.");
     println!();
 
-    let mut source = String::new(); // persistent declarations
-    let mut buffer = String::new(); // current multi-line input
-    let mut prompt = ">>> ";
+    // let mut source = String::new(); // persistent declarations
+    
+    #[derive(Debug)]
+    struct SourceReader<'a> {
+        rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
+    }
+    
+    unsafe impl<'a> Sync for SourceReader<'a> {}
+    unsafe impl<'a> Send for SourceReader<'a> {}
 
-    loop {
-        match rl.readline(prompt) {
-            Ok(line) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() && buffer.is_empty() { continue; }
-                if buffer.is_empty() && (trimmed == "exit" || trimmed == "quit") { break; }
-                
-                if !buffer.is_empty() || !trimmed.is_empty() {
-                    buffer.push_str(&line);
-                    buffer.push('\n');
-                }
-                
-                rl.add_history_entry(&line).ok();
-                // Count open braces to decide if we need more input.
-                let open: usize = buffer.chars().filter(|&c| c == '{').count();
-                let close: usize = buffer.chars().filter(|&c| c == '}').count();
-                if open > close {
-                    prompt = "... ";
-                    continue;
-                }
+    fn stmt_completed(tokens: &[(Token, usize)]) -> bool {
+        let mut open_braces: u32 = 0;
+        let mut closed_braces: u32 = 0;
+        let mut open_brakets: u32 = 0;
+        let mut closed_brakets: u32 = 0;
+        let mut open_parens: u32 = 0;
+        let mut closed_parens: u32 = 0;
+        
+        for t in tokens {
+            match &t.0 {
+                Token::LBrace => open_braces += 1,
+                Token::RBrace => closed_braces += 1,
+                Token::LBracket => open_brakets += 1,
+                Token::RBracket => closed_brakets += 1,
+                Token::LParen => open_parens += 1,
+                Token::RParen => closed_parens += 1,
+                _ => {}
+            }
+        }
+        open_braces == closed_braces && open_brakets == closed_brakets && open_parens == closed_parens
 
-                // Got complete input.
-                prompt = ">>> ";
-                let input = buffer.trim().to_string();
-                buffer.clear();
+    }
+    
+    impl<'a> ReplControl for SourceReader<'a> {
+        fn read_stmts(&mut self, error: Option<String>) -> Vec<Stmt> {
+            let mut buffer = String::new(); // current multi-line input
+            let prompt_normal = ">>>";
+            let prompt_more = "...";
+            let mut prompt = prompt_normal;
+            if let Some(err) = error {
+                eprintln!("{}", err);
+            }
+            loop {
+                match self.rl.readline(prompt) {
+                    Ok(line) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() && buffer.is_empty() {
+                            continue;
+                        }
 
-                // Classify the input.
-                let is_decl = input.starts_with("let ")
-                    || input.starts_with("const ") || input.starts_with("fn ")
-                    || input.starts_with("import ")
-                    || input.starts_with("export ");
+                        if !buffer.is_empty() || !trimmed.is_empty() {
+                            buffer.push_str(&line);
+                            buffer.push('\n');
+                        }
 
-                // Detect if the input contains a top-level assignment `=` (not ==, !=, <=, etc.)
-                let is_assign = has_assign(&input);
+                        self.rl.add_history_entry(&line).ok();
 
-                let is_stmt = is_decl
-                    || is_assign
-                    || input.starts_with("if ") || input.starts_with("for ")
-                    || input.starts_with("return ") || input.starts_with("try ")
-                    || input.starts_with("throw ") || input.starts_with("await ")
-                    || input.ends_with(';')
-                    || input.ends_with('}');
-                // Bare function calls like `foo(args)` and `print(...)` are
-                // compiled as statements — the function itself produces output.
-                // Other expressions are wrapped in `print()` to show their value.
-                let is_bare_call = input.ends_with(')')
-                    && !is_decl
-                    && !is_assign
-                    && !input.starts_with("if ") && !input.starts_with("for ")
-                    && !input.starts_with("return ") && !input.starts_with("try ")
-                    && !input.starts_with("throw ") && !input.ends_with(';')
-                    && !input.ends_with('}');
-                let is_print_call = input.starts_with("print(") && input.ends_with(')');
-
-                let compilable = if is_stmt || is_print_call || is_bare_call {
-                    if input.ends_with(';') || input.ends_with('}') {
-                        format!("{}{}\n", source, input)
-                    } else {
-                        format!("{}{};\n", source, input)
+                        let mut lexer = Lexer::new(&buffer);
+                        let tok = lexer.tokenize();
+                        if tok.is_err() {
+                            prompt = prompt_more;
+                            continue;
+                        }
+                        let tokens = tok.unwrap();
+                        if !stmt_completed(&tokens) {
+                            prompt = prompt_more;
+                            continue;
+                        }
+                        
+                        let mut p = crate::parser::Parser::new(tokens);
+                        let pr: Result<Vec<Stmt>, String> = p.parse();
+                        if pr.is_err() {
+                            eprintln!("{}", pr.unwrap_err());
+                            buffer.clear();
+                            continue;
+                        } else {
+                            let mut stmt = pr.unwrap();
+                            if stmt.len() == 1 && matches!(&stmt[0], ExprStmt {..}) {
+                                let s = "print(".to_owned() + buffer.trim() + ")";
+                                stmt = crate::parser::Parser::new(Lexer::new(&s).tokenize().unwrap()).parse().unwrap();
+                            }
+                            buffer.clear();
+                            return stmt;
+                        }
                     }
-                } else {
-                    format!("{}print({});\n", source, input)
+                    Err(ReadlineError::Interrupted) => {
+                        buffer.clear();
+                        prompt = ">>> ";
+                        continue;
+                    }
+                    Err(ReadlineError::Eof) => {break;}
+                    Err(e) => {
+                        eprintln!("read error: {}", e);
+                        break;
+                    }
                 };
 
-                match compiler::compile("<stdin>", &compilable) {
-                    Ok(bytecode) => {
-                        // Persist declarations and assignments so they're
-                        // available to subsequent REPL commands.
-                        if is_decl || is_assign {
-                            source.push_str(&input);
-                            source.push('\n');
-                            if is_decl {
-                                extract_names(&input, &mut declared.borrow_mut());
-                            }
-                        }
-                        let vm = vm::YsVM::new(YsVMConfig::new(debug));
-                        vm.run_bc(&bytecode);
-                    }
-                    Err(e) => eprintln!("Error: {}", e),
-                }
             }
-            Err(ReadlineError::Interrupted) => {
-                buffer.clear();
-                prompt = ">>> ";
-                continue;
-            }
-            Err(ReadlineError::Eof) => break,
-            Err(e) => { eprintln!("read error: {}", e); break; }
+            self.rl.save_history(".ys_history").unwrap();
+            process::exit(0);
         }
     }
-    let _ = rl.save_history(".ys_history");
+
+    let repl = Box::leak(Box::new(Repl::new(SourceReader {rl})));
+    repl.run();
+
 }
 
 /// Check if input contains an assignment: bare `=` or compound `+=`, `-=`, etc.
@@ -509,28 +574,45 @@ fn has_assign(input: &str) -> bool {
         if chars[i] == '"' {
             i += 1;
             while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' { i += 1; }
+                if chars[i] == '\\' {
+                    i += 1;
+                }
                 i += 1;
             }
-            if i < chars.len() { i += 1; } // skip closing "
+            if i < chars.len() {
+                i += 1;
+            } // skip closing "
             continue;
         }
         if chars[i] == '\'' {
             i += 1;
             while i < chars.len() && chars[i] != '\'' {
-                if chars[i] == '\\' { i += 1; }
+                if chars[i] == '\\' {
+                    i += 1;
+                }
                 i += 1;
             }
-            if i < chars.len() { i += 1; }
+            if i < chars.len() {
+                i += 1;
+            }
             continue;
         }
         if chars[i] == '=' {
             // Check preceding char — if it's one of !<>=+-*/&|^%, it's compound assignment
             if i > 0 {
                 let prev = chars[i - 1];
-                if prev == '!' || prev == '<' || prev == '>' || prev == '='
-                    || prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '%'
-                    || prev == '&' || prev == '|' || prev == '^'
+                if prev == '!'
+                    || prev == '<'
+                    || prev == '>'
+                    || prev == '='
+                    || prev == '+'
+                    || prev == '-'
+                    || prev == '*'
+                    || prev == '/'
+                    || prev == '%'
+                    || prev == '&'
+                    || prev == '|'
+                    || prev == '^'
                 {
                     return true; // compound assignment: +=, -=, *=, etc.
                 }
@@ -593,4 +675,3 @@ fn extract_names(input: &str, names: &mut Vec<String>) {
         }
     }
 }
-

@@ -27,6 +27,10 @@ use crate::{
     },
 };
 
+pub trait InteractiveModule: Send + Sync + std::fmt::Debug {
+    fn done_eval(&self, error: Option<YsError>);
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedModule {
     pub module: &'static Module,
@@ -91,7 +95,6 @@ impl YsThread {
 
 #[derive(Debug)]
 pub struct YsVM {
-    pub _lock: Mutex<()>,
     pub heap: Heap,
 
     pub workers: RwLock<HashMap<u64, Arc<Mutex<YsThread>>>>,
@@ -204,6 +207,7 @@ pub struct YsVMConfig {
     pub debug: bool,
     pub sched_quota: u32,
     pub enable_gc: bool,
+    pub interactive: Option<&'static dyn InteractiveModule>,
 }
 
 impl YsVMConfig {
@@ -212,6 +216,7 @@ impl YsVMConfig {
             debug,
             sched_quota: 50,
             enable_gc: false,
+            interactive: None
         }
     }
 }
@@ -226,14 +231,12 @@ enum StepResult {
 impl YsVM {
     pub fn new(config: YsVMConfig) -> Arc<YsVM> {
         let vm = Arc::new(YsVM {
-            _lock: Mutex::new(()),
             heap: Heap::new(),
             modules: RwLock::new(ModuleList::new()),
             mloaders: UnsafeCell::new(Vec::new()),
             workers: RwLock::new(HashMap::new()),
             runq: RunQueue::new(),
             ys_routines: Monitored::new(HashMap::new()),
-            // yr_exit_monitor: Condvar::new(),
             next_yr_id: AtomicU64::new(0),
             config,
         });
@@ -475,6 +478,16 @@ impl YsVM {
         self.return_value(m.2)
     }
 
+    pub fn run_module(self: Arc<Self>, module: &'static Module) -> u8 {
+        self.init();
+        let r = self.init_add_module(module, None);
+        if r.is_err() {
+            println!("Error running module: {}: {}", module.name.as_str(), r.unwrap_err().message.unwrap_or_else(||"".to_string()));
+            return 1;
+        }
+        0
+    }
+
     fn return_value(&self, ret: Option<Value>) -> u8 {
         if let Some(v) = ret {
             if v.is_int() {
@@ -620,6 +633,23 @@ impl YsVM {
         ret
     }
 
+    fn handle_interactive(self: &Arc<Self>,  yr: &Arc<YsRoutine>, cs: &mut CallStack, stack: &mut Stack, error: Option<YsError>) -> bool {
+         if yr.id == 0 && cs.len() == 1 && self.config.interactive.is_some() {
+            // interactive module
+            let frame = cs.frames.last_mut().unwrap();
+            match &mut frame.frame {
+                Frame::YsCallFrame(f) => f.ip = 0,
+                _ => unreachable!()
+            }
+            stack.data.clear();
+            let im = self.config.interactive.unwrap();
+            im.done_eval(error);
+            true
+         } else {
+            false
+         }
+    }
+
     // advances the ys routine until either it returns/yields or it's time to reschedule
     pub fn run_yroutine0(
         self: &Arc<Self>,
@@ -639,6 +669,9 @@ impl YsVM {
                 if let Ok(b) = ret {
                     match b {
                         StepResult::Return => {
+                            if self.handle_interactive(&yr, &mut r.call_stack, &mut r.stack, None) {
+                                continue;
+                            }
                             self.pop_frame(&mut r.call_stack);
                             if r.call_stack.frames.is_empty() {
                                 self.exit_yroutine(&yr, r, None);
@@ -653,6 +686,9 @@ impl YsVM {
                     }
                 } else if let Err(e) = ret {
                     if !self.handle_exception(&mut r.call_stack, &mut r.stack, e.clone()) {
+                        if self.handle_interactive(&yr, &mut r.call_stack, &mut r.stack, Some(e.clone())) {
+                            continue;
+                        }
                         self.exit_yroutine(&yr, r, Some(e.clone()));
                         return Err(e);
                     }
@@ -830,10 +866,11 @@ impl YsVM {
 
         if self.config.debug {
             println!(
-                "[VM DEBUG] Fn={} IP={:<4} Op={:?}",
+                "[VM DEBUG] Fn={} IP={:<4} Op={:?}, code: {}",
                 func.name,
                 frame.ip - 1,
-                opcode
+                opcode,
+                opcode_byte
             );
         }
 

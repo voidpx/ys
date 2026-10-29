@@ -8,12 +8,14 @@ enum VarRef {
     Upvalue(usize),
 }
 
+#[derive(Debug, Clone)]
 struct VarInfo {
     slot: usize,
     is_const: bool,
 }
 
-struct Scope {  
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
     vars: Vec<HashMap<String, VarInfo>>,
     next_slot: usize,
     loop_stack: Vec<(String, String)>,
@@ -23,13 +25,24 @@ struct Scope {
 
 impl Scope {
     fn new() -> Self {
-        Scope {vars: vec![HashMap::new()], next_slot: 0, loop_stack: Vec::new(), captures: Vec::new() }
+        Scope {
+            vars: vec![HashMap::new()],
+            next_slot: 0,
+            loop_stack: Vec::new(),
+            captures: Vec::new(),
+        }
     }
 
     fn with_params(params: &[String]) -> Self {
         let mut map = HashMap::new();
         for (i, p) in params.iter().enumerate() {
-            map.insert(p.clone(), VarInfo { slot: i, is_const: false});
+            map.insert(
+                p.clone(),
+                VarInfo {
+                    slot: i,
+                    is_const: false,
+                },
+            );
         }
         Scope {
             vars: vec![map],
@@ -39,16 +52,26 @@ impl Scope {
         }
     }
 
-    fn push(&mut self) { self.vars.push(HashMap::new()); }
-    fn pop(&mut self) { self.vars.pop(); }
+    fn push(&mut self) {
+        self.vars.push(HashMap::new());
+    }
+    fn pop(&mut self) {
+        self.vars.pop();
+    }
 
     fn declare(&mut self, name: &str, is_const: bool) -> Result<usize, String> {
         if self.vars.last().unwrap().contains_key(name) {
-            return Err(format!("Variable '{}' already declared in this scope", name));
+            return Err(format!(
+                "Variable '{}' already declared in this scope",
+                name
+            ));
         }
         let slot = self.next_slot;
         self.next_slot += 1;
-        self.vars.last_mut().unwrap().insert(name.to_string(), VarInfo { slot, is_const });
+        self.vars
+            .last_mut()
+            .unwrap()
+            .insert(name.to_string(), VarInfo { slot, is_const });
         Ok(slot)
     }
 
@@ -88,21 +111,20 @@ impl Scope {
 /// Result of analysing one function's free variables and nested captures.
 #[derive(Debug, Clone)]
 struct FnCaptures {
-    captures: Vec<String>,                  // ordered upvalue slots
+    captures: Vec<String>, // ordered upvalue slots
 }
 
 /// Check whether `name` is declared in any active scope (innermost first).
 fn is_declared(scopes: &[ScopeSet], name: &str) -> bool {
-scopes.iter().rev().any(|s| s.contains(name))
+    scopes.iter().rev().any(|s| s.contains(name))
 }
 
 /// Record `name` as a captured free variable (unless it's a builtin or already recorded).
 fn record_capture(captures: &mut Vec<String>, name: &str) {
-if !crate::builtin::BUILTIN_FUNCTIONS.contains_key(name)
-    && !captures.iter().any(|c| c == name)
-{
-    captures.push(name.to_string());
-}
+    if !crate::builtin::BUILTIN_FUNCTIONS.contains_key(name) && !captures.iter().any(|c| c == name)
+    {
+        captures.push(name.to_string());
+    }
 }
 /// Scope-aware capture analysis.
 ///
@@ -122,18 +144,29 @@ struct FuncRef<'a> {
 }
 struct CaptureAnalyzer<'a> {
     program: &'a [Stmt],
-    captures: HashMap<String, FuncRef<'a>>
+    captures: HashMap<String, FuncRef<'a>>,
 }
 
 impl<'a> CaptureAnalyzer<'a> {
-
-    fn analyze_stmts(&mut self, fn_name: &String, stmts: &'a [Stmt], scopes: &mut Vec<ScopeSet>, captures: &mut Vec<String>) {
+    fn analyze_stmts(
+        &mut self,
+        fn_name: &String,
+        stmts: &'a [Stmt],
+        scopes: &mut Vec<ScopeSet>,
+        captures: &mut Vec<String>,
+    ) {
         for stmt in stmts {
             self.analyze_stmt(fn_name, stmt, scopes, captures);
         }
     }
 
-    fn analyze_stmt(&mut self, fn_name: &String, stmt: &'a Stmt, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<String>) {
+    fn analyze_stmt(
+        &mut self,
+        fn_name: &String,
+        stmt: &'a Stmt,
+        scopes: &mut Vec<ScopeSet>,
+        captures: &mut Vec<String>,
+    ) {
         match stmt {
             Stmt::Let { name, value, .. } | Stmt::Const { name, value, .. } => {
                 // The initializer is evaluated before the binding exists.
@@ -150,12 +183,23 @@ impl<'a> CaptureAnalyzer<'a> {
                 self.analyze_expr(fn_name, object, scopes, captures);
                 self.analyze_expr(fn_name, value, scopes, captures);
             }
-            Stmt::IndexAssign { object, index, value, .. } => {
+            Stmt::IndexAssign {
+                object,
+                index,
+                value,
+                ..
+            } => {
                 self.analyze_expr(fn_name, object, scopes, captures);
                 self.analyze_expr(fn_name, index, scopes, captures);
                 self.analyze_expr(fn_name, value, scopes, captures);
             }
-            Stmt::If { condition, then_block, else_if_blocks, else_block, .. } => {
+            Stmt::If {
+                condition,
+                then_block,
+                else_if_blocks,
+                else_block,
+                ..
+            } => {
                 self.analyze_expr(fn_name, condition, scopes, captures);
                 scopes.push(ScopeSet::new());
                 self.analyze_stmts(fn_name, then_block, scopes, captures);
@@ -172,22 +216,43 @@ impl<'a> CaptureAnalyzer<'a> {
                     scopes.pop();
                 }
             }
-            Stmt::For { var, var2, iterable, body, .. } => {
+            Stmt::For {
+                var,
+                var2,
+                iterable,
+                body,
+                ..
+            } => {
                 // The iterable is evaluated before the loop bindings exist.
                 self.analyze_expr(fn_name, iterable, scopes, captures);
                 scopes.push(ScopeSet::new());
-                if !var.is_empty() { scopes.last_mut().unwrap().insert(var.clone()); }
-                if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
+                if !var.is_empty() {
+                    scopes.last_mut().unwrap().insert(var.clone());
+                }
+                if let Some(v2) = var2 {
+                    scopes.last_mut().unwrap().insert(v2.clone());
+                }
                 self.analyze_stmts(fn_name, body, scopes, captures);
                 scopes.pop();
             }
             Stmt::Return { value, .. } => {
-                if let Some(e) = value { self.analyze_expr(fn_name, e, scopes, captures); }
+                if let Some(e) = value {
+                    self.analyze_expr(fn_name, e, scopes, captures);
+                }
             }
             Stmt::ExprStmt { expr, .. } => self.analyze_expr(fn_name, expr, scopes, captures),
-            Stmt::FnDecl { name, params, body, .. } | Stmt::Export { name, params, body, .. } => {
+            Stmt::FnDecl {
+                name, params, body, ..
+            }
+            | Stmt::Export {
+                name, params, body, ..
+            } => {
                 scopes.last_mut().unwrap().insert(name.clone());
-                let child_name = if fn_name.is_empty() { name.to_owned() } else { fn_name.to_owned() + SYMBOL_DELIMITER + name };
+                let child_name = if fn_name.is_empty() {
+                    name.to_owned()
+                } else {
+                    fn_name.to_owned() + SYMBOL_DELIMITER + name
+                };
                 let child = self.analyze_fn(&child_name, params, body);
                 for cap in &child.captures {
                     if !is_declared(scopes, cap) {
@@ -195,16 +260,33 @@ impl<'a> CaptureAnalyzer<'a> {
                     }
                 }
                 let export = matches!(stmt, Stmt::Export { .. });
-                self.captures.insert(child_name, FuncRef { name, export, params, body, caps: child });
-
+                self.captures.insert(
+                    child_name,
+                    FuncRef {
+                        name,
+                        export,
+                        params,
+                        body,
+                        caps: child,
+                    },
+                );
             }
             Stmt::Import { names, .. } => {
-                for n in names { scopes.last_mut().unwrap().insert(n.clone()); }
+                for n in names {
+                    scopes.last_mut().unwrap().insert(n.clone());
+                }
             }
             Stmt::ImportModule { alias, .. } => {
-                if !alias.is_empty() { scopes.last_mut().unwrap().insert(alias.clone()); }
+                if !alias.is_empty() {
+                    scopes.last_mut().unwrap().insert(alias.clone());
+                }
             }
-            Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            Stmt::Try {
+                try_block,
+                catch_block,
+                finally_block,
+                ..
+            } => {
                 scopes.push(ScopeSet::new());
                 self.analyze_stmts(fn_name, try_block, scopes, captures);
                 scopes.pop();
@@ -231,7 +313,9 @@ impl<'a> CaptureAnalyzer<'a> {
                             MatchPattern::Binding(name) => {
                                 scopes.last_mut().unwrap().insert(name.clone());
                             }
-                            MatchPattern::Literal(expr) => self.analyze_expr(fn_name, expr, scopes, captures),
+                            MatchPattern::Literal(expr) => {
+                                self.analyze_expr(fn_name, expr, scopes, captures)
+                            }
                             MatchPattern::Range { start, end, .. } => {
                                 self.analyze_expr(fn_name, start, scopes, captures);
                                 self.analyze_expr(fn_name, end, scopes, captures);
@@ -250,7 +334,13 @@ impl<'a> CaptureAnalyzer<'a> {
         }
     }
 
-    fn analyze_expr(&mut self, fn_name: &String, expr: &'a Expr, scopes: &mut Vec<ScopeSet>, captures: &mut Vec<String>) {
+    fn analyze_expr(
+        &mut self,
+        fn_name: &String,
+        expr: &'a Expr,
+        scopes: &mut Vec<ScopeSet>,
+        captures: &mut Vec<String>,
+    ) {
         match expr {
             Expr::Ident(name) => {
                 if !is_declared(scopes, name) {
@@ -265,20 +355,32 @@ impl<'a> CaptureAnalyzer<'a> {
             // Expr::Await(expr) => self.analyze_expr(expr, scopes, captures),
             Expr::Call { callee, args } | Expr::Yr { callee, args } => {
                 self.analyze_expr(fn_name, callee, scopes, captures);
-                for a in args { self.analyze_expr(fn_name, a, scopes, captures); }
+                for a in args {
+                    self.analyze_expr(fn_name, a, scopes, captures);
+                }
             }
             Expr::ObjectLit(fields) => {
-                for (_, v) in fields { self.analyze_expr(fn_name, v, scopes, captures); }
+                for (_, v) in fields {
+                    self.analyze_expr(fn_name, v, scopes, captures);
+                }
             }
             Expr::ArrayLit(elems) => {
-                for e in elems { self.analyze_expr(fn_name, e, scopes, captures); }
+                for e in elems {
+                    self.analyze_expr(fn_name, e, scopes, captures);
+                }
             }
-            Expr::FieldAccess { object, .. } => self.analyze_expr(fn_name, object, scopes, captures),
+            Expr::FieldAccess { object, .. } => {
+                self.analyze_expr(fn_name, object, scopes, captures)
+            }
             Expr::IndexAccess { object, index } => {
                 self.analyze_expr(fn_name, object, scopes, captures);
                 self.analyze_expr(fn_name, index, scopes, captures);
             }
-            Expr::Ternary { condition, then_branch, else_branch } => {
+            Expr::Ternary {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
                 self.analyze_expr(fn_name, condition, scopes, captures);
                 self.analyze_expr(fn_name, then_branch, scopes, captures);
                 self.analyze_expr(fn_name, else_branch, scopes, captures);
@@ -287,46 +389,84 @@ impl<'a> CaptureAnalyzer<'a> {
                 self.analyze_expr(fn_name, start, scopes, captures);
                 self.analyze_expr(fn_name, end, scopes, captures);
             }
-            Expr::ListComp { expr: inner, var, var2, iterable, condition, .. } => {
+            Expr::ListComp {
+                expr: inner,
+                var,
+                var2,
+                iterable,
+                condition,
+                ..
+            } => {
                 self.analyze_expr(fn_name, iterable, scopes, captures);
-                if let Some(cond) = condition { self.analyze_expr(fn_name, cond, scopes, captures); }
+                if let Some(cond) = condition {
+                    self.analyze_expr(fn_name, cond, scopes, captures);
+                }
                 scopes.push(ScopeSet::new());
                 scopes.last_mut().unwrap().insert(var.clone());
-                if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
+                if let Some(v2) = var2 {
+                    scopes.last_mut().unwrap().insert(v2.clone());
+                }
                 self.analyze_expr(fn_name, inner, scopes, captures);
                 scopes.pop();
             }
-            Expr::ObjectComp { key, value, var, var2, iterable, condition } => {
+            Expr::ObjectComp {
+                key,
+                value,
+                var,
+                var2,
+                iterable,
+                condition,
+            } => {
                 self.analyze_expr(fn_name, iterable, scopes, captures);
-                if let Some(cond) = condition { self.analyze_expr(fn_name, cond, scopes, captures); }
+                if let Some(cond) = condition {
+                    self.analyze_expr(fn_name, cond, scopes, captures);
+                }
                 scopes.push(ScopeSet::new());
                 scopes.last_mut().unwrap().insert(var.clone());
-                if let Some(v2) = var2 { scopes.last_mut().unwrap().insert(v2.clone()); }
+                if let Some(v2) = var2 {
+                    scopes.last_mut().unwrap().insert(v2.clone());
+                }
                 self.analyze_expr(fn_name, key, scopes, captures);
                 self.analyze_expr(fn_name, value, scopes, captures);
                 scopes.pop();
             }
-            Expr::Lambda { name, params, body} => {
-                let full_name = if fn_name.is_empty() { name.to_owned() } else {fn_name.to_owned() + SYMBOL_DELIMITER + name};
+            Expr::Lambda { name, params, body } => {
+                let full_name = if fn_name.is_empty() {
+                    name.to_owned()
+                } else {
+                    fn_name.to_owned() + SYMBOL_DELIMITER + name
+                };
                 let child = self.analyze_fn(&full_name, params, body);
                 for cap in &child.captures {
                     if !is_declared(scopes, cap) {
                         record_capture(captures, cap);
                     }
                 }
-                self.captures.insert(full_name, FuncRef { name, export: false, params, body, caps: child });
+                self.captures.insert(
+                    full_name,
+                    FuncRef {
+                        name,
+                        export: false,
+                        params,
+                        body,
+                        caps: child,
+                    },
+                );
             }
             Expr::Await { awaitable } => {
                 self.analyze_expr(fn_name, awaitable, scopes, captures);
             }
             _ => {}
-            
         }
     }
 
     /// Compute the ordered capture list for a function body.
-    fn analyze_fn(&mut self, full_name: &String, params: &'a [String], 
-        body: &'a [Stmt]) -> FnCaptures {
+    fn analyze_fn(
+        &mut self,
+        full_name: &String,
+        params: &'a [String],
+        body: &'a [Stmt],
+    ) -> FnCaptures {
         let mut scopes: Vec<ScopeSet> = vec![params.iter().cloned().collect()];
         let mut captures: Vec<String> = Vec::new();
         self.analyze_stmts(&full_name, body, &mut scopes, &mut captures);
@@ -342,8 +482,10 @@ impl<'a> CaptureAnalyzer<'a> {
     }
 }
 
-use crate::assembler::{ByteCodeBuilder};
-use crate::module::{Constant, ExceptionEntry, ExceptionTable, FUNC_EXPORTED, ModuleBuilder};
+use crate::assembler::ByteCodeBuilder;
+use crate::module::{
+    Constant, ExceptionEntry, ExceptionTable, FUNC_EXPORTED, Module, ModuleBuilder,
+};
 use crate::opcodes::OpCode;
 
 const MODULE_INIT: &str = "__init__@0";
@@ -367,7 +509,6 @@ pub struct CodeGen<'a> {
     exn_entries: Vec<ExceptionEntry>,
     /// Current try-nesting depth inside the current function.
     try_depth: u32,
-
 }
 
 impl<'a> CodeGen<'a> {
@@ -461,7 +602,9 @@ impl<'a> CodeGen<'a> {
 
     fn resolve_patches(&mut self) -> Result<(), String> {
         for (pos, label) in std::mem::take(&mut self.patches) {
-            let offset = *self.labels.get(&label)
+            let offset = *self
+                .labels
+                .get(&label)
                 .ok_or_else(|| format!("Undefined label '{}'", label))?;
             self.bc.code[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
         }
@@ -477,41 +620,134 @@ impl<'a> CodeGen<'a> {
         self.label_counter = 0;
     }
 
-    pub fn generate(&mut self, program: &[Stmt]) -> Result<(), String> {
-        let mut ca = CaptureAnalyzer {program, captures: HashMap::new() };
+    pub fn extend_module(
+        &mut self,
+        stmts: &[Stmt],
+        mut scope: Scope,
+    ) -> Result<Scope, String> {
+
+        let mut ca = CaptureAnalyzer {
+            program: stmts,
+            captures: HashMap::new(),
+        };
+        let fns = ca.analyze_functions();
+        let analyses: HashMap<String, FnCaptures> = fns
+            .iter()
+            .map(|(full_name, f)| {
+                let i = self
+                    .mb
+                    .get_or_add_function(full_name.as_str(), f.caps.captures.len() as u32);
+                if f.export {
+                    self.mb.set_function_flags(i, FUNC_EXPORTED);
+                }
+                (full_name.clone(), f.caps.clone())
+            })
+            .collect();
+
+        self.fn_captures = analyses;
+
+        
+        {
+            for (full_name, f) in fns {
+                let idx = self.mb.func_name_to_idx.get(full_name).unwrap();
+                self.compile_fn_def(full_name, *idx, f.params, f.body, &f.caps)?;
+            }
+    
+            let (idx, f) = self.mb
+                .module
+                .load_function(MODULE_INIT)
+                .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
+    
+            // println!("func before: {:?}", f);
+
+            self.reset_for_function();
+            self.gen_stmts(stmts, &mut scope)?;
+            self.emit_implicit_return();
+
+            self.resolve_patches()?;
+
+            let exn_table = ExceptionTable {
+                entries: std::mem::take(&mut self.exn_entries),
+            };
+            self.mb.finish_function_with_lines(
+                idx,
+                std::mem::take(&mut self.bc.code),
+                exn_table,
+                std::mem::take(&mut self.bc.line_entries),
+            );
+        }
+
+        let (_, f) = self.mb
+                .module
+                .load_function(MODULE_INIT)
+                .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
+        println!("func after: {:?}", f);
+
+        Ok(scope)
+    }
+
+    pub fn generate(&mut self, program: &[Stmt]) -> Result<Scope, String> {
+        let mut ca = CaptureAnalyzer {
+            program,
+            captures: HashMap::new(),
+        };
         let fns = ca.analyze_functions();
 
-        let analyses: HashMap<String, FnCaptures> = fns.iter().map(|(full_name, f)|{
-            let i = self.mb.get_or_add_function(full_name.as_str(), f.caps.captures.len() as u32);
-            if f.export {
-                self.mb.set_function_flags(i, FUNC_EXPORTED);
-            }
-            (full_name.clone(), f.caps.clone())
-        }).collect();
-        
+        let analyses: HashMap<String, FnCaptures> = fns
+            .iter()
+            .map(|(full_name, f)| {
+                let i = self
+                    .mb
+                    .get_or_add_function(full_name.as_str(), f.caps.captures.len() as u32);
+                if f.export {
+                    self.mb.set_function_flags(i, FUNC_EXPORTED);
+                }
+                (full_name.clone(), f.caps.clone())
+            })
+            .collect();
+
         self.fn_captures = analyses;
-        
-        
+
         // Compile each user function
         for (full_name, f) in fns {
             let idx = self.mb.func_name_to_idx.get(full_name).unwrap();
             self.compile_fn_def(full_name, *idx, f.params, f.body, &f.caps)?;
         }
-        
+
         // Compile the module-level code into `__init__@0`.
         let init_idx = self.mb.add_function(MODULE_INIT, 0);
-        self.compile_fn_def("", init_idx, &[], program, &FnCaptures { captures: Vec::new() })?;
+        let s = self.compile_fn_def(
+            "",
+            init_idx,
+            &[],
+            program,
+            &FnCaptures {
+                captures: Vec::new(),
+            },
+        )?;
 
-        Ok(())
+        Ok(s)
     }
 
     fn compile_fn_def(
-        &mut self, scoped_name: &str, idx: usize, params: &[String], body: &[Stmt], a: &FnCaptures
-    ) -> Result<(), String> {
+        &mut self,
+        scoped_name: &str,
+        idx: usize,
+        params: &[String],
+        body: &[Stmt],
+        a: &FnCaptures,
+    ) -> Result<Scope, String> {
         // Set the scope path from the fully-qualified name so that nested
         // functions compile with the right `$`-joined chain.
         let saved_path = self.scope_path.clone();
-        self.scope_path = if scoped_name.is_empty() { Vec::new() } else { scoped_name.split(SYMBOL_DELIMITER).map(|s| s.to_string()).collect() };
+        self.scope_path = if scoped_name.is_empty() {
+            Vec::new()
+        } else {
+            scoped_name
+                .split(SYMBOL_DELIMITER)
+                .map(|s| s.to_string())
+                .collect()
+        };
 
         self.reset_for_function();
 
@@ -522,7 +758,9 @@ impl<'a> CodeGen<'a> {
 
         self.resolve_patches()?;
 
-        let exn_table = ExceptionTable { entries: std::mem::take(&mut self.exn_entries) };
+        let exn_table = ExceptionTable {
+            entries: std::mem::take(&mut self.exn_entries),
+        };
         self.mb.finish_function_with_lines(
             idx,
             std::mem::take(&mut self.bc.code),
@@ -532,7 +770,7 @@ impl<'a> CodeGen<'a> {
 
         // Restore scope path
         self.scope_path = saved_path;
-        Ok(())
+        Ok(fs)
     }
 
     // ---- Statement emission ----
@@ -545,8 +783,11 @@ impl<'a> CodeGen<'a> {
     }
 
     fn gen_closure(&mut self, name: &String, scope: &mut Scope) -> Result<(), String> {
-        let scoped_fn= self.full_fn_name(name);
-        let caps = self.fn_captures.get(&scoped_fn).ok_or_else(||format!("function not defined: {}", &scoped_fn))?;
+        let scoped_fn = self.full_fn_name(name);
+        let caps = self
+            .fn_captures
+            .get(&scoped_fn)
+            .ok_or_else(|| format!("function not defined: {}", &scoped_fn))?;
         let fn_idx = self.mb.get_function(&scoped_fn)?;
         let fn_pool_idx = self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
 
@@ -555,10 +796,12 @@ impl<'a> CodeGen<'a> {
             match scope.lookup(cap_name) {
                 Some(VarRef::Local(s)) => descriptors.push((true, s as u32)),
                 Some(VarRef::Upvalue(uv)) => descriptors.push((false, uv as u32)),
-                None => return Err(format!(
-                    "Captured variable '{}' not found in scope of '{}'",
-                    cap_name, name
-                )),
+                None => {
+                    return Err(format!(
+                        "Captured variable '{}' not found in scope of '{}'",
+                        cap_name, name
+                    ));
+                }
             }
         }
         self.bc.closure(fn_pool_idx, &descriptors);
@@ -601,7 +844,8 @@ impl<'a> CodeGen<'a> {
                 self.bc.store(slot);
             }
             Stmt::Assign { name, value, .. } => {
-                let vr = scope.lookup(name)
+                let vr = scope
+                    .lookup(name)
                     .ok_or_else(|| format!("Undefined variable '{}'", name))?;
                 if scope.is_const(name) {
                     return Err(format!("Cannot reassign const variable '{}'", name));
@@ -612,13 +856,23 @@ impl<'a> CodeGen<'a> {
                     VarRef::Upvalue(idx) => self.bc.store_upvalue(idx as u32),
                 }
             }
-            Stmt::FieldAssign { object, field, value, .. } => {
+            Stmt::FieldAssign {
+                object,
+                field,
+                value,
+                ..
+            } => {
                 self.gen_expr(object, scope)?;
                 self.emit_const(Constant::String(field.clone()));
                 self.gen_expr(value, scope)?;
                 self.bc.set_attr();
             }
-            Stmt::IndexAssign { object, index, value, .. } => {
+            Stmt::IndexAssign {
+                object,
+                index,
+                value,
+                ..
+            } => {
                 // Runtime dispatch: array or object?
                 self.gen_expr(object, scope)?;
                 self.bc.dup();
@@ -642,7 +896,13 @@ impl<'a> CodeGen<'a> {
 
                 self.emit_label(&merge_label);
             }
-            Stmt::If { condition, then_block, else_if_blocks, else_block, .. } => {
+            Stmt::If {
+                condition,
+                then_block,
+                else_if_blocks,
+                else_block,
+                ..
+            } => {
                 let end_label = self.new_label("if_end_");
                 let mut next_label = self.new_label("if_elif_");
 
@@ -671,13 +931,21 @@ impl<'a> CodeGen<'a> {
                 }
                 self.emit_label(&end_label);
             }
-            Stmt::For { var, var2, iterable, body, .. } => {
+            Stmt::For {
+                var,
+                var2,
+                iterable,
+                body,
+                ..
+            } => {
                 let start_label = self.new_label("loop_start_");
                 let cont_label = self.new_label("loop_cont_");
                 let end_label = self.new_label("loop_end_");
 
                 scope.push();
-                scope.loop_stack.push((cont_label.clone(), end_label.clone()));
+                scope
+                    .loop_stack
+                    .push((cont_label.clone(), end_label.clone()));
 
                 if var.is_empty() {
                     // Infinite loop: `for { ... }`
@@ -744,41 +1012,60 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::Return { value: expr, .. } => {
                 match expr {
-                    Some(e) => { self.gen_expr(e, scope)?; }
-                    None => { self.emit_const(Constant::Null); }
+                    Some(e) => {
+                        self.gen_expr(e, scope)?;
+                    }
+                    None => {
+                        self.emit_const(Constant::Null);
+                    }
                 }
                 self.bc.ret();
             }
             Stmt::Break { .. } => {
-                let label = scope.loop_stack.last()
+                let label = scope
+                    .loop_stack
+                    .last()
                     .ok_or_else(|| "'break' outside of loop".to_string())?
-                    .1.clone();
+                    .1
+                    .clone();
                 self.emit_jmp(&label);
             }
             Stmt::Continue { .. } => {
-                let label = scope.loop_stack.last()
+                let label = scope
+                    .loop_stack
+                    .last()
                     .ok_or_else(|| "'continue' outside of loop".to_string())?
-                    .0.clone();
+                    .0
+                    .clone();
                 self.emit_jmp(&label);
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.gen_expr(expr, scope)?;
-                self.bc.pop();
+                self.bc.pop(); // discard
             }
-            Stmt::FnDecl { name, params: _, body: _, .. } => {
+            Stmt::FnDecl {
+                name,
+                params: _,
+                body: _,
+                ..
+            } => {
                 let slot = scope.declare(name, true)? as u32;
                 self.gen_closure(name, scope)?;
                 self.bc.store(slot);
             }
-            Stmt::Export { name, params: _, body: _, .. } => {
+            Stmt::Export {
+                name,
+                params: _,
+                body: _,
+                ..
+            } => {
                 let slot = scope.declare(name, true)? as u32;
                 self.gen_closure(name, scope)?;
                 self.bc.store(slot);
             }
             Stmt::Import { names, module, .. } => {
                 // Generate code to load the module and extract each imported name.
-                let module_name_idx = self.mb.add_constant(
-                    Constant::String(module.clone())) as u32;
+                let module_name_idx = self.mb.add_constant(Constant::String(module.clone())) as u32;
                 self.bc.load_module(module_name_idx);
                 // For each imported name, extract from the module via GET_ATTR.
                 for name in names {
@@ -792,16 +1079,28 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::ImportModule { path, alias, .. } => {
                 // import "path" as alias → LOAD_MODULE, store ModuleRef as local.
-                let module_name_idx = self.mb.add_constant(
-                    Constant::String(path.clone())) as u32;
+                let module_name_idx = self.mb.add_constant(Constant::String(path.clone())) as u32;
                 self.bc.load_module(module_name_idx);
                 let slot = scope.declare(&alias, true)? as u32;
                 self.bc.store(slot);
             }
-            Stmt::Try { try_block, catch_block, finally_block, .. } => {
+            Stmt::Try {
+                try_block,
+                catch_block,
+                finally_block,
+                ..
+            } => {
                 let after_label = self.new_label("try_after_");
-                let catch_label = if catch_block.is_some() { Some(self.new_label("try_catch_")) } else { None };
-                let finally_label = if finally_block.is_some() { Some(self.new_label("try_finally_")) } else { None };
+                let catch_label = if catch_block.is_some() {
+                    Some(self.new_label("try_catch_"))
+                } else {
+                    None
+                };
+                let finally_label = if finally_block.is_some() {
+                    Some(self.new_label("try_finally_"))
+                } else {
+                    None
+                };
 
                 let has_catch = catch_block.is_some();
                 let has_finally = finally_block.is_some();
@@ -822,7 +1121,9 @@ impl<'a> CodeGen<'a> {
                     scope.pop();
 
                     let inner_end = self.bc.len() as u32;
-                    if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+                    if let Some(ref fl) = finally_label {
+                        self.emit_jmp(fl);
+                    }
 
                     if let Some(ref cl) = catch_label {
                         self.emit_label(cl);
@@ -831,7 +1132,9 @@ impl<'a> CodeGen<'a> {
                         scope.push();
                         self.gen_stmts(catch_body, scope)?;
                         scope.pop();
-                        if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+                        if let Some(ref fl) = finally_label {
+                            self.emit_jmp(fl);
+                        }
                     }
 
                     let outer_end = self.bc.len() as u32;
@@ -842,14 +1145,21 @@ impl<'a> CodeGen<'a> {
                     }
 
                     self.exn_entries.push(ExceptionEntry {
-                        start_ip: inner_start, end_ip: inner_end,
-                        catch_ip: catch_label.as_ref().and_then(|l| self.labels.get(l).copied()),
-                        finally_ip: None, depth: inner_depth,
+                        start_ip: inner_start,
+                        end_ip: inner_end,
+                        catch_ip: catch_label
+                            .as_ref()
+                            .and_then(|l| self.labels.get(l).copied()),
+                        finally_ip: None,
+                        depth: inner_depth,
                     });
                     self.exn_entries.push(ExceptionEntry {
-                        start_ip: outer_start, end_ip: outer_end,
+                        start_ip: outer_start,
+                        end_ip: outer_end,
                         catch_ip: None,
-                        finally_ip: finally_label.as_ref().and_then(|l| self.labels.get(l).copied()),
+                        finally_ip: finally_label
+                            .as_ref()
+                            .and_then(|l| self.labels.get(l).copied()),
                         depth: outer_depth,
                     });
 
@@ -872,8 +1182,11 @@ impl<'a> CodeGen<'a> {
 
                     let end_ip = self.bc.len() as u32;
 
-                    if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
-                    else if catch_label.is_some() { self.emit_jmp(&after_label); }
+                    if let Some(ref fl) = finally_label {
+                        self.emit_jmp(fl);
+                    } else if catch_label.is_some() {
+                        self.emit_jmp(&after_label);
+                    }
 
                     if catch_label.is_some() {
                         let cl = catch_label.as_ref().unwrap();
@@ -884,7 +1197,9 @@ impl<'a> CodeGen<'a> {
                         scope.push();
                         self.gen_stmts(catch_body, scope)?;
                         scope.pop();
-                        if let Some(ref fl) = finally_label { self.emit_jmp(fl); }
+                        if let Some(ref fl) = finally_label {
+                            self.emit_jmp(fl);
+                        }
                     }
 
                     if finally_label.is_some() {
@@ -901,11 +1216,18 @@ impl<'a> CodeGen<'a> {
                     self.emit_label(&after_label);
 
                     self.exn_entries.push(ExceptionEntry {
-                        start_ip, end_ip,
-                        catch_ip: catch_label.as_ref().and_then(|l| self.labels.get(l).copied()),
+                        start_ip,
+                        end_ip,
+                        catch_ip: catch_label
+                            .as_ref()
+                            .and_then(|l| self.labels.get(l).copied()),
                         finally_ip: if catch_label.is_none() {
-                            finally_label.as_ref().and_then(|l| self.labels.get(l).copied())
-                        } else { None },
+                            finally_label
+                                .as_ref()
+                                .and_then(|l| self.labels.get(l).copied())
+                        } else {
+                            None
+                        },
                         depth,
                     });
                 }
@@ -973,7 +1295,11 @@ impl<'a> CodeGen<'a> {
                         self.bc.eq();
                         self.emit_jz(&fail);
                     }
-                    MatchPattern::Range { start, end, inclusive } => {
+                    MatchPattern::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => {
                         // Lower bound: subject >= start  →  !(subject < start)
                         self.bc.load(subject_slot);
                         self.gen_expr(start, scope)?;
@@ -1029,12 +1355,24 @@ impl<'a> CodeGen<'a> {
 
     fn gen_expr(&mut self, expr: &Expr, scope: &mut Scope) -> Result<(), String> {
         match expr {
-            Expr::IntLit(n) => { self.emit_const(Constant::Integer(*n)); }
-            Expr::FloatLit(f) => { self.emit_const(Constant::Float(*f)); }
-            Expr::StringLit(s) => { self.emit_const(Constant::String(s.clone())); }
-            Expr::CharLit(c) => { self.emit_const(Constant::Integer(*c as i64)); }
-            Expr::NullLit => { self.emit_const(Constant::Null); }
-            Expr::BoolLit(b) => { self.emit_const(Constant::Bool(*b)); }
+            Expr::IntLit(n) => {
+                self.emit_const(Constant::Integer(*n));
+            }
+            Expr::FloatLit(f) => {
+                self.emit_const(Constant::Float(*f));
+            }
+            Expr::StringLit(s) => {
+                self.emit_const(Constant::String(s.clone()));
+            }
+            Expr::CharLit(c) => {
+                self.emit_const(Constant::Integer(*c as i64));
+            }
+            Expr::NullLit => {
+                self.emit_const(Constant::Null);
+            }
+            Expr::BoolLit(b) => {
+                self.emit_const(Constant::Bool(*b));
+            }
             Expr::Ident(name) => {
                 let vr = scope.lookup(name);
                 match vr {
@@ -1049,8 +1387,8 @@ impl<'a> CodeGen<'a> {
                             let native_name = name.clone();
                             let fn_idx = self.mb.get_or_add_function(&native_name, 0);
                             self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
-                            let fn_pool_idx = self.mb.add_constant(
-                                Constant::Function(fn_idx as u32)) as u32;
+                            let fn_pool_idx =
+                                self.mb.add_constant(Constant::Function(fn_idx as u32)) as u32;
                             self.bc.const_idx(fn_pool_idx);
                         } else {
                             return Err(format!("Undefined variable '{}'", name));
@@ -1060,33 +1398,98 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Binary { op, left, right } => {
                 match op {
-                    BinOp::Add => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.add(); }
-                    BinOp::Sub => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.sub(); }
-                    BinOp::Mul => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.mul(); }
-                    BinOp::Div => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.div(); }
-                    BinOp::Mod => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.modulo(); }
-                    BinOp::Eq => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.eq(); }
-                    BinOp::NotEq => {
-                        self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
-                        self.bc.eq(); self.emit_const(Constant::Bool(false)); self.bc.eq();
+                    BinOp::Add => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.add();
                     }
-                    BinOp::Lt => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.lt(); }
-                    BinOp::Gt => { self.gen_expr(right, scope)?; self.gen_expr(left, scope)?; self.bc.lt(); }
+                    BinOp::Sub => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.sub();
+                    }
+                    BinOp::Mul => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.mul();
+                    }
+                    BinOp::Div => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.div();
+                    }
+                    BinOp::Mod => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.modulo();
+                    }
+                    BinOp::Eq => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.eq();
+                    }
+                    BinOp::NotEq => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.eq();
+                        self.emit_const(Constant::Bool(false));
+                        self.bc.eq();
+                    }
+                    BinOp::Lt => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.lt();
+                    }
+                    BinOp::Gt => {
+                        self.gen_expr(right, scope)?;
+                        self.gen_expr(left, scope)?;
+                        self.bc.lt();
+                    }
                     BinOp::GtEq => {
-                        self.gen_expr(left, scope)?; self.gen_expr(right, scope)?;
-                        self.bc.lt(); self.emit_const(Constant::Bool(false)); self.bc.eq();
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.lt();
+                        self.emit_const(Constant::Bool(false));
+                        self.bc.eq();
                     }
                     BinOp::LtEq => {
-                        self.gen_expr(right, scope)?; self.gen_expr(left, scope)?;
-                        self.bc.lt(); self.emit_const(Constant::Bool(false)); self.bc.eq();
+                        self.gen_expr(right, scope)?;
+                        self.gen_expr(left, scope)?;
+                        self.bc.lt();
+                        self.emit_const(Constant::Bool(false));
+                        self.bc.eq();
                     }
-                    BinOp::BitAnd => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_and(); }
-                    BinOp::BitOr  => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_or(); }
-                    BinOp::BitXor => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.bit_xor(); }
-                    BinOp::Shl   => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.shl(); }
-                    BinOp::Shr   => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.shr(); }
-                    BinOp::LogShr => { self.gen_expr(left, scope)?; self.gen_expr(right, scope)?; self.bc.lshr(); }
-                    BinOp::And   => {
+                    BinOp::BitAnd => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.bit_and();
+                    }
+                    BinOp::BitOr => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.bit_or();
+                    }
+                    BinOp::BitXor => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.bit_xor();
+                    }
+                    BinOp::Shl => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.shl();
+                    }
+                    BinOp::Shr => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.shr();
+                    }
+                    BinOp::LogShr => {
+                        self.gen_expr(left, scope)?;
+                        self.gen_expr(right, scope)?;
+                        self.bc.lshr();
+                    }
+                    BinOp::And => {
                         // Short-circuit: left && right
                         // If left is falsy, skip right and return left.
                         self.gen_expr(left, scope)?;
@@ -1097,14 +1500,14 @@ impl<'a> CodeGen<'a> {
                         self.gen_expr(right, scope)?;
                         self.emit_label(&end_label);
                     }
-                    BinOp::Or    => {
+                    BinOp::Or => {
                         // Short-circuit: left || right
                         // If left is truthy, skip right and return left.
                         self.gen_expr(left, scope)?;
                         self.bc.dup();
                         let eval_right = self.new_label("sc_or_right_");
                         let end_label = self.new_label("sc_or_end_");
-                        self.emit_jz(&eval_right);   // if falsy → evaluate right
+                        self.emit_jz(&eval_right); // if falsy → evaluate right
                         // truthy path: stack has [a], keep it and skip right
                         self.emit_jmp(&end_label);
                         self.emit_label(&eval_right);
@@ -1114,25 +1517,27 @@ impl<'a> CodeGen<'a> {
                     }
                 }
             }
-            Expr::Unary { op, operand } => {
-                match op {
-                    UnOp::Neg => {
-                        self.emit_const(Constant::Integer(0));
-                        self.gen_expr(operand, scope)?;
-                        self.bc.sub();
-                    }
-                    UnOp::BitNot => {
-                        self.gen_expr(operand, scope)?;
-                        self.bc.bit_not();
-                    }
-                    UnOp::Not => {
-                        self.gen_expr(operand, scope)?;
-                        self.emit_const(Constant::Bool(false));
-                        self.bc.eq();
-                    }
+            Expr::Unary { op, operand } => match op {
+                UnOp::Neg => {
+                    self.emit_const(Constant::Integer(0));
+                    self.gen_expr(operand, scope)?;
+                    self.bc.sub();
                 }
-            }
-            Expr::Ternary { condition, then_branch, else_branch } => {
+                UnOp::BitNot => {
+                    self.gen_expr(operand, scope)?;
+                    self.bc.bit_not();
+                }
+                UnOp::Not => {
+                    self.gen_expr(operand, scope)?;
+                    self.emit_const(Constant::Bool(false));
+                    self.bc.eq();
+                }
+            },
+            Expr::Ternary {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
                 let else_label = self.new_label("tern_else_");
                 let end_label = self.new_label("tern_end_");
                 self.gen_expr(condition, scope)?;
@@ -1145,9 +1550,9 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Call { callee, args } | Expr::Yr { callee, args } => {
                 let is_yr = match expr {
-                    Expr::Call {..} => false,
-                    Expr::Yr {..} => true,
-                    _ => unreachable!()
+                    Expr::Call { .. } => false,
+                    Expr::Yr { .. } => true,
+                    _ => unreachable!(),
                 };
                 // TODO: redesign this
                 // `.rev()` on a range/array compiles to the dedicated REVERSE
@@ -1183,8 +1588,9 @@ impl<'a> CodeGen<'a> {
                                     format!("{}${}", prefix, name)
                                 };
                                 if let Some(&fn_idx) = self.mb.func_name_to_idx.get(&candidate) {
-                                    let pool_idx = self.mb.add_constant(
-                                        Constant::Function(fn_idx as u32)) as u32;
+                                    let pool_idx =
+                                        self.mb.add_constant(Constant::Function(fn_idx as u32))
+                                            as u32;
                                     self.bc.const_idx(pool_idx);
                                     self.bc.call(args.len() as u32, is_yr);
                                     found = true;
@@ -1196,9 +1602,11 @@ impl<'a> CodeGen<'a> {
                                     // Register the native stub under its plain name
                                     let native_name = name.clone();
                                     let fn_idx = self.mb.get_or_add_function(&native_name, 0);
-                                    self.mb.module.functions[fn_idx].flags |= crate::module::FUNC_NATIVE;
-                                    let pool_idx = self.mb.add_constant(
-                                        Constant::Function(fn_idx as u32)) as u32;
+                                    self.mb.module.functions[fn_idx].flags |=
+                                        crate::module::FUNC_NATIVE;
+                                    let pool_idx =
+                                        self.mb.add_constant(Constant::Function(fn_idx as u32))
+                                            as u32;
                                     self.bc.const_idx(pool_idx);
                                     self.bc.call(args.len() as u32, is_yr);
                                     found = true;
@@ -1237,7 +1645,13 @@ impl<'a> CodeGen<'a> {
                 }
                 self.bc.new_array(elems.len() as u32);
             }
-            Expr::ListComp { expr, var, var2, iterable, condition } => {
+            Expr::ListComp {
+                expr,
+                var,
+                var2,
+                iterable,
+                condition,
+            } => {
                 scope.push();
                 self.bc.new_array(0);
                 let result_slot = scope.declare_temp()? as u32;
@@ -1245,7 +1659,11 @@ impl<'a> CodeGen<'a> {
 
                 let loop_label = self.new_label("lc_loop_");
                 let end_label = self.new_label("lc_end_");
-                let skip_label = if condition.is_some() { Some(self.new_label("lc_skip_")) } else { None };
+                let skip_label = if condition.is_some() {
+                    Some(self.new_label("lc_skip_"))
+                } else {
+                    None
+                };
 
                 if let Some(val_var) = var2 {
                     // --- Two-var: [expr for k, v in obj] ---
@@ -1322,7 +1740,14 @@ impl<'a> CodeGen<'a> {
                 self.bc.load(result_slot);
                 scope.pop();
             }
-            Expr::ObjectComp { key, value, var, var2, iterable, condition } => {
+            Expr::ObjectComp {
+                key,
+                value,
+                var,
+                var2,
+                iterable,
+                condition,
+            } => {
                 scope.push();
                 // Create empty object
                 self.bc.new_obj();
@@ -1331,7 +1756,11 @@ impl<'a> CodeGen<'a> {
 
                 let loop_label = self.new_label("oc_loop_");
                 let end_label = self.new_label("oc_end_");
-                let skip_label = if condition.is_some() { Some(self.new_label("oc_skip_")) } else { None };
+                let skip_label = if condition.is_some() {
+                    Some(self.new_label("oc_skip_"))
+                } else {
+                    None
+                };
 
                 if let Some(val_var) = var2 {
                     // --- Two-var: {key: val for k, v in obj} ---
@@ -1409,7 +1838,11 @@ impl<'a> CodeGen<'a> {
                 self.bc.load(result_slot);
                 scope.pop();
             }
-            Expr::Range { start, end, inclusive } => {
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+            } => {
                 // Evaluate `start`, then `end`, then build the first-class range.
                 // RANGE pops end then start; RANGE_INC is the `..=` form.
                 self.gen_expr(start, scope)?;
@@ -1420,7 +1853,11 @@ impl<'a> CodeGen<'a> {
                     self.bc.range();
                 }
             }
-            Expr::Lambda {name, params: _, body: _ } => {
+            Expr::Lambda {
+                name,
+                params: _,
+                body: _,
+            } => {
                 self.gen_closure(name, scope)?;
             }
             Expr::FieldAccess { object, field } => {
