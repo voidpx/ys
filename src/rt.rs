@@ -1586,13 +1586,43 @@ impl BoolType {
 impl FuncType {}
 
 #[ys_type(ObjectMethodCall, "NMCall", VT_NMCALL)]
-impl NMcallType {}
+impl NMCallType {
+    #[get_attr]
+    fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
+        if key.get_str()? == "this" {
+            let c = this.get_callable()?;
+            match c {
+                Callable::ObjectMeth(m) => {
+                    return Ok(Some(m.this));
+                }
+                _ => unreachable!()
+            }
+
+        }
+        Ok(None)
+    }
+
+}
 
 #[ys_type(ObjectMethodCall, "YMCall", VT_YMCALL)]
-impl YMcallType {}
+impl YMcallType {
+    
+    #[get_attr]
+    fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
+        NMCallType::get_attr(this, key)
+    }
+
+}
 
 #[ys_type(ObjectMethodCall, "CMCall", VT_CMCALL)]
-impl CMcallType {}
+impl CMcallType {
+
+    #[get_attr]
+    fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
+        NMCallType::get_attr(this, key)
+    }
+
+}
 
 #[ys_type(Null, "Module", VT_MODULE)]
 impl ModuleType {

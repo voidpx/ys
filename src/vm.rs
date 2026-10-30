@@ -11,7 +11,7 @@ use crate::{
         YsError,
         YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
     }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
-        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue, RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult,
+        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue, RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult, check_args,
     }, runtime_error, type_error, utility::{Monitored, Notify}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
@@ -965,14 +965,17 @@ impl YsVM {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
                 let t = a.get_obj_type()?;
-
+                fn eq(this: Value, args: &[Value]) -> YsResult<CallResult> {
+                    check_args(args, 1)?;
+                    Ok(CallResult::Return(Some(Value::bool(this == args[0]))))
+                }
                 let op = match opcode {
                     OpCode::ADD => t.operators.add,
                     OpCode::SUB => t.operators.sub,
                     OpCode::MUL => t.operators.mul,
                     OpCode::DIV => t.operators.div,
                     OpCode::MOD => t.operators.rem,
-                    OpCode::EQ => t.operators.eq,
+                    OpCode::EQ => t.operators.eq.or_else(|| Some(eq)),
                     OpCode::LT => t.operators.lt,
                     _ => {
                         return Err(vm_error!("unreachable"));
