@@ -1,7 +1,5 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock},
-    time::Duration,
+    collections::HashMap, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
 };
 
 use ys_macros::native_module;
@@ -15,17 +13,22 @@ struct Builtin;
 #[native_module(builtin)]
 impl Builtin {
 
-    #[native("id")]
-    fn id(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
-        check_args(args, 1)?;
-        let v = args[0];
-        if v.get_type() >= VT_HEAP_OBJ {
-            Ok(CallResult::Return(Some(Value::int(v.obj as i64))))
-        } else {
-            Ok(CallResult::Return(Some(Value::int(0))))
-        }
+    #[native("currentYr")]
+    fn current_yr(_: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
+        let r = cur_yr().map(|y| y.id).unwrap_or(0);
+        Ok(CallResult::Return(Some(Value::int(r as i64))))
     }
 
+    // #[native("addressOf")]
+    // fn address_of(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
+    //     check_args(args, 1)?;
+    //     let v = args[0];
+    //     if v.get_type() >= VT_HEAP_OBJ {
+    //         Ok(CallResult::Return(Some(Value::int(v.obj as i64))))
+    //     } else {
+    //         Ok(CallResult::Return(Some(Value::int(0))))
+    //     }
+    // }
 
     #[native("type")]
     fn get_type(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
@@ -57,7 +60,11 @@ impl Builtin {
         );
 
         println!("Number of heap objects: {}", vm.heap.len());
+        vm.heap.visit(|o| {
+            let t = o.get_type();
+            println!("  Heap Object: {}, RC: {}", t.name(), o.rc.load(Relaxed));
 
+        });
         // let heap = &vm.heap;
         // let objects = unsafe {&*heap.objects.get()};
         // let free_list = unsafe {&*heap.free_list.get()};

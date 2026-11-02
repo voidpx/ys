@@ -11,7 +11,7 @@ use crate::{
         YsError,
         YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
     }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
-        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, IteratorValue, RangeValue, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult, check_args,
+        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, Iterator, Range, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult, check_args,
     }, runtime_error, type_error, utility::{Monitored, Notify}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
@@ -99,7 +99,7 @@ pub struct YsVM {
     pub ys_routines: Monitored<HashMap<u64, Arc<YsRoutine>>>,
     pub config: YsVMConfig,
 
-    next_yr_id: AtomicU64,
+    pub main_yr_id: AtomicU64,
 }
 
 unsafe impl Send for YsVM {}
@@ -235,8 +235,8 @@ impl YsVM {
             workers: RwLock::new(HashMap::new()),
             runq: RunQueue::new(),
             ys_routines: Monitored::new(HashMap::new()),
-            next_yr_id: AtomicU64::new(0),
             config,
+            main_yr_id: AtomicU64::new(0)
         });
         vm
     }
@@ -251,10 +251,10 @@ impl YsVM {
         args: Vec<Value>,
         add_to_runq: bool,
     ) -> Result<Arc<YsRoutine>, YsError> {
-        let id = self
-            .next_yr_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let r = Arc::new(YsRoutine::new(id, callable.clone(), args.clone()));
+        let mut r = Arc::new(YsRoutine::new(callable.clone(), args.clone()));
+
+        let id = r.as_ref() as *const YsRoutine as u64;
+        Arc::get_mut(&mut r).unwrap().id = id;
 
         // close upvalues of the closure
         if let Some(cyr) = cur_yr() {
@@ -579,6 +579,10 @@ impl YsVM {
         let mut yr = self.new_yr(closure, args, false)?;
         let id = yr.id;
 
+        if self.main_yr_id.load(Relaxed) == 0 {
+            self.main_yr_id.store(id, Relaxed);
+        }
+
         {
             let _lock = yr.lock();
             yr.state().exec_thread_id = cur_thread_id() as i64; // bind to current thread id
@@ -632,7 +636,7 @@ impl YsVM {
     }
 
     fn handle_interactive(self: &Arc<Self>,  yr: &Arc<YsRoutine>, cs: &mut CallStack, stack: &mut Stack, error: Option<YsError>) -> bool {
-         if yr.id == 0 && cs.len() == 1 && self.config.interactive.is_some() {
+         if yr.id == self.main_yr_id.load(Relaxed) && cs.len() == 1 && self.config.interactive.is_some() {
             stack.data.clear();
             let im = self.config.interactive.unwrap();
             im.done_eval(error);
@@ -778,6 +782,9 @@ impl YsVM {
         // own closure has no captured variables (e.g. when a nested closure
         // captured the variable and the intermediate function doesn't).
         frame.close_upvalues();
+        frame.local_variables.iter().for_each(|(v, _)| {
+            v.put();
+        });
     }
 
     fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> Result<u32, YsError> {
@@ -935,7 +942,7 @@ impl YsVM {
                 if idx >= call_frame.local_variables.len() {
                     return Err(vm_error!("Local variable index {} out of bounds", idx));
                 }
-                stack.push(call_frame.local_variables[idx].0);
+                stack.push(call_frame.local_variables[idx].0.get());
             }
             OpCode::STORE => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
@@ -945,15 +952,18 @@ impl YsVM {
                         .local_variables
                         .resize(idx + 1, (val, Value::null()));
                 } else {
+                    let old = call_frame.local_variables[idx].0;
                     call_frame.local_variables[idx].0 = val;
+                    old.put();
                 }
             }
             OpCode::POP => {
-                stack.pop()?;
+                let v = stack.pop()?;
+                v.put();
             }
             OpCode::DUP => {
                 let val = stack.peek()?;
-                stack.push(val);
+                stack.push(val.get());
             }
             OpCode::ADD
             | OpCode::SUB
@@ -965,8 +975,9 @@ impl YsVM {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
                 let t = a.get_obj_type()?;
+                // fallback
+                #[inline]
                 fn eq(this: Value, args: &[Value]) -> YsResult<CallResult> {
-                    check_args(args, 1)?;
                     Ok(CallResult::Return(Some(Value::bool(this == args[0]))))
                 }
                 let op = match opcode {
@@ -985,8 +996,14 @@ impl YsVM {
                     let r = f(a, std::slice::from_ref(&b))?;
                     if let CallResult::Return(Some(ret)) = r {
                         stack.push(ret);
+                    } else {
+                        stack.push(Value::null());
                     }
+                    a.put();
+                    b.put();
                 } else {
+                    a.put();
+                    b.put();
                     return Err(type_error!(
                         "Invalid types for {}: {} and {}",
                         opcode.to_string(),
@@ -1017,6 +1034,7 @@ impl YsVM {
                 if is_zero {
                     frame.ip = addr;
                 }
+                val.put();
             }
             OpCode::CALL | OpCode::YR => {
                 let is_yr = opcode == OpCode::YR;
@@ -1036,6 +1054,7 @@ impl YsVM {
                     let f = CallFrame::new(self, args, callable)?;
                     call_stack.frames.push(f);
                 }
+
             }
             OpCode::AWAIT => {
                 let yr = stack.pop()?;
@@ -1109,7 +1128,12 @@ impl YsVM {
                 let key = key_val.get_str()?;
                 let obj_val = stack.pop()?;
                 let obj_map = obj_val.get_object()?;
-                obj_map.insert(key.to_string(), val);
+                let old = obj_map.insert(key.to_string(), val);
+                if let Some(o) = old {
+                    o.put();
+                }
+                key_val.put();
+                obj_val.put();
             }
 
             OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::SHL | OpCode::SHR | OpCode::LSHR => {
@@ -1147,13 +1171,13 @@ impl YsVM {
             OpCode::RANGE => {
                 let end = stack.pop()?.get_int()?;
                 let start = stack.pop()?.get_int()?;
-                let r = Value::range(RangeValue::new_exclusive(start, end));
+                let r = Value::range(Range::new_exclusive(start, end));
                 stack.push(r);
             }
             OpCode::RANGE_INC => {
                 let end = stack.pop()?.get_int()?;
                 let start = stack.pop()?.get_int()?;
-                let r = Value::range(RangeValue::new_inclusive(start, end));
+                let r = Value::range(Range::new_inclusive(start, end));
                 stack.push(r);
             }
             OpCode::REVERSE => {
@@ -1216,11 +1240,11 @@ impl YsVM {
                 // }
                 // Ranges advance from their `first` value; everything else from 0.
                 let pos = if val.is(VT_RANGE) {
-                    val.get_range()?.first
+                    val.get_range()?.start
                 } else {
                     0
                 };
-                let iter = IteratorValue {
+                let iter = Iterator {
                     source: val,
                     pos,
                     keys,
@@ -1300,10 +1324,11 @@ impl YsVM {
                 if err.is(VT_ERROR) {
                     return Err(err.get_error()?.clone());
                 }
-                let msg = err.get_str()?;
+                let msg = err.get_str()?.to_string();
+                err.put();
                 return Err(YsError::with_kind_message(
                     CustomError("UserError".to_string()),
-                    msg.to_string(),
+                    msg,
                 ));
             }
             OpCode::CLOSURE => {
@@ -1407,7 +1432,7 @@ impl YsVM {
                         slot_index,
                     } => call_stack.frames[*frame_index].local_variables[*slot_index].0,
                 };
-                stack.push(val);
+                stack.push(val.get());
             }
             OpCode::STORE_UPVALUE => {
                 let uv_slot = Self::fetch_next_u32(frame, func)? as usize;
@@ -1485,22 +1510,7 @@ impl YsVM {
             OpCode::ARRAY_SET => {
                 let value = stack.pop()?;
                 let index = stack.pop()?.get_int()? as usize;
-                // let index = match index_val {
-                //     Value::Integer(i) => i as usize,
-                //     Value::Bool(b) => {
-                //         if b {
-                //             1
-                //         } else {
-                //             0
-                //         }
-                //     }
-                //     _ => {
-                //         return Err(YsError::with_kind_message(
-                //             RuntimeError,
-                //             format!("ARRAY_SET index must be integer, got {:?}", index_val),
-                //         ));
-                //     }
-                // };
+
                 let arr = stack.pop()?.get_array()?;
                 if index >= arr.len() {
                     return Err(argument_error!(
@@ -1509,7 +1519,9 @@ impl YsVM {
                         arr.len()
                     ));
                 }
+                let old = arr[index];
                 arr[index] = value;
+                old.put();
             }
             // OpCode::TOSTR => {
             //     let val = stack.pop()?;

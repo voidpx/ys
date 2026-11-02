@@ -32,6 +32,12 @@ impl YsFile {
 #[ys_type(YsFile, "File")]
 impl FileType {
 
+    #[method("isClosed")]
+    fn is_closed(file: Value, _: &[Value]) -> YsResult<CallResult> {
+        let f = file.get_heap_obj::<YsFile>()?.get_object();
+        Ok(CallResult::Return(Some(Value::bool(f.file.is_none()))))
+    }
+
     #[method]
     fn close(file: Value, _: &[Value]) -> YsResult<CallResult> {
         let f = file.get_heap_obj::<YsFile>()?.get_object();
@@ -70,7 +76,7 @@ impl Fs {
         let file = File::open(path)
             .map_err(|e| YsError::with_kind_message(RuntimeError, e.to_string()))?;
         let ys_file = YsFile::new(file);
-        let v = Value::heap_alloc(VT_OPAQUE, || FILETYPE.alloc_object(ys_file));
+        let v = Value::new_heap_obj(ys_file, *FILETYPE);
         Ok(CallResult::Return(Some(v)))
     }
 

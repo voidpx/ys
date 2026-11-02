@@ -52,9 +52,9 @@ unsafe impl Sync for YsRoutine {}
 unsafe impl Send for YsRoutine {}
 
 impl YsRoutine {
-    pub fn new(id: u64, callable: Callable, args: Vec<Value>) -> Self {
+    pub fn new(callable: Callable, args: Vec<Value>) -> Self {
         Self {
-            id,
+            id: 0,
             callable,
             args,
             lock: Mutex::new(()),
