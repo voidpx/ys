@@ -260,7 +260,9 @@ impl YsVM {
         if let Some(cyr) = cur_yr() {
             let s = cyr.state();
             if let Some(f) = s.call_stack.frames.last_mut() {
-                f.close_upvalues();
+
+                // TODO: close upvalues
+                // f.close_upvalues();
             }
         }
         // newly create, fine without locking
@@ -777,14 +779,18 @@ impl YsVM {
     fn pop_frame(&self, call_stack: &mut CallStack) {
         // pop first so that it won't prevent garbage collection of objects referenced by the frame
         let frame = call_stack.frames.pop().unwrap();
+        frame.done();
         // Always close upvalues referenced by the frame's local variables.
         // A frame can have upvalue references in its locals even when its
         // own closure has no captured variables (e.g. when a nested closure
         // captured the variable and the intermediate function doesn't).
-        frame.close_upvalues();
-        frame.local_variables.iter().for_each(|(v, _)| {
-            v.put();
-        });
+        
+        // frame.close_upvalues();
+
+        // frame.local_variables.iter().for_each(|(v, u)| {
+        //     // u.put();
+        //     // v.put();
+        // });
     }
 
     fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> Result<u32, YsError> {
@@ -1394,11 +1400,11 @@ impl YsVM {
                                 v
                             }
                         };
-                        upvalues.push(uv);
+                        upvalues.push(uv.get());
                     } else {
                         // Capture an upvalue already held by the current frame's closure.
                         let uv = frame.upvalues[index];
-                        upvalues.push(uv);
+                        upvalues.push(uv.get());
                     }
                 }
 
@@ -1416,7 +1422,7 @@ impl YsVM {
 
                 if callee_func.is_exported() {
                     let m = self.get_module(module_idx)?;
-                    m.add_export(callee_func.name.clone(), callable);
+                    m.add_export(callee_func.name.clone(), callable.get());
                 }
 
                 stack.push(callable);

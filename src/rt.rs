@@ -1,17 +1,15 @@
 use std::{
-    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error, Pointer}, marker::PhantomData, string, sync::{Arc, LazyLock, atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}}},
+    cell::UnsafeCell, collections::{HashMap, HashSet}, fmt::{Display, Error}, marker::PhantomData, sync::{
+        Arc, LazyLock, atomic::{
+            AtomicU64, Ordering::{Acquire, Relaxed, Release},
+        },
+    },
 };
 
 use ys_macros::ys_type;
 
 use crate::{
-    argument_error,
-    error::YsError,
-    heap::{Heap, Node},
-    module::{Function, Module},
-    runtime_error, stack_underflow_error, type_error,
-    vm::{YsVM, cur_vm},
-    vm_error,
+    argument_error, error::YsError, heap::Node, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, vm::{YsVM, cur_vm, cur_yr}, vm_error,
 };
 
 pub enum CallResult {
@@ -154,7 +152,7 @@ impl Value {
                     let m = self.get_heap_obj::<String>()?;
                     m.get_object().as_str()
                 }
-            },
+            }
             _ => {
                 return Err(type_error!("Value {:?} is not a String or StringRef", self));
             }
@@ -259,9 +257,8 @@ impl Value {
                         vt |= ((f.module_idx as u64) & 0xffff) << 32 | f.func_idx as u64;
                     }
                     MethodCallable::Closure(c) => {
-                        let closure = c.get_closure()?;
                         vt |= Self::with_type(vt, VT_CMCALL);
-                        vt |= closure as *const Closure as u64;
+                        vt |= c.obj;
                     }
                     MethodCallable::Method(m) => {
                         vt |= Self::with_type(vt, VT_NMCALL);
@@ -405,8 +402,9 @@ impl Value {
 
     #[inline]
     pub fn get_type_attr(&self) -> Option<u8> {
-        let mut a = self.get_type_byte() >> TYPE_ATTR_SHIFT ;
-        if a & 0b100 == 0 { // no attribute
+        let mut a = self.get_type_byte() >> TYPE_ATTR_SHIFT;
+        if a & 0b100 == 0 {
+            // no attribute
             return None;
         }
         a = (a & 0b11) << 3;
@@ -580,10 +578,23 @@ impl Value {
         *self
     }
 
-    pub fn put(&self) {
+    pub fn get_ref_count(&self) -> u64 {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
-            o.put();
+            let r = o.rc.load(Relaxed);
+            assert!(r > 0, "BUG: heap object has zero reference count: {:?}", self);
+            r
+        } else {
+            0
+        }
+    }
+
+    pub fn put(&self) -> u64 {
+        if self.is_heap_obj() {
+            let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
+            o.put()
+        } else {
+            0
         }
     }
 }
@@ -701,9 +712,7 @@ impl Value {
             VT_MODULE => {
                 format!("Module({})", self.get_module_id()?)
             }
-            VT_ERROR => {
-                self.get_error()?.to_string()
-            }
+            VT_ERROR => self.get_error()?.to_string(),
             VT_RANGE => {
                 let range = self.get_range()?;
                 if range.is_empty() {
@@ -795,10 +804,10 @@ impl Range {
         self.end < self.start
     }
 
-    /// Is `pos` a value we should still yield?
-    pub fn in_range(&self, pos: i64) -> bool {
-        pos <= self.end
-    }
+    // Is `pos` a value we should still yield?
+    // pub fn in_range(&self, pos: i64) -> bool {
+    //     pos <= self.end
+    // }
 }
 
 /// Runtime iterator over an iterable (array / string / range / object).
@@ -962,8 +971,7 @@ impl<T: Sized + 'static> YsObjectType<T> {
         }
     }
 
-    pub fn alloc_object(&self, v: T) -> &mut YsObject<T>
-    {
+    pub fn alloc_object(&self, v: T) -> &mut YsObject<T> {
         let p = Box::new(YsObject::new(v, self));
         let r = Box::leak(p);
         r
@@ -975,7 +983,7 @@ impl<T: Sized + 'static> YsObjectType<T> {
             d(v);
         }
         // drop
-        let _= unsafe { Box::from_raw(o as *mut YsObject<T>) };
+        let _ = unsafe { Box::from_raw(o as *mut YsObject<T>) };
     }
 
     pub fn load_attr(&self, obj: Value, key: Value) -> YsResult<Option<Value>> {
@@ -1026,7 +1034,6 @@ impl<T: Sized + 'static> YsObjectType<T> {
     pub fn name(&self) -> &str {
         self.name
     }
-
 }
 
 #[derive(Debug)]
@@ -1050,19 +1057,20 @@ impl<T: Sized> YsObject<T> {
 
     pub fn get(&self) -> &Self {
         // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
-        let c =self.rc.fetch_add(1, Acquire);
+        let c = self.rc.fetch_add(1, Acquire);
         assert!(c > 0);
         self
     }
 
-    pub fn put(&mut self) {
+    pub fn put(&mut self) -> u64 {
         // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
         let c = self.rc.fetch_sub(1, Release);
         assert!(c > 0);
-        if c == 1 { // rc 1->0: release, should be only called once.
+        if c == 1 {
+            // rc 1->0: release, should be only called once.
             cur_vm().heap.free(self);
-        }        
-
+        }
+        c - 1 // return the current ref count, 0 means the object is released.
         // loop {
         //     let c = self.rc.load(Relaxed);
         //     if c == 0 { // already released
@@ -1193,12 +1201,13 @@ pub struct NativeMethodFrame {
 
 #[derive(Debug, Clone)]
 pub struct YsCallFrame {
+    pub closure: Option<Value>, // VT_CLOSURE
     pub module_idx: usize,
     pub func_index: usize,
     pub module: &'static Module,
     pub func: &'static Function,
     pub ip: usize,
-    pub upvalues: Vec<Value>, // UpValues
+    pub upvalues: Vec<Value>, // borrows from closure
     pub function_name: String,
 }
 
@@ -1215,33 +1224,46 @@ pub struct CallFrame {
 }
 
 impl CallFrame {
+    /// consumes args & callable
     pub fn new(vm: &Arc<YsVM>, args: Vec<Value>, callable: Callable) -> Result<Self, YsError> {
         let mut loc = Vec::with_capacity(args.len());
         for v in &args {
             loc.push((*v, Value::null())); // not referenced by any inner closure initially
         }
+        struct FrameInfo {
+            closure: Option<Value>,
+            func: Func,
+            this: Option<Value>,
+            upvalues: Vec<Value>,
+        }
+
         let f = match callable {
-            Callable::Func(f) => (f, None, Vec::new()),
+            Callable::Func(f) => FrameInfo { closure: None, func: f, this: None, upvalues: Vec::new() },
             Callable::Closure(c) => {
                 let closure = c.get_closure()?;
-                (closure.func, None, closure.upvalues.clone())
+                FrameInfo { closure: Some(c), func: closure.func, this: None, upvalues: closure.upvalues.clone() }
             }
             Callable::ObjectMeth(m) => {
                 let this = m.this;
                 match m.method {
-                    MethodCallable::Func(f) => (f, Some(this), Vec::new()),
+                    MethodCallable::Func(f) => FrameInfo { closure: None, func: f, this: Some(this), upvalues: Vec::new() },
                     MethodCallable::Closure(c) => {
                         let closure = c.get_closure()?;
-                        (closure.func, Some(this), closure.upvalues.clone())
+                        FrameInfo { closure: Some(c), func: closure.func, this: Some(this), upvalues: closure.upvalues.clone() }
                     }
                     MethodCallable::Method(m) => {
                         let t = this.get_obj_type()?;
                         let meth = *t.methods.get(m as usize).ok_or_else(|| {
                             vm_error!("Method not found, index: {}, type: {}", m, t.name)
                         })?;
-                        let fname = *t.methods_ref.iter().find(|(n, i)| **i == m).ok_or_else(|| {
-                            vm_error!("Method not found, index: {}, type: {}", m, t.name)
-                        })?.0;
+                        let fname = *t
+                            .methods_ref
+                            .iter()
+                            .find(|(n, i)| **i == m)
+                            .ok_or_else(|| {
+                                vm_error!("Method not found, index: {}, type: {}", m, t.name)
+                            })?
+                            .0;
                         let frame = Frame::NativeMethodFrame(NativeMethodFrame {
                             this,
                             method: meth,
@@ -1255,24 +1277,24 @@ impl CallFrame {
                 }
             }
         };
-        if let Some(v) = f.1 {
+        if let Some(v) = f.this {
             loc.insert(0, (v, Value::null()));
         }
 
-        let mut module = vm.get_module(f.0.module_idx as usize)?;
+        let mut module = vm.get_module(f.func.module_idx as usize)?;
         let mut func = module
             .module
-            .get_function(f.0.func_idx as usize)
+            .get_function(f.func.func_idx as usize)
             .ok_or_else(|| {
                 vm_error!(
                     "Function not found, index: {}, module: {}",
-                    f.0.func_idx,
+                    f.func.func_idx,
                     &module.module.name
                 )
             })?;
 
-        let mut m_idx = f.0.module_idx as usize;
-        let mut f_idx = f.0.func_idx as usize;
+        let mut m_idx = f.func.module_idx as usize;
+        let mut f_idx = f.func.func_idx as usize;
         if func.is_native() && module.module.ex_module.is_none() {
             // only builtin functions called without the module prefix go here
             let m = vm.load_module("builtin")?;
@@ -1295,24 +1317,50 @@ impl CallFrame {
         Ok(CallFrame {
             local_variables: loc,
             frame: Frame::YsCallFrame(YsCallFrame {
+                closure: f.closure,
                 module_idx: m_idx,
                 func_index: f_idx,
                 module: module.module,
                 func: func,
                 ip: 0,
-                upvalues: f.2,
+                upvalues: f.upvalues,
                 function_name: func.name.clone(),
             }),
         })
     }
 
+    pub fn done(&self) {
+        let l = &self.local_variables;
+        l.iter().for_each(|(v, u)| {
+            if u.get_ref_count() > 1 {
+                let u = u.get_upvalue().unwrap();
+                if matches!(u, UpValue::Open{ .. }) {
+                    u.close(*v); // ownership transfered
+                }
+            }
+            v.put(); // drop ref if no upvalue is referencing it
+            u.put();
+        });
+        
+        match &self.frame {
+            Frame::NativeMethodFrame(_) => {}
+            Frame::YsCallFrame(f) => {
+                if let Some(c) = f.closure {
+                    c.put();
+                }
+            }
+        }
+
+    }
+
     pub fn close_upvalues(&self) {
         self.local_variables
             .iter()
-            .filter(|(_, u)| (*u).is(VT_UPVALUE))
+            .filter(|(_, u)| !u.is_null())
             .map(|(v, u)| (v, u.get_upvalue()))
             .filter(|(v, u)| u.is_ok())
             .map(|(v, u)| (v, u.unwrap()))
+            .filter(|(v, u)| matches!(u, UpValue::Open { .. }))
             .for_each(|(v, r)| r.close(*v));
     }
 }
@@ -1639,46 +1687,47 @@ impl NMCallType {
                     m.this
                 } else if a == "function" {
                     match m.method {
-                        MethodCallable::Func(f) => {
-                            Value::func(f)
-                        },
+                        MethodCallable::Func(f) => Value::func(f),
                         MethodCallable::Method(f) => {
-                            let n = m.this.get_obj_type()?.methods_ref.iter().find(|(_, i)| **i == f).unwrap();
+                            let n = m
+                                .this
+                                .get_obj_type()?
+                                .methods_ref
+                                .iter()
+                                .find(|(_, i)| **i == f)
+                                .unwrap();
                             Value::string((*n.0).to_owned())
-                        },
-                        MethodCallable::Closure(c) => {
-                            c
                         }
+                        MethodCallable::Closure(c) => c,
                     }
                 } else {
-                    return Err(runtime_error!("Attribute {}.{} not found", this.get_obj_type()?.name, a));
+                    return Err(runtime_error!(
+                        "Attribute {}.{} not found",
+                        this.get_obj_type()?.name,
+                        a
+                    ));
                 }
             }
-            _ => unreachable!()
+            _ => unreachable!(),
         };
         Ok(Some(ret))
     }
-
 }
 
 #[ys_type(ObjectMethodCall, "YMCall", VT_YMCALL)]
 impl YMcallType {
-
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         NMCallType::get_attr(this, key)
     }
-
 }
 
 #[ys_type(ObjectMethodCall, "CMCall", VT_CMCALL)]
 impl CMcallType {
-
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         NMCallType::get_attr(this, key)
     }
-
 }
 
 #[ys_type(Null, "Module", VT_MODULE)]
@@ -1807,15 +1856,15 @@ impl ObjectType {
             if val.is(VT_FUNC) {
                 return Ok(Some(Value::callable(Callable::ObjectMeth(
                     ObjectMethodCall {
-                        this,
+                        this: this.get(),
                         method: MethodCallable::Func(val.get_func()?),
                     },
                 ))?));
             } else if val.is(VT_CLOSURE) {
                 return Ok(Some(Value::callable(Callable::ObjectMeth(
                     ObjectMethodCall {
-                        this,
-                        method: MethodCallable::Closure(*val),
+                        this: this.get(),
+                        method: MethodCallable::Closure(val.get()),
                     },
                 ))?));
             }
@@ -1825,41 +1874,43 @@ impl ObjectType {
 
     #[destructor]
     fn destructor(m: &mut Obj) {
-        m.iter().for_each(|(k, v)| v.put());
-        // let h = this.get_object()?;
-        // let k = key.get_str()?;
-        // let v = h.get(k);
-        // if let Some(val) = v {
-        //     if val.is(VT_FUNC) {
-        //         return Ok(Some(Value::callable(Callable::ObjectMeth(
-        //             ObjectMethodCall {
-        //                 this,
-        //                 method: MethodCallable::Func(val.get_func()?),
-        //             },
-        //         ))?));
-        //     } else if val.is(VT_CLOSURE) {
-        //         return Ok(Some(Value::callable(Callable::ObjectMeth(
-        //             ObjectMethodCall {
-        //                 this,
-        //                 method: MethodCallable::Closure(*val),
-        //             },
-        //         ))?));
-        //     }
-        // }
-        // Ok(v.cloned())
+        m.iter().for_each(|(_, v)| { v.put(); });
     }
 }
 
 #[ys_type(UpValue, "UpValue", VT_UPVALUE)]
-impl UpValueType {}
+impl UpValueType {
+
+    #[destructor]
+    fn destructor(v: &mut UpValue) {
+        match v {
+            UpValue::Open { frame_index, slot_index} => {
+                let yr = cur_yr().unwrap();
+                let frame = yr.state().call_stack.frames.get(*frame_index).unwrap();
+                let (val, _) = frame.local_variables.get(*slot_index).unwrap();
+                val.put();
+
+            },
+            UpValue::Closed (v) => {
+                v.put();
+            }
+        }
+    }
+}
 
 #[ys_type(Closure, "Closure", VT_CLOSURE)]
-impl ClosureType {}
+impl ClosureType {
+
+    #[destructor]
+    fn destructor(v: &mut Closure) {
+        v.upvalues.iter().for_each(|v| {v.put();});
+    }
+
+}
 
 type Array = Vec<Value>;
 #[ys_type(Array, "Array", VT_ARRAY)]
 impl ArrayType {
-
     #[method]
     pub fn push(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -1867,7 +1918,6 @@ impl ArrayType {
         a.push(args[0]);
         Ok(CallResult::Return(Some(this)))
     }
-
 }
 
 type ByteArray = Vec<u8>;
