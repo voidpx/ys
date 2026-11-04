@@ -197,9 +197,9 @@ impl ByteCodeBuilder {
         self.emit_u32(module_name_idx);
     }
 
-    pub fn array_len(&mut self) {
-        self.emit_op_code(OpCode::ARRAY_LEN as u8);
-    }
+    // pub fn array_len(&mut self) {
+    //     self.emit_op_code(OpCode::ARRAY_LEN as u8);
+    // }
 
     pub fn array_get(&mut self) {
         self.emit_op_code(OpCode::ARRAY_GET as u8);

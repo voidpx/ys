@@ -574,6 +574,25 @@ impl Value {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
             o.get();
+        } else {
+            // handle heap objects wrapped in non-heap objects
+            let callable = self.get_callable();
+            if callable.is_ok() {
+                let c = callable.unwrap();
+                match c {
+                    // boound method object owns this and the method
+                    Callable::ObjectMeth(m) => {
+                        m.this.get();
+                        match m.method {
+                            MethodCallable::Closure(c) => {
+                                c.get();
+                            }
+                            _ => {}
+                        }
+                    }
+                     _ => {}
+                }
+            }
         }
         *self
     }
@@ -594,6 +613,23 @@ impl Value {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
             o.put()
         } else {
+             // handle heap objects wrapped in non-heap objects
+            let callable = self.get_callable();
+            if callable.is_ok() {
+                let c = callable.unwrap();
+                match c {
+                    Callable::ObjectMeth(m) => {
+                        m.this.put();
+                        match m.method {
+                            MethodCallable::Closure(c) => {
+                                c.put();
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
             0
         }
     }
@@ -996,7 +1032,7 @@ impl<T: Sized + 'static> YsObjectType<T> {
                 .get(k)
                 .ok_or_else(|| argument_error!("Attribute not found: {}.{}", self.name, k))?;
             let c = Callable::ObjectMeth(ObjectMethodCall {
-                this: obj,
+                this: obj.get(),
                 method: MethodCallable::Method(*a),
             });
             Ok(Some(Value::callable(c)?))
@@ -1329,6 +1365,7 @@ impl CallFrame {
         })
     }
 
+    /// close all still referenced upvalues and drop local variables
     pub fn done(&self) {
         let l = &self.local_variables;
         l.iter().for_each(|(v, u)| {
@@ -1343,7 +1380,9 @@ impl CallFrame {
         });
         
         match &self.frame {
-            Frame::NativeMethodFrame(_) => {}
+            Frame::NativeMethodFrame(f) => {
+                f.this.put();
+            }
             Frame::YsCallFrame(f) => {
                 if let Some(c) = f.closure {
                     c.put();
@@ -1353,16 +1392,16 @@ impl CallFrame {
 
     }
 
-    pub fn close_upvalues(&self) {
-        self.local_variables
-            .iter()
-            .filter(|(_, u)| !u.is_null())
-            .map(|(v, u)| (v, u.get_upvalue()))
-            .filter(|(v, u)| u.is_ok())
-            .map(|(v, u)| (v, u.unwrap()))
-            .filter(|(v, u)| matches!(u, UpValue::Open { .. }))
-            .for_each(|(v, r)| r.close(*v));
-    }
+    // pub fn close_upvalues(&self) {
+    //     self.local_variables
+    //         .iter()
+    //         .filter(|(_, u)| !u.is_null())
+    //         .map(|(v, u)| (v, u.get_upvalue()))
+    //         .filter(|(v, u)| u.is_ok())
+    //         .map(|(v, u)| (v, u.unwrap()))
+    //         .filter(|(v, u)| matches!(u, UpValue::Open { .. }))
+    //         .for_each(|(v, r)| r.close(*v));
+    // }
 }
 
 /// Stack frame information for debugging
@@ -1670,6 +1709,13 @@ impl BoolType {
             this.get_bool()? == args[0].get_bool()?,
         ))))
     }
+
+    #[method("asInt")]
+    pub fn as_int(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        Ok(CallResult::Return(Some(Value::int(
+            if this.get_bool()? { 1 } else { 0 }
+        ))))
+    }
 }
 
 #[ys_type(Func, "Function", VT_FUNC)]
@@ -1868,8 +1914,9 @@ impl ObjectType {
                     },
                 ))?));
             }
+            return Ok(Some(val.get()));
         }
-        Ok(v.cloned())
+        Ok(None)
     }
 
     #[destructor]
