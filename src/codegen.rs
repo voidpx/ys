@@ -60,6 +60,9 @@ impl Scope {
     }
 
     fn declare(&mut self, name: &str, is_const: bool) -> Result<usize, String> {
+        if name == "_" { // _ means not caring about it
+            return self.declare_temp();
+        }
         if self.vars.last().unwrap().contains_key(name) {
             return Err(format!(
                 "Variable '{}' already declared in this scope",
@@ -666,8 +669,6 @@ impl<'a> CodeGen<'a> {
                 .load_function(MODULE_INIT)
                 .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
     
-            // println!("func before: {:?}", f);
-
             self.reset_for_function();
             self.gen_stmts(stmts, &mut scope)?;
             self.emit_implicit_return();
@@ -684,12 +685,6 @@ impl<'a> CodeGen<'a> {
                 std::mem::take(&mut self.bc.line_entries),
             );
         }
-
-        // let (_, f) = self.mb
-        //         .module
-        //         .load_function(MODULE_INIT)
-        //         .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
-        // println!("func at {:#x} {:?}", f as *const Function as usize, f);
 
         Ok(scope)
     }
@@ -881,28 +876,10 @@ impl<'a> CodeGen<'a> {
                 value,
                 ..
             } => {
-                // Runtime dispatch: array or object?
                 self.gen_expr(object, scope)?;
-                self.bc.dup();
-                self.bc.is_obj();
-                let arr_label = self.new_label("idx_set_arr_");
-                let merge_label = self.new_label("idx_set_merge_");
-                self.emit_jz(&arr_label);
-
-                // Object path: TOSTR index, SET_ATTR
                 self.gen_expr(index, scope)?;
-                // self.bc.tostr();
                 self.gen_expr(value, scope)?;
                 self.bc.set_attr();
-                self.emit_jmp(&merge_label);
-
-                // Array path: integer index, ARRAY_SET
-                self.emit_label(&arr_label);
-                self.gen_expr(index, scope)?;
-                self.gen_expr(value, scope)?;
-                self.bc.array_set();
-
-                self.emit_label(&merge_label);
             }
             Stmt::If {
                 condition,
@@ -961,15 +938,19 @@ impl<'a> CodeGen<'a> {
                     self.gen_stmts(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
-                } else if let Some(val_var) = var2 {
-                    // Two-variable loop: `for k, v in expr { ... }`.
-                    // The iterator yields object keys (or range/array elements);
-                    // we keep a copy of the iterable so `v` can be fetched with
-                    // get_attr when iterating an object.
+                    self.emit_label(&end_label);
+                } else {
+                    let v2 = if let Some(v) = var2 {
+                        v
+                    } else {
+                        "_"
+                    };
+
                     let obj_slot = scope.declare_temp()? as u32;
                     let it_slot = scope.declare_temp()? as u32;
-                    let key_slot = scope.declare(&var, false)? as u32;
-                    let val_slot = scope.declare(&val_var, false)? as u32;
+                    let item_slot = scope.declare_temp()? as u32;
+                    let key_slot = scope.declare(var, false)? as u32;
+                    let val_slot = scope.declare(v2, false)? as u32;
 
                     self.gen_expr(iterable, scope)?;
                     self.bc.dup();
@@ -979,41 +960,43 @@ impl<'a> CodeGen<'a> {
 
                     self.emit_label(&start_label);
                     self.bc.load(it_slot);
-                    self.bc.iter_next();
+                    self.bc.iter_next(); // top of stack is the EOF flag
                     self.emit_jz(&end_label);
-
-                    // key from iterator (leaves the key on the stack).
-                    self.bc.store(key_slot);
-                    // value = obj[key]
-                    self.bc.load(obj_slot);
-                    self.bc.load(key_slot);
+                    self.bc.store(item_slot);
+                    
+                    self.bc.load(item_slot);
+                    self.emit_const(Constant::Integer(0));
                     self.bc.get_attr();
+                    self.bc.store(key_slot);
+
+                    if var2.is_some() {
+                        self.bc.load(item_slot);
+                        self.emit_const(Constant::Integer(1));
+                        self.bc.get_attr();
+                        self.bc.store(val_slot);
+                    }
+
+                    self.gen_stmts(body, scope)?;
+                    self.emit_label(&cont_label);
+                    self.emit_jmp(&start_label);
+                    
+                    self.emit_label(&end_label);
+
+                    // destroy the temps
+                    self.bc.const_null();
+                    self.bc.store(obj_slot);
+                    self.bc.const_null();
+                    self.bc.store(it_slot);
+                    self.bc.const_null();
+                    self.bc.store(item_slot);
+                    self.bc.const_null();
+                    self.bc.store(key_slot);
+                    self.bc.const_null();
                     self.bc.store(val_slot);
 
-                    self.gen_stmts(body, scope)?;
-                    self.emit_label(&cont_label);
-                    self.emit_jmp(&start_label);
-                } else {
-                    // Single-variable iteration: for e in expr { ... }
-                    // Any iterable expression: range, array, string, object.
-                    let it_slot = scope.declare_temp()? as u32;
-                    let var_slot = scope.declare(&var, false)? as u32;
-
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.iter_new();
-                    self.bc.store(it_slot);
-
-                    self.emit_label(&start_label);
-                    self.bc.load(it_slot);
-                    self.bc.iter_next();
-                    self.emit_jz(&end_label);
-                    self.bc.store(var_slot);
-
-                    self.gen_stmts(body, scope)?;
-                    self.emit_label(&cont_label);
-                    self.emit_jmp(&start_label);
+                    
                 }
-                self.emit_label(&end_label);
+                
 
                 scope.loop_stack.pop();
                 scope.pop();
@@ -1566,13 +1549,13 @@ impl<'a> CodeGen<'a> {
                 // TODO: redesign this
                 // `.rev()` on a range/array compiles to the dedicated REVERSE
                 // opcode instead of a bound-method call, e.g. `(0..10).rev()`.
-                if let Expr::FieldAccess { object, field } = callee.as_ref() {
-                    if field == "rev" && args.is_empty() {
-                        self.gen_expr(object, scope)?;
-                        self.bc.reverse();
-                        return Ok(());
-                    }
-                }
+                // if let Expr::FieldAccess { object, field } = callee.as_ref() {
+                //     if field == "rev" && args.is_empty() {
+                //         self.gen_expr(object, scope)?;
+                //         self.bc.reverse();
+                //         return Ok(());
+                //     }
+                // }
                 // If callee is a simple Ident, use the existing name-resolution path.
                 if let Expr::Ident(name) = callee.as_ref() {
                     for arg in args {
@@ -1852,15 +1835,14 @@ impl<'a> CodeGen<'a> {
                 end,
                 inclusive,
             } => {
-                // Evaluate `start`, then `end`, then build the first-class range.
-                // RANGE pops end then start; RANGE_INC is the `..=` form.
                 self.gen_expr(start, scope)?;
                 self.gen_expr(end, scope)?;
                 if *inclusive {
-                    self.bc.range_inc();
+                    self.bc.const_true();
                 } else {
-                    self.bc.range();
+                    self.bc.const_false();
                 }
+                self.bc.range();
             }
             Expr::Lambda {
                 name,
@@ -1875,26 +1857,9 @@ impl<'a> CodeGen<'a> {
                 self.bc.get_attr();
             }
             Expr::IndexAccess { object, index } => {
-                // Runtime dispatch: array or object?
                 self.gen_expr(object, scope)?;
-                self.bc.dup();
-                self.bc.is_obj();
-                let arr_label = self.new_label("idx_arr_");
-                let merge_label = self.new_label("idx_merge_");
-                self.emit_jz(&arr_label);
-
-                // Object path: TOSTR index, GET_ATTR
                 self.gen_expr(index, scope)?;
-                // self.bc.tostr();
                 self.bc.get_attr();
-                self.emit_jmp(&merge_label);
-
-                // Array path: integer index, ARRAY_GET
-                self.emit_label(&arr_label);
-                self.gen_expr(index, scope)?;
-                self.bc.array_get();
-
-                self.emit_label(&merge_label);
             }
         }
         Ok(())

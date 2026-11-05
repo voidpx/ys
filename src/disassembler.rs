@@ -210,6 +210,7 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             |OpCode::CONST_9
             |OpCode::CONST_TRUE
             |OpCode::CONST_FALSE
+            | OpCode::CONST_NULL
             | OpCode::POP
             | OpCode::DUP
             | OpCode::ADD
@@ -435,6 +436,7 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::CONST_9 => "const_9",
         OpCode::CONST_TRUE => "const_true",
         OpCode::CONST_FALSE => "const_false",
+        OpCode::CONST_NULL => "const_null",
         OpCode::LOAD => "load",
         OpCode::STORE => "store",
         OpCode::LOAD_UPVALUE => "load_upvalue",

@@ -116,6 +116,9 @@ pub fn ys_type(
     let vti = args.id.unwrap_or_else(|| parse2::<Ident>(quote! {VT_OPAQUE}).unwrap());
 
     let mut get_attr = quote! {None};
+    let mut set_attr = quote! {None};
+    let mut iter = quote! {None};
+    let mut iter_next = quote! {None};
     let mut destructor = quote! {None};
     let mut entries = Vec::new();
     for item in &mut input_tok.items {
@@ -144,6 +147,15 @@ pub fn ys_type(
                 return false;
             } else if attr.path().is_ident("get_attr") {
                 get_attr = quote! {Some(#self_ty::#method_name)};
+                return false;
+            } else if attr.path().is_ident("set_attr") {
+                set_attr = quote! {Some(#self_ty::#method_name)};
+                return false;
+            } else if attr.path().is_ident("iterator") {
+                iter = quote! {Some(#self_ty::#method_name)};
+                return false;
+            } else if attr.path().is_ident("iter_next") {
+                iter_next = quote! {Some(#self_ty::#method_name)};
                 return false;
             } else if attr.path().is_ident("destructor") {
                 destructor = quote! {Some(#self_ty::#method_name)};
@@ -179,6 +191,9 @@ pub fn ys_type(
         pub static #tp_obj_id: LazyLock<&'static YsObjectType<#vt>> = LazyLock::new(|| {
             let mut t = YsObjectType::<#vt>::new(#tn, #md, #vti);
             t.get_attr = #get_attr;
+            t.set_attr = #set_attr;
+            t.iter = #iter;
+            t.iter_next = #iter_next;
             t.destructor = #destructor;
             t
         });

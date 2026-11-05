@@ -156,6 +156,9 @@ impl ByteCodeBuilder {
     /// Emit `const_false` (1 byte).
     pub fn const_false(&mut self) { self.emit_op_code(OpCode::CONST_FALSE as u8); }
 
+        /// Emit `const_null` (1 byte).
+    pub fn const_null(&mut self) { self.emit_op_code(OpCode::CONST_NULL as u8); }
+
     // call or async call, e.g. yr
     pub fn call(&mut self, num_args: u32, yr: bool) {
         self.emit_op_code(if yr {OpCode::YR} else {OpCode::CALL} as u8);
