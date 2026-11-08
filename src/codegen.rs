@@ -1188,6 +1188,9 @@ impl<'a> CodeGen<'a> {
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         self.gen_stmts(catch_body, scope)?;
+                        // release the error at the end of the catch block
+                        self.bc.const_null();
+                        self.bc.store(slot);
                         scope.pop();
                         if let Some(ref fl) = finally_label {
                             self.emit_jmp(fl);

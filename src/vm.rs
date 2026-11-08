@@ -254,7 +254,7 @@ impl YsVM {
         callable: Callable,
         args: Vec<Value>,
         add_to_runq: bool,
-    ) -> Result<Arc<YsRoutine>, YsError> {
+    ) -> YsResult<Arc<YsRoutine>> {
         let mut r = Arc::new(YsRoutine::new(callable.clone(), args.clone()));
 
         let id = r.as_ref() as *const YsRoutine as u64;
@@ -291,13 +291,14 @@ impl YsVM {
         self: &Arc<Self>,
         module: &Module,
         module_idx: usize,
-    ) -> Result<Option<Value>, YsError> {
+    ) -> YsResult<Option<Value>> {
         let mut ret_value: Option<Value> = None;
         if module.ex_module.is_none() {
             let f = module.load_function("__init__@0").ok_or_else(|| {
                 runtime_error!("Module init function not found: {}", &module.name)
             })?;
-            let r = self.call_func(module_idx, f.0, Vec::new())?;
+            let r = self.call_func(Callable::Func(Func {module_idx: module_idx as u32, 
+                func_idx: f.0 as u32}), Vec::new())?;
             match r {
                 CallResult::Return(ret) => {
                     ret_value = ret;
@@ -329,7 +330,7 @@ impl YsVM {
         self: &Arc<Self>,
         m: &'static Module,
         path: Option<&str>,
-    ) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
+    ) -> YsResult<(LoadedModule, usize, Option<Value>)> {
         let idx: usize;
         {
             let mut lock = self.modules.write().unwrap();
@@ -355,8 +356,8 @@ impl YsVM {
     fn do_for_each_loader<P>(
         self: &Arc<Self>,
         p: P,
-        f: impl Fn(&dyn ModuleLoader, P) -> Result<Module, YsError>,
-    ) -> Result<&'static Module, YsError>
+        f: impl Fn(&dyn ModuleLoader, P) -> YsResult<Module>,
+    ) -> YsResult<&'static Module>
     where
         P: Copy,
     {
@@ -374,19 +375,18 @@ impl YsVM {
         if let Some(e) = err {
             return Err(e);
         } else {
-            return Err(YsError::with_kind_message(
-                VMError,
-                "No module loader".to_string(),
+            return Err(vm_error!(
+                "No module loader"
             ));
         }
     }
 
-    fn load_module_from_path(self: &Arc<Self>, path: &str) -> Result<&'static Module, YsError> {
+    fn load_module_from_path(self: &Arc<Self>, path: &str) -> YsResult<&'static Module> {
         let m = self.do_for_each_loader(path, |l, p| l.resolve_load(p))?;
         Ok(m)
     }
 
-    fn load_module_from_bc(self: &Arc<Self>, bc: &[u8]) -> Result<&'static Module, YsError> {
+    fn load_module_from_bc(self: &Arc<Self>, bc: &[u8]) -> YsResult<&'static Module> {
         let m = self.do_for_each_loader(bc, |l, b| {
             let mut r: &[u8] = b;
             l.load_module(&mut r)
@@ -402,7 +402,7 @@ impl YsVM {
     pub fn load_module(
         self: &Arc<Self>,
         path: &str,
-    ) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
+    ) -> YsResult<(LoadedModule, usize, Option<Value>)> {
         {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
@@ -419,7 +419,7 @@ impl YsVM {
     pub fn load_module_bc(
         self: &Arc<Self>,
         bc: &[u8],
-    ) -> Result<(LoadedModule, usize, Option<Value>), YsError> {
+    ) -> YsResult<(LoadedModule, usize, Option<Value>)> {
         let m = self.load_module_from_bc(bc)?;
         self.init_add_module(m, None)
     }
@@ -525,7 +525,7 @@ impl YsVM {
     /// Unlike [`run_bc`](Self::run_bc) this does not print or swallow the error,
     /// which makes it suitable for callers that need to react to failures (tests,
     /// tooling). Spawned Y routines are awaited until they stop.
-    pub fn try_run_bc(self: Arc<Self>, bc: &[u8]) -> Result<u8, YsError> {
+    pub fn try_run_bc(self: Arc<Self>, bc: &[u8]) -> YsResult<u8> {
         self.init();
         let (_, _, ret) = self.load_module_bc(bc)?;
         self.wait_for_routines();
@@ -577,18 +577,14 @@ impl YsVM {
 
     pub fn call_func(
         self: &Arc<Self>,
-        module_idx: usize,
-        func_idx: usize,
+        callable: Callable,
         args: Vec<Value>,
-    ) -> Result<CallResult, YsError> {
-        let closure = Callable::Func(Func {
-            module_idx: module_idx as u32,
-            func_idx: func_idx as u32,
-        });
+    ) -> YsResult<CallResult> {
 
-        let mut yr = self.new_yr(closure, args, false)?;
+        let mut yr = self.new_yr(callable, args, false)?;
         let id = yr.id;
 
+        // first yr is the main yr
         if self.main_yr_id.load(Relaxed) == 0 {
             self.main_yr_id.store(id, Relaxed);
         }
@@ -604,6 +600,10 @@ impl YsVM {
                 let _r = yr.lock();
                 let s = yr.state();
                 if s.state == STOPPED {
+                    self.ys_routines.do_mut(|m| {
+                        m.remove(&id);
+                    }, 
+                    Notify::All);
                     if let Some(ref e) = s.error {
                         return Err(e.clone());
                     } else {
@@ -638,7 +638,7 @@ impl YsVM {
         self: &Arc<Self>,
         yr: Arc<YsRoutine>,
         no_yield: bool,
-    ) -> Result<(), YsError> {
+    ) -> YsResult<()> {
         set_cur_yr(Some(yr.clone()));
         let ret = self.run_yroutine0(yr, no_yield);
         set_cur_yr(None);
@@ -675,11 +675,11 @@ impl YsVM {
     }
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
-    pub fn run_yroutine0(
+    fn run_yroutine0(
         self: &Arc<Self>,
         yr: Arc<YsRoutine>,
         no_yield: bool,
-    ) -> Result<(), YsError> {
+    ) -> YsResult<()> {
         let _lock = yr.lock();
         let r = yr.state();
 
@@ -791,7 +791,7 @@ impl YsVM {
         false
     }
 
-    pub fn get_module(&self, idx: usize) -> Result<LoadedModule, YsError> {
+    pub fn get_module(&self, idx: usize) -> YsResult<LoadedModule> {
         let mlist = &*self.modules.read().unwrap();
         let m = *mlist.modules.get(idx).ok_or_else(|| {
             YsError::with_kind_message(VMError, format!("Module not found, idx: {}", idx))
@@ -800,23 +800,11 @@ impl YsVM {
     }
 
     fn pop_frame(&self, call_stack: &mut CallStack) {
-        // pop first so that it won't prevent garbage collection of objects referenced by the frame
         let frame = call_stack.frames.pop().unwrap();
         frame.done();
-        // Always close upvalues referenced by the frame's local variables.
-        // A frame can have upvalue references in its locals even when its
-        // own closure has no captured variables (e.g. when a nested closure
-        // captured the variable and the intermediate function doesn't).
-
-        // frame.close_upvalues();
-
-        // frame.local_variables.iter().for_each(|(v, u)| {
-        //     // u.put();
-        //     // v.put();
-        // });
     }
 
-    fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> Result<u32, YsError> {
+    fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> YsResult<u32> {
         if frame.ip + 4 > func.instructions.len() {
             return Err(YsError::with_kind_message(
                 VMError,
@@ -1153,7 +1141,7 @@ impl YsVM {
                                 |reg| {
                                     reg.remove(&y.id);
                                 },
-                                Notify::None,
+                                Notify::All,
                             );
                         } else {
                             let me = cur.clone();
@@ -1296,21 +1284,18 @@ impl YsVM {
             }
             OpCode::ITER_NEXT => {
                 let it = stack.pop()?;
-                let r = IteratorType::next(it, &[]);
+                let tp = Self::do_on_err(|| it.get_obj_type(), || {it.put();})?;
+                let r = Self::do_on_err(|| tp.iter_next.unwrap()(it), || {it.put();} )?;
                 match r {
-                    Ok(ret) => {
-                        let v = match ret {
-                            CallResult::Return(val) => {
-                                val.unwrap()
-                            }
-                            _ => unimplemented!()
-                        };
-                        stack.push(v);
-                        stack.push(Value::bool(true));
-                    },
-                    _ => {
-                        stack.push(Value::bool(false));
+                    CallResult::Return(val) => {
+                        if let Some(ret) = val {
+                            stack.push(ret);
+                            stack.push(Value::bool(true));
+                        } else {
+                            stack.push(Value::bool(false));
+                        }
                     }
+                    _ => unimplemented!()
                 };
                 it.put();
             }

@@ -24,14 +24,11 @@ use std::{fs, io::Read};
 use std::path::PathBuf;
 use std::process;
 
-use clap::{Error, Parser, Subcommand};
-use libc::passwd;
+use clap::{Parser, Subcommand};
 use rustyline::history::FileHistory;
 
-use crate::codegen::CodeGen;
-use crate::module::ModuleBuilder;
 use crate::parser::Expr;
-use crate::{compiler::{compile, compile_to_module}, lexer::{Lexer, Token}, module::Module, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
+use crate::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]

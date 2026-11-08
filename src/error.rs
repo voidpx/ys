@@ -13,13 +13,6 @@ macro_rules! argument_error {
 }
 
 #[macro_export]
-macro_rules! stopiter_error {
-    ($($arg:tt)*) => {
-        crate::error::YsError::with_kind_message(crate::error::YsErrorKind::StopIteration, format!($($arg)*))
-    };
-}
-
-#[macro_export]
 macro_rules! type_error {
     ($($arg:tt)*) => {
         crate::error::YsError::with_kind_message(crate::error::YsErrorKind::TypeError, format!($($arg)*))
@@ -76,6 +69,13 @@ macro_rules! index_out_of_bounds_error {
 }
 
 #[macro_export]
+macro_rules! endofiter_error {
+    ($($arg:tt)*) => {
+        crate::error::YsError::with_kind_message(crate::error::YsErrorKind::EndOfIterator, format!($($arg)*))
+    };
+}
+
+#[macro_export]
 macro_rules! custom_error {
     ($kind:expr, $($arg:tt)*) => {
         crate::error::YsError::with_kind_message(
@@ -97,7 +97,7 @@ pub enum YsErrorKind {
     IndexOutOfBounds,
     IllegalArgument,
     NullPointer,
-    StopIteration,
+    EndOfIterator,
     CustomError(String),
 }
 
@@ -114,7 +114,7 @@ impl From<&str> for YsErrorKind {
             "IndexOutOfBounds" => Self::IndexOutOfBounds,
             "IllegalArgument" => Self::IllegalArgument,
             "NullPointer" => Self::NullPointer,
-            "StopIteration" => Self::StopIteration,
+            "EndOfIterator" => Self::EndOfIterator,
             _ => Self::CustomError(value.to_string()),
         }
     }
@@ -135,7 +135,7 @@ impl Deref for YsErrorKind {
             Self::IndexOutOfBounds => "IndexOutOfBounds",
             Self::IllegalArgument => "IllegalArgument",
             Self::NullPointer => "NullPointer",
-            Self::StopIteration => "StopIteration",
+            Self::EndOfIterator => "EndOfIterator",
             Self::CustomError(s) => s.as_str(),
         }
     }
