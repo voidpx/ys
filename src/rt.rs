@@ -863,6 +863,13 @@ impl UpValue {
     pub fn close(&mut self, value: Value) {
         *self = UpValue::Closed(value.get());
     }
+
+    pub fn close_on_stack(&mut self, stack: &CallStack) {
+        if let UpValue::Open { frame_index, slot_index } = self {
+            let v = &stack.frames[*frame_index].local_variables[*slot_index];
+            self.close(v.0);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1580,15 +1587,6 @@ impl NullType {}
 
 #[ys_type(i64, "Integer", VT_INTEGER)]
 impl IntegerType {
-    // #[encode_mcall]
-    // pub fn e_mcall(mcall: MethodCall) -> YsResult<Value> {
-    //     todo!()
-    // }
-
-    // #[decode_mcall]
-    // pub fn d_mcall(mcall: Value) -> YsResult<MethodCall> {
-    //     todo!()
-    // }
 
     #[method("+")]
     pub fn add(this: Value, args: &[Value]) -> YsResult<CallResult> {
@@ -1623,7 +1621,7 @@ impl IntegerType {
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0])?)))
+        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0]).unwrap_or(Value::bool(false)))))
     }
 
     #[method("<")]
@@ -1646,6 +1644,39 @@ impl IntegerType {
         Ok(CallResult::Return(Some(Value::bool(
             if this.get_int()? == 0 { false } else { true },
         ))))
+    }
+
+    #[method]
+    pub fn abs(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        Ok(CallResult::Return(Some(Value::int(this.get_int()?.abs()))))
+    }
+
+    #[method]
+    pub fn max(this: Value, args: &[Value]) -> YsResult<CallResult> {
+       numeric_max(this, args)
+    }
+
+    #[method]
+    pub fn min(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        numeric_min(this, args)
+    }
+}
+
+fn numeric_max(this: Value, args: &[Value]) -> YsResult<CallResult> {
+    check_args(args, 1)?;
+    if numeric_less_than(&this, &args[0])?.get_bool()? {
+        Ok(CallResult::Return(Some(args[0])))
+    } else {
+        Ok(CallResult::Return(Some(this)))
+    }
+}
+
+fn numeric_min(this: Value, args: &[Value]) -> YsResult<CallResult> {
+    check_args(args, 1)?;
+    if numeric_less_than(&args[0], &this)?.get_bool()? {
+        Ok(CallResult::Return(Some(args[0])))
+    } else {
+        Ok(CallResult::Return(Some(this)))
     }
 }
 
@@ -1684,7 +1715,7 @@ impl FloatType {
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0])?)))
+        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0]).unwrap_or(Value::bool(false)))))
     }
 
     #[method("<")]
@@ -1707,6 +1738,21 @@ impl FloatType {
         Ok(CallResult::Return(Some(Value::bool(
             if this.get_float()? == 0. { false } else { true },
         ))))
+    }
+
+    #[method]
+    pub fn abs(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        Ok(CallResult::Return(Some(Value::float(this.get_float()?.abs()))))
+    }
+
+    #[method]
+    pub fn max(this: Value, args: &[Value]) -> YsResult<CallResult> {
+       numeric_max(this, args)
+    }
+
+    #[method]
+    pub fn min(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        numeric_min(this, args)
     }
 }
 
@@ -1908,6 +1954,52 @@ impl StringType {
     pub fn to_byte_array(this: Value, args: &[Value]) -> YsResult<CallResult> {
         StrType::to_byte_array(this, args)
     }
+
+    #[iterator]
+    fn iterator(this: Value) -> YsResult<Value> {
+        let it = Iterator{source: this.get(), state: 0 as *const (), func: None};
+        Ok(Value::iterator(it))
+    }
+
+    #[method]
+    fn iter(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let it = Self::iterator(this)?;
+        Ok(CallResult::Return(Some(it)))
+    }
+
+    #[method("$iter_next")]
+    pub fn __iter_next(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let it = Self::iter_next(this)?;
+        match it {
+            CallResult::Return(v) => {
+                match v {
+                    Some(r) => {
+                        let arr = r.get_array()?;
+                        let ret = arr[0].get();
+                        r.put();
+                        return Ok(CallResult::Return(Some(ret)));
+                    }
+                    None => {return Err(endofiter_error!("EOI"));}
+                }
+            }
+            _ => {return Ok(it);}
+        }
+    }
+
+    #[iter_next]
+    fn iter_next(this: Value) -> YsResult<CallResult> {
+        let it = this.get_iterator()?;
+        let str = it.source.get_str()?;
+        let pos = it.state as usize;
+        if pos >= str.len() {
+            return Ok(CallResult::Return(None));
+        }
+        let mut ret = Vec::with_capacity(2);
+        ret.push(Value::int(str.as_bytes()[pos].into()));
+        ret.push(Value::int(pos as i64));
+        it.state = (pos + 1) as *const ();
+        Ok(CallResult::Return(Some(Value::array(ret))))
+    }
 }
 
 // for the macro to work
@@ -2048,6 +2140,13 @@ impl ArrayType {
         let a = this.get_array()?;
         a.push(args[0].get());
         Ok(CallResult::Return(Some(this.get())))
+    }
+
+    #[method]
+    pub fn rev(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let a = this.get_array()?;
+        let r: Vec<Value> = a.iter().rev().cloned().map(|v| v.get()).collect();
+        Ok(CallResult::Return(Some(Value::array(r))))
     }
 
     #[method]

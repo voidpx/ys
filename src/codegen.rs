@@ -14,24 +14,62 @@ struct VarInfo {
     is_const: bool,
 }
 
+/// Where control resumes after a `finally` chain runs because of an early exit.
+#[derive(Debug, Clone)]
+enum CleanupResume {
+    /// Continue at a loop label (`break` / `continue`).
+    Jump(String),
+    /// Push the value held in this frame slot and return (`return`).
+    Return(u32),
+}
+
+/// A deferred copy of an enclosing `finally` chain.
+///
+/// `break` / `continue` / `return` inside a `try` cannot simply `JMP` past the
+/// `finally` body, so they jump to a pad that runs the cleanups and then
+/// resumes. Pads are emitted after the `finally` body (which always ends in
+/// `EXIT_FINALLY`) and therefore outside the protected region: an exception
+/// raised while a cleanup runs propagates to the *enclosing* handlers instead of
+/// being caught by the `try` being unwound.
+#[derive(Debug, Clone)]
+struct CleanupPad {
+    label: String,
+    /// Index in `Scope::pending_finally` of the outermost cleanup to run.
+    start: usize,
+    resume: CleanupResume,
+}
+
+/// An enclosing `try` block that has a `finally` clause.
+#[derive(Debug, Clone)]
+struct FinallyCtx {
+    /// The `finally` body to re-run when control leaves the region early.
+    block: Vec<Stmt>,
+    pads: Vec<CleanupPad>,
+}
+
+/// function scope
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     vars: Vec<HashMap<String, VarInfo>>,
     next_slot: usize,
-    loop_stack: Vec<(String, String)>,
+    /// (continue label, break label, length of `pending_finally` at loop entry)
+    loop_stack: Vec<(String, String, usize)>,
+    /// Enclosing `try`/`finally` regions, innermost last.
+    pending_finally: Vec<FinallyCtx>,
     /// Variables captured from enclosing scopes, in order (upvalue slot index = position).
     captures: Vec<String>,
 }
 
 impl Scope {
-    fn new() -> Self {
-        Scope {
-            vars: vec![HashMap::new()],
-            next_slot: 0,
-            loop_stack: Vec::new(),
-            captures: Vec::new(),
-        }
-    }
+    // fn new() -> Self {
+    //     Scope {
+    //         vars: vec![HashMap::new()],
+    //         next_slot: 0,
+    //         loop_stack: Vec::new(),
+    //         pending_finally: Vec::new(),
+    //         captures: Vec::new(),
+    //     }
+    // }
 
     fn with_params(params: &[String]) -> Self {
         let mut map = HashMap::new();
@@ -48,6 +86,7 @@ impl Scope {
             vars: vec![map],
             next_slot: params.len(),
             loop_stack: Vec::new(),
+            pending_finally: Vec::new(),
             captures: Vec::new(),
         }
     }
@@ -55,8 +94,14 @@ impl Scope {
     fn push(&mut self) {
         self.vars.push(HashMap::new());
     }
-    fn pop(&mut self) {
-        self.vars.pop();
+    fn pop(&mut self, cg: &mut CodeGen) -> String {
+        let s = self.vars.pop().unwrap();
+        let label = cg.new_label("__cleanup");
+        cg.emit_label(&label);
+        s.iter().for_each(|(_, v)| {
+            cg.bc.drop_var(v.slot as u32);
+        });
+        label
     }
 
     fn declare(&mut self, name: &str, is_const: bool) -> Result<usize, String> {
@@ -109,12 +154,12 @@ impl Scope {
     }
 
     pub fn cleaup(&mut self) {
-        while self.vars.len() > 1 {
+        while self.vars.len() > 1 { // keep the outermost/module level vars
             self.vars.pop();
         }
         self.captures = Vec::new();
         self.loop_stack = Vec::new();
-
+        self.pending_finally = Vec::new();
     }
 }
 
@@ -587,7 +632,7 @@ impl<'a> CodeGen<'a> {
             Some(OpCode::RET) | Some(OpCode::HALT)
         );
         if !terminated {
-            self.emit_const(Constant::Null);
+            self.bc.const_null();
             self.bc.ret();
         }
     }
@@ -610,6 +655,70 @@ impl<'a> CodeGen<'a> {
             self.patches.push((pos, label.to_string()));
             self.bc.jz(0); // placeholder
         }
+    }
+
+    /// Emit inline copies of the pending `finally` blocks `start..` (innermost
+    /// first), so control leaving the region early still runs them.
+    fn gen_pending_finally(&mut self, scope: &mut Scope, start: usize) -> Result<(), String> {
+        let mut idx = scope.pending_finally.len();
+        while idx > start {
+            idx -= 1;
+            let block = scope.pending_finally[idx].block.clone();
+            // This block and everything nested inside it have been consumed;
+            // only the enclosing blocks may still run if it exits early.
+            let inner = scope.pending_finally.split_off(idx);
+            scope.push();
+            let result = self.gen_stmts(&block, scope);
+            scope.pop(self);
+            scope.pending_finally.extend(inner);
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Jump to `target`, first running any `finally` blocks that enclose the
+    /// jump but are entered after `start` (the loop's cleanup depth).
+    fn emit_jump_with_cleanups(
+        &mut self,
+        scope: &mut Scope,
+        start: usize,
+        target: &str,
+    ) -> Result<(), String> {
+        if scope.pending_finally.len() <= start {
+            self.emit_jmp(target);
+            return Ok(());
+        }
+        let label = self.new_label("cleanup_");
+        self.emit_jmp(&label);
+        if let Some(ctx) = scope.pending_finally.last_mut() {
+            ctx.pads.push(CleanupPad {
+                label,
+                start,
+                resume: CleanupResume::Jump(target.to_string()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Emit the deferred cleanup pads of a `try`/`finally` region.
+    fn emit_cleanup_pads(&mut self, scope: &mut Scope, ctx: FinallyCtx) -> Result<(), String> {
+        let FinallyCtx { block, pads } = ctx;
+        for pad in pads {
+            self.emit_label(&pad.label);
+            scope.push();
+            let result = self.gen_stmts(&block, scope);
+            scope.pop(self);
+            result?;
+            self.gen_pending_finally(scope, pad.start)?;
+            match pad.resume {
+                CleanupResume::Jump(target) => self.emit_jmp(&target),
+                CleanupResume::Return(slot) => {
+                    self.bc.load(slot);
+                    self.bc.ret();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_patches(&mut self) -> Result<(), String> {
@@ -895,7 +1004,7 @@ impl<'a> CodeGen<'a> {
                 self.emit_jz(&next_label);
                 scope.push();
                 self.gen_stmts(then_block, scope)?;
-                scope.pop();
+                scope.pop(self);
                 self.emit_jmp(&end_label);
 
                 for (cond, block) in else_if_blocks {
@@ -905,14 +1014,14 @@ impl<'a> CodeGen<'a> {
                     self.emit_jz(&next_label);
                     scope.push();
                     self.gen_stmts(block, scope)?;
-                    scope.pop();
+                    scope.pop(self);
                     self.emit_jmp(&end_label);
                 }
                 self.emit_label(&next_label);
                 if let Some(block) = else_block {
                     scope.push();
                     self.gen_stmts(block, scope)?;
-                    scope.pop();
+                    scope.pop(self);
                 }
                 self.emit_label(&end_label);
             }
@@ -928,9 +1037,12 @@ impl<'a> CodeGen<'a> {
                 let end_label = self.new_label("loop_end_");
 
                 scope.push();
-                scope
-                    .loop_stack
-                    .push((cont_label.clone(), end_label.clone()));
+                let loop_cleanup_depth = scope.pending_finally.len();
+                scope.loop_stack.push((
+                    cont_label.clone(),
+                    end_label.clone(),
+                    loop_cleanup_depth,
+                ));
 
                 if var.is_empty() {
                     // Infinite loop: `for { ... }`
@@ -949,8 +1061,8 @@ impl<'a> CodeGen<'a> {
                     let obj_slot = scope.declare_temp()? as u32;
                     let it_slot = scope.declare_temp()? as u32;
                     let item_slot = scope.declare_temp()? as u32;
-                    let key_slot = scope.declare(var, false)? as u32;
-                    let val_slot = scope.declare(v2, false)? as u32;
+                    let v1_slot = scope.declare(var, false)? as u32;
+                    let v2_slot = scope.declare(v2, false)? as u32;
 
                     self.gen_expr(iterable, scope)?;
                     self.bc.dup();
@@ -967,14 +1079,12 @@ impl<'a> CodeGen<'a> {
                     self.bc.load(item_slot);
                     self.emit_const(Constant::Integer(0));
                     self.bc.get_attr();
-                    self.bc.store(key_slot);
+                    self.bc.store(v1_slot);
 
-                    if var2.is_some() {
-                        self.bc.load(item_slot);
-                        self.emit_const(Constant::Integer(1));
-                        self.bc.get_attr();
-                        self.bc.store(val_slot);
-                    }
+                    self.bc.load(item_slot);
+                    self.emit_const(Constant::Integer(1));
+                    self.bc.get_attr();
+                    self.bc.store(v2_slot);
 
                     self.gen_stmts(body, scope)?;
                     self.emit_label(&cont_label);
@@ -982,24 +1092,11 @@ impl<'a> CodeGen<'a> {
                     
                     self.emit_label(&end_label);
 
-                    // destroy the temps
-                    self.bc.const_null();
-                    self.bc.store(obj_slot);
-                    self.bc.const_null();
-                    self.bc.store(it_slot);
-                    self.bc.const_null();
-                    self.bc.store(item_slot);
-                    self.bc.const_null();
-                    self.bc.store(key_slot);
-                    self.bc.const_null();
-                    self.bc.store(val_slot);
-
-                    
                 }
                 
 
                 scope.loop_stack.pop();
-                scope.pop();
+                scope.pop(self);
             }
             Stmt::Return { value: expr, .. } => {
                 match expr {
@@ -1007,28 +1104,39 @@ impl<'a> CodeGen<'a> {
                         self.gen_expr(e, scope)?;
                     }
                     None => {
-                        self.emit_const(Constant::Null);
+                        self.bc.const_null();
                     }
                 }
-                self.bc.ret();
+                if scope.pending_finally.is_empty() {
+                    self.bc.ret();
+                } else {
+                    // Stash the value, run the `finally` blocks, then return it.
+                    let slot = scope.declare_temp()? as u32;
+                    self.bc.store(slot);
+                    let label = self.new_label("__cleanup_");
+                    self.emit_jmp(&label);
+                    scope.pending_finally.last_mut().unwrap().pads.push(CleanupPad {
+                        label,
+                        start: 0,
+                        resume: CleanupResume::Return(slot),
+                    });
+                }
             }
             Stmt::Break { .. } => {
-                let label = scope
+                let (_, label, cleanup_depth) = scope
                     .loop_stack
                     .last()
                     .ok_or_else(|| "'break' outside of loop".to_string())?
-                    .1
                     .clone();
-                self.emit_jmp(&label);
+                self.emit_jump_with_cleanups(scope, cleanup_depth, &label)?;
             }
             Stmt::Continue { .. } => {
-                let label = scope
+                let (label, _, cleanup_depth) = scope
                     .loop_stack
                     .last()
                     .ok_or_else(|| "'continue' outside of loop".to_string())?
-                    .0
                     .clone();
-                self.emit_jmp(&label);
+                self.emit_jump_with_cleanups(scope, cleanup_depth, &label)?;
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.gen_expr(expr, scope)?;
@@ -1107,9 +1215,14 @@ impl<'a> CodeGen<'a> {
                     let inner_start = self.bc.len() as u32;
                     let inner_depth = outer_depth + 1;
 
+                    scope.pending_finally.push(FinallyCtx {
+                        block: finally_block.clone().unwrap_or_default(),
+                        pads: Vec::new(),
+                    });
+
                     scope.push();
                     self.gen_stmts(try_block, scope)?;
-                    scope.pop();
+                    scope.pop(self);
 
                     let inner_end = self.bc.len() as u32;
                     if let Some(ref fl) = finally_label {
@@ -1122,11 +1235,13 @@ impl<'a> CodeGen<'a> {
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         self.gen_stmts(catch_body, scope)?;
-                        scope.pop();
+                        scope.pop(self);
                         if let Some(ref fl) = finally_label {
                             self.emit_jmp(fl);
                         }
                     }
+
+                    let ctx = scope.pending_finally.pop();
 
                     let outer_end = self.bc.len() as u32;
 
@@ -1157,19 +1272,29 @@ impl<'a> CodeGen<'a> {
                     if let Some(finally_body) = finally_block {
                         scope.push();
                         self.gen_stmts(finally_body, scope)?;
-                        scope.pop();
+                        scope.pop(self);
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
                         self.bc.exit_finally(0);
+                        if let Some(ctx) = ctx {
+                            self.emit_cleanup_pads(scope, ctx)?;
+                        }
                     }
                     self.emit_label(&after_label);
                     self.try_depth -= 1;
                 } else {
                     let start_ip = self.bc.len() as u32;
 
+                    if has_finally {
+                        scope.pending_finally.push(FinallyCtx {
+                            block: finally_block.clone().unwrap_or_default(),
+                            pads: Vec::new(),
+                        });
+                    }
+
                     scope.push();
                     self.gen_stmts(try_block, scope)?;
-                    scope.pop();
+                    scope.pop(self);
 
                     let end_ip = self.bc.len() as u32;
 
@@ -1191,11 +1316,17 @@ impl<'a> CodeGen<'a> {
                         // release the error at the end of the catch block
                         self.bc.const_null();
                         self.bc.store(slot);
-                        scope.pop();
+                        scope.pop(self);
                         if let Some(ref fl) = finally_label {
                             self.emit_jmp(fl);
                         }
                     }
+
+                    let ctx = if has_finally {
+                        scope.pending_finally.pop()
+                    } else {
+                        None
+                    };
 
                     if finally_label.is_some() {
                         let fl = finally_label.as_ref().unwrap();
@@ -1203,10 +1334,13 @@ impl<'a> CodeGen<'a> {
                         self.emit_label(fl);
                         scope.push();
                         self.gen_stmts(finally_body, scope)?;
-                        scope.pop();
+                        scope.pop(self);
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
                         self.bc.exit_finally(0);
+                        if let Some(ctx) = ctx {
+                            self.emit_cleanup_pads(scope, ctx)?;
+                        }
                     }
                     self.emit_label(&after_label);
 
@@ -1335,14 +1469,14 @@ impl<'a> CodeGen<'a> {
             }
 
             self.gen_stmts(&arm.body, scope)?;
-            scope.pop();
+            scope.pop(self);
 
             self.emit_jmp(&end_label);
             self.emit_label(&next_arm);
         }
 
         self.emit_label(&end_label);
-        scope.pop();
+        scope.pop(self);
         Ok(())
     }
 
@@ -1363,7 +1497,7 @@ impl<'a> CodeGen<'a> {
                 self.emit_const(Constant::Integer(*c as i64));
             }
             Expr::NullLit => {
-                self.emit_const(Constant::Null);
+                self.bc.const_null();
             }
             Expr::BoolLit(b) => {
                 self.emit_const(Constant::Bool(*b));
@@ -1549,16 +1683,6 @@ impl<'a> CodeGen<'a> {
                     Expr::Yr { .. } => true,
                     _ => unreachable!(),
                 };
-                // TODO: redesign this
-                // `.rev()` on a range/array compiles to the dedicated REVERSE
-                // opcode instead of a bound-method call, e.g. `(0..10).rev()`.
-                // if let Expr::FieldAccess { object, field } = callee.as_ref() {
-                //     if field == "rev" && args.is_empty() {
-                //         self.gen_expr(object, scope)?;
-                //         self.bc.reverse();
-                //         return Ok(());
-                //     }
-                // }
                 // If callee is a simple Ident, use the existing name-resolution path.
                 if let Expr::Ident(name) = callee.as_ref() {
                     for arg in args {
@@ -1660,80 +1784,60 @@ impl<'a> CodeGen<'a> {
                     None
                 };
 
-                if let Some(val_var) = var2 {
-                    // --- Two-var: [expr for k, v in obj] ---
-                    let obj_slot = scope.declare_temp()? as u32;
-                    let it_slot = scope.declare_temp()? as u32;
-                    let key_slot = scope.declare(var, false)? as u32;
-                    let val_slot = scope.declare(&val_var, false)? as u32;
-
-                    // Evaluate the iterable first so a loop variable shadowing an
-                    // outer name can't leak into the iterable expression.
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.dup();
-                    self.bc.store(obj_slot);
-                    self.bc.iter_new();
-                    self.bc.store(it_slot);
-
-                    self.emit_label(&loop_label);
-                    self.bc.load(it_slot);
-                    self.bc.iter_next();
-                    self.emit_jz(&end_label);
-                    self.bc.store(key_slot);
-                    // value = obj[key]
-                    self.bc.load(obj_slot);
-                    self.bc.load(key_slot);
-                    self.bc.get_attr();
-                    self.bc.store(val_slot);
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
-
-                    self.bc.load(result_slot);
-                    self.gen_expr(expr, scope)?;
-                    self.bc.array_push();
-                    self.bc.store(result_slot);
-
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-                    self.emit_jmp(&loop_label);
-                    self.emit_label(&end_label);
+                let v2 = if let Some(v) = var2 {
+                    v
                 } else {
-                    // --- Single-var: [expr for e in iterable] ---
-                    let it_slot = scope.declare_temp()? as u32;
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.iter_new();
-                    self.bc.store(it_slot);
-                    let var_slot = scope.declare(var, false)? as u32;
+                    "_"
+                };
 
-                    self.emit_label(&loop_label);
-                    self.bc.load(it_slot);
-                    self.bc.iter_next();
-                    self.emit_jz(&end_label);
-                    self.bc.store(var_slot);
+                let obj_slot = scope.declare_temp()? as u32;
+                let it_slot = scope.declare_temp()? as u32;
+                let item_slot = scope.declare_temp()? as u32;
+                let v1_slot = scope.declare(var, false)? as u32;
+                let v2_slot = scope.declare(v2, false)? as u32;
 
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
+                // Evaluate the iterable first so a loop variable shadowing an
+                // outer name can't leak into the iterable expression.
+                self.gen_expr(iterable, scope)?;
+                self.bc.dup();
+                self.bc.store(obj_slot);
+                self.bc.iter_new();
+                self.bc.store(it_slot);
 
-                    self.bc.load(result_slot);
-                    self.gen_expr(expr, scope)?;
-                    self.bc.array_push();
-                    self.bc.store(result_slot);
+                self.emit_label(&loop_label);
+                self.bc.load(it_slot);
+                self.bc.iter_next(); // returns [[value, ]bool] on the stack
+                self.emit_jz(&end_label);
 
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-                    self.emit_jmp(&loop_label);
-                    self.emit_label(&end_label);
+                self.bc.store(item_slot);
+                self.bc.load(item_slot);
+                self.emit_const(Constant::Integer(0));
+                self.bc.get_attr();
+                self.bc.store(v1_slot);
+
+                self.bc.load(item_slot);
+                self.emit_const(Constant::Integer(1));
+                self.bc.get_attr();
+                self.bc.store(v2_slot);
+
+                if let Some(cond) = condition {
+                    self.gen_expr(cond, scope)?;
+                    self.emit_jz(&skip_label.clone().unwrap());
                 }
-                // LOAD result
+
                 self.bc.load(result_slot);
-                scope.pop();
+                self.gen_expr(expr, scope)?;
+                self.bc.array_push();
+                self.bc.store(result_slot); // push returns self
+
+                if let Some(ref label) = skip_label {
+                    self.emit_label(label);
+                }
+                self.emit_jmp(&loop_label);
+                self.emit_label(&end_label);
+
+                self.bc.load(result_slot);
+                scope.pop(self);
             }
             Expr::ObjectComp {
                 key,
@@ -1757,81 +1861,61 @@ impl<'a> CodeGen<'a> {
                     None
                 };
 
-                if let Some(val_var) = var2 {
-                    // --- Two-var: {key: val for k, v in obj} ---
-                    let obj_slot = scope.declare_temp()? as u32;
-                    let it_slot = scope.declare_temp()? as u32;
-                    let key_slot = scope.declare(var, false)? as u32;
-                    let val_slot = scope.declare(&val_var, false)? as u32;
 
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.dup();
-                    self.bc.store(obj_slot);
-                    self.bc.iter_new();
-                    self.bc.store(it_slot);
-
-                    self.emit_label(&loop_label);
-                    self.bc.load(it_slot);
-                    self.bc.iter_next();
-                    self.emit_jz(&end_label);
-                    // key from iterator
-                    self.bc.store(key_slot);
-                    // value = obj[key]
-                    self.bc.load(obj_slot);
-                    self.bc.load(key_slot);
-                    self.bc.get_attr();
-                    self.bc.store(val_slot);
-
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
-
-                    self.bc.load(result_slot);
-                    self.gen_expr(key, scope)?;
-                    // self.bc.tostr();
-                    self.gen_expr(value, scope)?;
-                    self.bc.set_attr();
-
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-                    self.emit_jmp(&loop_label);
-                    self.emit_label(&end_label);
+                let v2 = if let Some(v) = var2 {
+                    v
                 } else {
-                    // --- Single-var: {key: val for e in iterable} ---
-                    let it_slot = scope.declare_temp()? as u32;
-                    self.gen_expr(iterable, scope)?;
-                    self.bc.iter_new();
-                    self.bc.store(it_slot);
-                    let var_slot = scope.declare(var, false)? as u32;
+                    "_"
+                };
 
-                    self.emit_label(&loop_label);
-                    self.bc.load(it_slot);
-                    self.bc.iter_next();
-                    self.emit_jz(&end_label);
-                    self.bc.store(var_slot);
+                let obj_slot = scope.declare_temp()? as u32;
+                let it_slot = scope.declare_temp()? as u32;
+                let item_slot = scope.declare_temp()? as u32;
+                let v1_slot = scope.declare(var, false)? as u32;
+                let v2_slot = scope.declare(v2, false)? as u32;
 
-                    if let Some(cond) = condition {
-                        self.gen_expr(cond, scope)?;
-                        self.emit_jz(&skip_label.clone().unwrap());
-                    }
+                // Evaluate the iterable first so a loop variable shadowing an
+                // outer name can't leak into the iterable expression.
+                self.gen_expr(iterable, scope)?;
+                self.bc.dup();
+                self.bc.store(obj_slot);
+                self.bc.iter_new();
+                self.bc.store(it_slot);
 
-                    self.bc.load(result_slot);
-                    self.gen_expr(key, scope)?;
-                    // self.bc.tostr();
-                    self.gen_expr(value, scope)?;
-                    self.bc.set_attr();
+                self.emit_label(&loop_label);
+                self.bc.load(it_slot);
+                self.bc.iter_next(); // returns [[value, ]bool] on the stack
+                self.emit_jz(&end_label);
 
-                    if let Some(ref label) = skip_label {
-                        self.emit_label(label);
-                    }
-                    self.emit_jmp(&loop_label);
-                    self.emit_label(&end_label);
+                self.bc.store(item_slot);
+                self.bc.load(item_slot);
+                self.emit_const(Constant::Integer(0));
+                self.bc.get_attr();
+                self.bc.store(v1_slot);
+
+                self.bc.load(item_slot);
+                self.emit_const(Constant::Integer(1));
+                self.bc.get_attr();
+                self.bc.store(v2_slot);
+
+                if let Some(cond) = condition {
+                    self.gen_expr(cond, scope)?;
+                    self.emit_jz(&skip_label.clone().unwrap());
                 }
-                // LOAD result
+
                 self.bc.load(result_slot);
-                scope.pop();
+                self.gen_expr(key, scope)?;
+                self.gen_expr(value, scope)?;
+                self.bc.set_attr();
+
+                if let Some(ref label) = skip_label {
+                    self.emit_label(label);
+                }
+                self.emit_jmp(&loop_label);
+                self.emit_label(&end_label);
+
+                self.bc.load(result_slot);
+                scope.pop(self);
             }
             Expr::Range {
                 start,

@@ -257,18 +257,22 @@ impl YsVM {
     ) -> YsResult<Arc<YsRoutine>> {
         let mut r = Arc::new(YsRoutine::new(callable.clone(), args.clone()));
 
+        // id is the address
         let id = r.as_ref() as *const YsRoutine as u64;
         Arc::get_mut(&mut r).unwrap().id = id;
 
-        // close upvalues of the closure
-        if let Some(cyr) = cur_yr() {
-            let s = cyr.state();
-            if let Some(f) = s.call_stack.frames.last_mut() {
-
-                // TODO: close upvalues
-                // f.close_upvalues();
+        match callable {
+            Callable::Closure(c) => {
+                let closure = c.get_closure()?;
+                let cyr = cur_yr();
+                for u in &closure.upvalues {
+                    let uv = u.get_upvalue()?;
+                    uv.close_on_stack(&cyr.as_ref().unwrap().state().call_stack);
+                }
             }
-        }
+            _ => {}
+        };
+
         // newly create, fine without locking
         r.state()
             .call_stack
@@ -1033,42 +1037,53 @@ impl YsVM {
                 let b = stack.pop()?;
                 let a = stack.pop()?;
                 let t = a.get_obj_type()?;
-                // fallback
-                #[inline]
-                fn eq(this: Value, args: &[Value]) -> YsResult<CallResult> {
-                    Ok(CallResult::Return(Some(Value::bool(this == args[0]))))
-                }
-                let op = match opcode {
-                    OpCode::ADD => t.operators.add,
-                    OpCode::SUB => t.operators.sub,
-                    OpCode::MUL => t.operators.mul,
-                    OpCode::DIV => t.operators.div,
-                    OpCode::MOD => t.operators.rem,
-                    OpCode::EQ => t.operators.eq.or_else(|| Some(eq)),
-                    OpCode::LT => t.operators.lt,
-                    _ => {
-                        return Err(vm_error!("unreachable"));
-                    }
-                };
-                if let Some(f) = op {
-                    let r = f(a, std::slice::from_ref(&b))?;
-                    if let CallResult::Return(Some(ret)) = r {
-                        stack.push(ret);
-                    } else {
-                        stack.push(Value::null());
-                    }
-                    a.put();
-                    b.put();
+                let ret;
+                if opcode == OpCode::EQ {
+                    let eqf = t.operators.eq;
+                    let eq = |this: Value, args: &[Value]| -> YsResult<CallResult> {
+                        if let Some(f) = eqf {
+                            let ret = f(this, args);
+                            if ret.is_ok() {
+                               return ret;
+                            }
+                        }
+                        Ok(CallResult::Return(Some(Value::bool(this == args[0]))))
+                    };
+                    ret = eq(a, std::slice::from_ref(&b)).unwrap();
                 } else {
-                    a.put();
-                    b.put();
-                    return Err(type_error!(
-                        "Invalid types for {}: {} and {}",
-                        opcode.to_string(),
-                        a,
-                        b
-                    ));
+                    let op = match opcode {
+                        OpCode::ADD => t.operators.add,
+                        OpCode::SUB => t.operators.sub,
+                        OpCode::MUL => t.operators.mul,
+                        OpCode::DIV => t.operators.div,
+                        OpCode::MOD => t.operators.rem,
+                        OpCode::LT => t.operators.lt,
+                        _ => unreachable!()
+                    };
+                    if let Some(f) = op {
+                        ret = f(a, std::slice::from_ref(&b))?;
+                    } else {
+                        // error path
+                        a.put();
+                        b.put();
+                        return Err(type_error!(
+                            "Invalid types for {}: {} and {}",
+                            opcode.to_string(),
+                            a,
+                            b
+                        ));
+                    }
                 }
+                if let CallResult::Return(Some(r)) = ret {
+                    stack.push(r);
+                    // TODO: handle other types of result
+                } else {
+                    stack.push(Value::null());
+                }
+
+                // continue path
+                a.put();
+                b.put();
             }
 
             OpCode::JMP => {
@@ -1197,16 +1212,10 @@ impl YsVM {
                     key.put();
                     obj.put();
                 };
-                // let key = Self::do_on_err(|| key_val.get_str(), || { out(); })?;
                 let tp = Self::do_on_err(|| obj.get_obj_type(), || {out();})?;
                 if let Some(setter) = tp.set_attr {
                     Self::do_on_err(|| setter(obj, key, val), || {out();})?;
                 };
-                // let obj_map = Self::do_on_err(|| obj_val.get_object(), || {out();})?;
-                // let old = obj_map.insert(key.to_string(), val);
-                // if let Some(o) = old {
-                //     o.put();
-                // }
                 out();
             }
 

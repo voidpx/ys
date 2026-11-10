@@ -453,7 +453,7 @@ use super::*;
             fn start_timer(&self)
                 -> io::Result<usize> 
                 {
-                    POLLER.register_oneshot_timer(Duration::from_secs(1), 
+                    POLLER.register_oneshot_timer(Duration::from_millis(100), 
                         self as *const P as *const (), |e|{
                             let r = unsafe {
                                  &mut *(e.data as *const P as *mut P)
@@ -467,7 +467,8 @@ use super::*;
         let p = P{a: 0};
         p.start_timer().unwrap();
         
-        thread::sleep(Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(500));
+        assert!(p.a >= 4 && p.a <= 5);
     }
 
 }
