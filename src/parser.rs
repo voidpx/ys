@@ -95,7 +95,7 @@ pub enum Stmt {
     Export { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, full_name: Option<String> },
     Try {
         try_block: Vec<Stmt>,
-        catch_block: Option<(String, Vec<Stmt>)>, // variable name and block
+        catch_block: Option<(Option<String>, Vec<Stmt>)>, // variable name and block
         finally_block: Option<Vec<Stmt>>,
         line: usize,
     },
@@ -441,11 +441,15 @@ impl Parser {
         // Parse optional catch block
         if *self.peek() == Token::Catch {
             self.advance(); // consume catch
-            self.expect(&Token::LParen)?;
-            let var_name = self.expect_ident()?;
-            self.expect(&Token::RParen)?;
+            let mut err_name = None;
+            if *self.peek() == Token::LParen {
+                self.expect(&Token::LParen)?;
+                let var_name = self.expect_ident()?;
+                err_name = Some(var_name);
+                self.expect(&Token::RParen)?;
+            }
             let block = self.parse_block()?;
-            catch_block = Some((var_name, block));
+            catch_block = Some((err_name, block));
         }
         
         // Parse optional finally block

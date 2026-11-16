@@ -243,13 +243,13 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     use rustyline::hint::Hinter;
     use rustyline::validate::{self, ValidationResult, Validator};
     use rustyline::{
-        Cmd, ConditionalEventHandler, Event, EventContext, EventHandler, KeyEvent, Movement,
-        RepeatCount,
+        Cmd, ConditionalEventHandler, Event, EventContext, EventHandler, KeyEvent, RepeatCount,
     };
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::{Arc, LazyLock, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock};
 
     const KEYWORDS: &[&str] = &[
         "let", "const", "fn", "if", "else", "match", "for", "return", "break", "continue", "try",
@@ -261,6 +261,10 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         highlighter: YsHL,
         declared: Rc<RefCell<Vec<String>>>,
         members: Rc<RefCell<HashMap<String, Vec<String>>>>,
+        /// Set when `}` is pressed, so `complete` handles the key.
+        brace_key: Arc<AtomicBool>,
+        /// Set by `complete` when the pending `}` closes a block.
+        dedent: Arc<AtomicBool>,
     }
 
     impl Helper for YsHelper {}
@@ -300,8 +304,15 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         }
     }
 
-    /// Tab candidate used when the cursor is not on a completable identifier:
-    /// a single replacement of a literal tab, which rustyline inserts verbatim.
+    /// One indentation level. Spaces are used instead of a tab character so
+    /// every level has exactly the same width: a tab is expanded against the
+    /// terminal's tab stops, and because the prompt already occupies columns,
+    /// the first level would be narrower than the following ones.
+    const INDENT: &str = "    ";
+
+    /// Tab candidate used when the cursor is not on a completable identifier
+    /// and not in the leading whitespace: a single replacement of a literal
+    /// tab, which rustyline inserts verbatim.
     fn literal_tab(pos: usize) -> (usize, Vec<Pair>) {
         (
             pos,
@@ -344,6 +355,26 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             pos: usize,
             _ctx: &Context<'_>,
         ) -> rustyline::Result<(usize, Vec<Pair>)> {
+            // `}` is routed through completion so `update` can apply the edit
+            // with `LineBuffer::replace`, which leaves the cursor after the
+            // inserted text (rustyline's `Cmd::Replace` leaves it before).
+            if self.brace_key.swap(false, Ordering::Relaxed) {
+                self.dedent.store(
+                    pos == line.len()
+                        && line.chars().all(char::is_whitespace)
+                        && line.ends_with(INDENT),
+                    Ordering::Relaxed,
+                );
+                return Ok((
+                    pos,
+                    vec![Pair {
+                        display: "}".to_string(),
+                        replacement: "}".to_string(),
+                    }],
+                ));
+            }
+            self.dedent.store(false, Ordering::Relaxed);
+
             let up_to_cursor = &line[..pos.min(line.len())];
             let start = up_to_cursor
                 .char_indices()
@@ -376,6 +407,19 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                     !partial.is_empty() && is_ident && at_word_start
                 };
             if !completable {
+                // Indent with spaces up to the next indentation stop so the
+                // width does not depend on the terminal's tab stops.
+                if up_to_cursor.chars().all(char::is_whitespace) {
+                    let col = up_to_cursor.chars().count();
+                    let pad = " ".repeat(INDENT.len() - col % INDENT.len());
+                    return Ok((
+                        pos,
+                        vec![Pair {
+                            display: pad.clone(),
+                            replacement: pad,
+                        }],
+                    ));
+                }
                 return Ok(literal_tab(pos));
             }
 
@@ -404,6 +448,23 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                 })
                 .collect();
             Ok((start, matches))
+        }
+
+        fn update(
+            &self,
+            line: &mut rustyline::line_buffer::LineBuffer,
+            start: usize,
+            elected: &str,
+            cl: &mut rustyline::Changeset,
+        ) {
+            if self.dedent.swap(false, Ordering::Relaxed) {
+                let len = line.len();
+                let text = format!("{}}}", &line.as_str()[..len - INDENT.len()]);
+                line.replace(0..len, &text, cl);
+            } else {
+                let end = line.pos();
+                line.replace(start..end, elected, cl);
+            }
         }
     }
 
@@ -518,45 +579,35 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         result
     }
 
-    /// Typing `}` at the start of an auto-indented continuation line removes
-    /// one indentation level, so closing braces line up with their block.
-    struct ClosingBrace {
-        indent: Arc<Mutex<String>>,
+    /// Routes `}` through completion: `Completer::update` applies the edit
+    /// with `LineBuffer::replace`, which places the cursor after the inserted
+    /// brace and can also remove one indentation level.
+    struct BraceKey {
+        pressed: Arc<AtomicBool>,
     }
 
-    impl ConditionalEventHandler for ClosingBrace {
+    impl ConditionalEventHandler for BraceKey {
         fn handle(
             &self,
             _evt: &Event,
             _n: RepeatCount,
             _positive: bool,
-            ctx: &EventContext<'_>,
+            _ctx: &EventContext<'_>,
         ) -> Option<Cmd> {
-            let indent = self.indent.lock().unwrap();
-            let line = ctx.line();
-            // Nothing typed yet on this line, and there is an indent to drop.
-            if !indent.is_empty()
-                && line == indent.as_str()
-                && ctx.pos() == line.len()
-                && indent.ends_with('\t')
-            {
-                Some(Cmd::Replace(
-                    Movement::BackwardChar(1),
-                    Some("}".to_string()),
-                ))
-            } else {
-                None
-            }
+            self.pressed.store(true, Ordering::Relaxed);
+            Some(Cmd::Complete)
         }
     }
 
     let declared = Rc::new(RefCell::new(Vec::<String>::new()));
     let members = Rc::new(RefCell::new(HashMap::<String, Vec<String>>::new()));
-    let line_indent = Arc::new(Mutex::new(String::new()));
+    let brace_key = Arc::new(AtomicBool::new(false));
     let helper = YsHelper {
         highlighter: YsHL,
         declared: declared.clone(),
         members: members.clone(),
+        brace_key: brace_key.clone(),
+        dedent: Arc::new(AtomicBool::new(false)),
     };
 
     let config = rustyline::Config::builder()
@@ -569,9 +620,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     rl.set_helper(Some(helper));
     rl.bind_sequence(
         KeyEvent::from('}'),
-        EventHandler::Conditional(Box::new(ClosingBrace {
-            indent: line_indent.clone(),
-        })),
+        EventHandler::Conditional(Box::new(BraceKey { pressed: brace_key })),
     );
     let _ = rl.load_history(".ys_history");
 
@@ -587,7 +636,6 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         init_file: Option<&'a str>,
         declared: Rc<RefCell<Vec<String>>>,
         members: Rc<RefCell<HashMap<String, Vec<String>>>>,
-        line_indent: Arc<Mutex<String>>,
     }
     
     unsafe impl<'a> Sync for SourceReader<'a> {}
@@ -622,7 +670,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         let last_line = buffer.lines().last().unwrap_or("");
         let indent = &last_line[..last_line.len() - last_line.trim_start().len()];
         if open_block {
-            format!("{indent}\t")
+            format!("{indent}{INDENT}")
         } else {
             indent.to_string()
         }
@@ -634,7 +682,6 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             file: Option<&'a str>,
             declared: Rc<RefCell<Vec<String>>>,
             members: Rc<RefCell<HashMap<String, Vec<String>>>>,
-            line_indent: Arc<Mutex<String>>,
         ) -> Self {
             Self {
                 rl,
@@ -642,7 +689,6 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                 init_file: file,
                 declared,
                 members,
-                line_indent,
             }
         }
 
@@ -723,7 +769,6 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                 // Continuation lines keep the previous indentation, plus one
                 // level when the previous line opened a block.
                 let indent = next_indent(&buffer, open_block);
-                *self.line_indent.lock().unwrap() = indent.clone();
                 match self.rl.readline_with_initial(prompt, (indent.as_str(), "")) {
                     Ok(line) => {
                         let trimmed = line.trim();
@@ -816,7 +861,6 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         file,
         declared.clone(),
         members.clone(),
-        line_indent.clone(),
     ))));
     _ = repl.run();
 
@@ -892,7 +936,9 @@ fn collect_declared_names(
             } => {
                 collect_declared_names(try_block, names, members);
                 if let Some((var, block)) = catch_block {
-                    add(var, names);
+                    if let Some(n) = var {
+                        add(n, names);
+                    }
                     collect_declared_names(block, names, members);
                 }
                 if let Some(block) = finally_block {

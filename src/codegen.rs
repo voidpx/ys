@@ -350,7 +350,9 @@ impl<'a> CaptureAnalyzer<'a> {
                 scopes.pop();
                 if let Some((var, block)) = catch_block {
                     scopes.push(ScopeSet::new());
-                    scopes.last_mut().unwrap().insert(var.clone());
+                    if let Some(n) = var {
+                        scopes.last_mut().unwrap().insert(n.clone());
+                    }
                     self.analyze_stmts(fn_name, block, scopes, captures);
                     scopes.pop();
                 }
@@ -645,34 +647,29 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    fn emit_jmp(&mut self, label: &str) {
+    fn emit_jmp_to_label<F>(&mut self, label: &str, emitter: F)
+    where F: Fn(&mut CodeGen, u32)
+    {
         if let Some(&offset) = self.labels.get(label) {
+            emitter(self, offset);
             self.bc.jmp(offset);
         } else {
             let pos = self.bc.len() + 1; // +1: after the JMP opcode byte
             self.patches.push((pos, label.to_string()));
-            self.bc.jmp(0); // placeholder
+            emitter(self, 0);
         }
+    }
+
+    fn emit_jmp(&mut self, label: &str) {
+        self.emit_jmp_to_label(label, |cg, offset|{cg.bc.jmp(offset);});
     }
 
     fn emit_call_finally(&mut self, label: &str) {
-        if let Some(&offset) = self.labels.get(label) {
-            self.bc.jmp(offset);
-        } else {
-            let pos = self.bc.len() + 1; // +1: after the JMP opcode byte
-            self.patches.push((pos, label.to_string()));
-            self.bc.call_finally(0); // placeholder
-        }
+        self.emit_jmp_to_label(label, |cg, offset|{cg.bc.call_finally(offset);});
     }
 
     fn emit_jz(&mut self, label: &str) {
-        if let Some(&offset) = self.labels.get(label) {
-            self.bc.jz(offset);
-        } else {
-            let pos = self.bc.len() + 1; // +1: after the JZ opcode byte
-            self.patches.push((pos, label.to_string()));
-            self.bc.jz(0); // placeholder
-        }
+        self.emit_jmp_to_label(label, |cg, offset|{cg.bc.jz(offset);});
     }
 
     fn resolve_patches(&mut self) -> Result<(), String> {
@@ -1180,66 +1177,61 @@ impl<'a> CodeGen<'a> {
                     None
                 };
 
-                let has_catch = catch_block.is_some();
-                let has_finally = finally_block.is_some();
-                let depth = self.try_depth;
-                self.try_depth += 1;
+                let outer_start = self.bc.len() as u32;
+                let inner_start = outer_start;
+                let outer_depth = self.try_depth;
+                let inner_depth = outer_depth + 1;
 
-                if has_catch && has_finally {
+                let levels: u32 = if catch_label.is_some() && finally_label.is_some() { 2 } else { 1 };
+                self.try_depth += levels;
+
+
+                scope.push(BlockScopeType::Try {
+                    fin_label: finally_label.clone(),
+                });
+                self.gen_stmts(try_block, scope)?;
+                scope.pop(self);
+
+                let inner_end = self.bc.len() as u32;
+                
+                if let Some(ref fl) = finally_label {
+                    self.emit_jmp(fl);
+                } else if catch_label.is_some() {
+                    self.emit_jmp(&after_label);
+                }
+                
+                if let Some(ref cl) = catch_label {
                     let (var_name, catch_body) = catch_block.as_ref().unwrap();
-                    let outer_start = self.bc.len() as u32;
-                    let outer_depth = depth;
-                    self.try_depth += 1;
-
-                    let inner_start = self.bc.len() as u32;
-                    let inner_depth = outer_depth + 1;
-
-                    scope.push(BlockScopeType::Try {
+                    self.emit_label(cl);
+                    scope.push(BlockScopeType::Catch {
                         fin_label: finally_label.clone(),
                     });
-                    self.gen_stmts(try_block, scope)?;
+                    if let Some(n) = var_name {
+                        let slot = scope.declare(n, false)? as u32;
+                        self.bc.store(slot);
+                    } else {
+                        self.bc.pop();
+                    }
+                    self.gen_stmts(catch_body, scope)?;
                     scope.pop(self);
-
-                    let inner_end = self.bc.len() as u32;
                     if let Some(ref fl) = finally_label {
                         self.emit_jmp(fl);
                     }
+                }
 
-                    if let Some(ref cl) = catch_label {
-                        self.emit_label(cl);
-                        scope.push(BlockScopeType::Catch {
-                            fin_label: finally_label.clone(),
-                        });
-                        let slot = scope.declare(var_name, false)? as u32;
-                        self.bc.store(slot);
-                        self.gen_stmts(catch_body, scope)?;
-                        scope.pop(self);
-                        if let Some(ref fl) = finally_label {
-                            self.emit_jmp(fl);
-                        }
-                    }
+                let outer_end = self.bc.len() as u32;
 
-                    // let ctx = scope.pending_finally.pop();
-
-                    let outer_end = self.bc.len() as u32;
-
-                    // Emit the finally label NOW so the outer entry can reference it.
-                    if let Some(ref fl) = finally_label {
-                        self.emit_label(fl);
-                    }
-
-                    if let Some(finally_body) = finally_block {
-                        scope.push(BlockScopeType::Finally);
-                        self.gen_stmts(finally_body, scope)?;
-                        scope.pop(self);
-                        let pos = self.bc.len() + 1;
-                        self.patches.push((pos, after_label.clone()));
-                        self.bc.exit_finally(0);
-                        // if let Some(ctx) = ctx {
-                        //     self.emit_cleanup_pads(scope, ctx)?;
-                        // }
-                    }
-                    let off = self.emit_label(&after_label);
+                if let Some(finally_body) = finally_block {
+                    self.emit_label(&finally_label.as_ref().unwrap());
+                    scope.push(BlockScopeType::Finally);
+                    self.gen_stmts(finally_body, scope)?;
+                    scope.pop(self);
+                    let pos = self.bc.len() + 1;
+                    self.patches.push((pos, after_label.clone()));
+                    self.bc.exit_finally(0);
+                }
+                let final_end = self.emit_label(&after_label);
+                if levels == 2 {
                     self.exn_entries.push(ExceptionEntry {
                         start_ip: inner_start,
                         end_ip: inner_end,
@@ -1255,87 +1247,27 @@ impl<'a> CodeGen<'a> {
                         catch_ip: None,
                         finally_ip: finally_label
                             .as_ref()
-                            .map(|l| (self.labels.get(l).copied().unwrap(), off)),
+                            .map(|l| (self.labels.get(l).copied().unwrap(), final_end)),
                         depth: outer_depth,
                     });
-                    self.try_depth -= 1;
                 } else {
-                    let start_ip = self.bc.len() as u32;
-
-                    scope.push(BlockScopeType::Try {
-                        fin_label: finally_label.clone(),
-                    });
-                    self.gen_stmts(try_block, scope)?;
-                    scope.pop(self);
-
-                    let end_ip = self.bc.len() as u32;
-
-                    if let Some(ref fl) = finally_label {
-                        self.emit_jmp(fl);
-                    } else if catch_label.is_some() {
-                        self.emit_jmp(&after_label);
-                    }
-
-                    if catch_label.is_some() {
-                        let cl = catch_label.as_ref().unwrap();
-                        let (var_name, catch_body) = catch_block.as_ref().unwrap();
-                        self.emit_label(cl);
-
-                        scope.push(BlockScopeType::Catch {
-                            fin_label: finally_label.clone(),
-                        });
-                        let slot = scope.declare(var_name, false)? as u32;
-                        self.bc.store(slot);
-                        self.gen_stmts(catch_body, scope)?;
-                        // release the error at the end of the catch block
-                        self.bc.const_null();
-                        self.bc.store(slot);
-                        scope.pop(self);
-                        if let Some(ref fl) = finally_label {
-                            self.emit_jmp(fl);
-                        }
-                    }
-
-                    // let ctx = if has_finally {
-                    //     scope.pending_finally.pop()
-                    // } else {
-                    //     None
-                    // };
-
-                    if finally_label.is_some() {
-                        let fl = finally_label.as_ref().unwrap();
-                        let finally_body = finally_block.as_ref().unwrap();
-                        self.emit_label(fl);
-                        scope.push(BlockScopeType::Finally);
-                        self.gen_stmts(finally_body, scope)?;
-                        scope.pop(self);
-                        let pos = self.bc.len() + 1;
-                        self.patches.push((pos, after_label.clone()));
-                        self.bc.exit_finally(0);
-                        // if let Some(ctx) = ctx {
-                        //     self.emit_cleanup_pads(scope, ctx)?;
-                        // }
-                    }
-                    let off = self.emit_label(&after_label);
-
                     self.exn_entries.push(ExceptionEntry {
-                        start_ip,
-                        end_ip,
+                        start_ip: inner_start,
+                        end_ip: inner_end,
                         catch_ip: catch_label
                             .as_ref()
                             .and_then(|l| self.labels.get(l).copied()),
                         finally_ip: if catch_label.is_none() {
                             finally_label
                                 .as_ref()
-                                .map(|l| (self.labels.get(l).copied().unwrap(), off))
+                                .map(|l| (self.labels.get(l).copied().unwrap(), final_end))
                         } else {
                             None
                         },
-                        depth,
+                        depth: outer_depth,
                     });
                 }
-
-                self.try_depth -= 1;
+                self.try_depth -= levels;
             }
             Stmt::Throw { expr, .. } => {
                 self.gen_expr(expr, scope)?;
@@ -1346,7 +1278,7 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::Block { stmts, .. } => {
                 scope.push(BlockScopeType::Block);
-                self.gen_stmts(stmts, scope);
+                self.gen_stmts(stmts, scope)?;
                 scope.pop(self);
             }
         }
