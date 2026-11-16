@@ -1076,7 +1076,7 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 if bl.is_none() {
-                    return Err(format!("'break' outside of loop at line[{}]", stmt_line));
+                    return Err(format!("'break' outside of loop at line {}", stmt_line));
                 }
                 if !finals.is_empty() {
                     finals.iter().for_each(|f| {

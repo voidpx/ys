@@ -1855,7 +1855,9 @@ impl ModuleType {
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
         let id = this.get_module_id()?;
+        // TODO: wait for module init
         let m = cur_vm().get_module(id as usize)?;
+        m.module.wait_for_init();
         Ok(m.get_exports().get(key.get_str()?).cloned())
     }
 }

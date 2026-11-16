@@ -72,13 +72,14 @@ impl Builtin {
                 } else {
                     sts = st.unwrap_err().to_string();
                 }
-                println!("  yr: {}, call stack:\n{}", *k, sts);
-                let stack = &v.state().stack;
                 println!("------------------------");
-                println!("stack objects: {}", stack.len());
+                println!("yr: {}, call stack:\n{}", *k, sts);
+                let stack = &v.state().stack;
+                println!("  stack objects: {}", stack.len());
                 stack.data.iter().for_each(|o| {
-                    println!(" {}({})", o.get_type_name().unwrap(), o);
+                    println!("    {}({})", o.get_type_name().unwrap(), o);
                 });
+                println!("------------------------");
             });
 
         });

@@ -341,7 +341,7 @@ impl YsVM {
             let mut lock = self.modules.write().unwrap();
             let list = &mut *lock;
             if let Some(m) = list.module_refs.get(&m.name) {
-                return Ok((*self.wait_for_module_init(&list.modules[*m]), *m, None));
+                return Ok((list.modules[*m], *m, None));
             }
             idx = list.modules.len();
             list.modules.push(LoadedModule::new(m)); // add it, not initialized yet
@@ -397,21 +397,16 @@ impl YsVM {
         Ok(m)
     }
 
-    fn wait_for_module_init<'a>(&self, module: &'a LoadedModule) -> &'a LoadedModule {
-        module.module.wait_for_init();
-        module
-    }
-
     pub fn load_module(
         self: &Arc<Self>,
         path: &str,
     ) -> YsResult<(LoadedModule, usize, Option<Value>)> {
         {
-            let mut lock = self.modules.write().unwrap();
-            let list = &mut *lock;
+            let lock = self.modules.read().unwrap();
+            let list = &*lock;
             if let Some(i) = list.path_refs.get(path) {
                 let mp = &list.modules[*i];
-                return Ok((*self.wait_for_module_init(mp), *i, None));
+                return Ok((*mp, *i, None));
             }
         }
 
@@ -916,12 +911,22 @@ impl YsVM {
                     .collect::<Vec<Value>>();
                 let r = (f.method)(f.this, args)?;
                 match r {
-                    CallResult::Restart | CallResult::Yield => {
+                    CallResult::Return(val) => {
+                        stack.push(val.unwrap_or(Value::null()));
+                        return Ok(StepResult::Return);
+                    }
+                    CallResult::Yield => {
+                        // function call returned but this yr is probably waiting on something else, so it's put to sleep
+                        // and will be woken up later to continue with next instruciton,
+                        // difference to Restart: Restart indicates the function has to be called again next time it's ready
+                        // Yield indicates it should continue with next instruction instead of re-executing this function
+                        stack.push(Value::null());
+                        self.pop_frame(call_stack, stack, true);
                         return Ok(StepResult::Yield);
                     }
-                    CallResult::Return(o) => {
-                        stack.push(o.unwrap_or(Value::null()));
-                        return Ok(StepResult::Return);
+                    CallResult::Restart => {
+                        // has to be restarted next time
+                        return Ok(StepResult::Yield);
                     }
                 }
             }
@@ -941,17 +946,16 @@ impl YsVM {
             let r = m.interpreter.call(self.clone(), module, func, &args)?;
             match r {
                 CallResult::Return(val) => {
-                    if let Some(result) = val {
-                        stack.push(result);
-                    } else {
-                        stack.push(Value::null());
-                    }
+                    stack.push(val.unwrap_or(Value::null()));
                     return Ok(StepResult::Return);
                 }
                 CallResult::Yield => {
-                    // this function call has finished, but the yr maybe
+                    // function call returned but this yr is probably waiting on something else, so it's put to sleep
+                    // and will be woken up later to continue with next instruciton,
+                    // difference to Restart: Restart indicates the function has to be called again next time it's ready
+                    // Yield indicates it should continue with next instruction instead of re-executing this function
                     stack.push(Value::null());
-                    self.pop_frame(call_stack, stack, false);
+                    self.pop_frame(call_stack, stack, true);
                     return Ok(StepResult::Yield);
                 }
                 CallResult::Restart => {
