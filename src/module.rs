@@ -145,7 +145,7 @@ pub struct ExceptionEntry {
     /// Address of the catch handler, if this try has a `catch`.
     pub catch_ip: Option<u32>,
     /// Address of the finally block, if this try has a `finally`.
-    pub finally_ip: Option<u32>,
+    pub finally_ip: Option<(u32, u32)>,
     /// Nesting depth of the try block (0 = outermost). Used to pick the
     /// innermost matching handler for an exception.
     pub depth: u32,
@@ -377,7 +377,8 @@ impl Module {
                 // finally_ip (Option<u32>)
                 if let Some(fi) = entry.finally_ip {
                     buf.push(1);
-                    buf.extend_from_slice(&fi.to_le_bytes());
+                    buf.extend_from_slice(&fi.0.to_le_bytes());
+                    buf.extend_from_slice(&fi.1.to_le_bytes());
                 } else {
                     buf.push(0);
                 }
@@ -503,7 +504,7 @@ impl Module {
                 };
                 // finally_ip
                 let finally_ip = if read_byte(bytes, &mut cursor)? == 1 {
-                    Some(read_u32(bytes, &mut cursor)?)
+                    Some((read_u32(bytes, &mut cursor)?, read_u32(bytes, &mut cursor)?))
                 } else {
                     None
                 };
@@ -702,14 +703,14 @@ mod tests {
             start_ip: 0,
             end_ip: 10,
             catch_ip: Some(11),
-            finally_ip: Some(20),
+            finally_ip: Some((20, 30)),
             depth: 0,
         });
         exn.add(ExceptionEntry {
             start_ip: 5,
             end_ip: 8,
             catch_ip: None,
-            finally_ip: Some(15),
+            finally_ip: Some((15, 20)),
             depth: 1,
         });
         module.add_function(Function::new(
@@ -726,7 +727,7 @@ mod tests {
         assert_eq!(e0.start_ip, 0);
         assert_eq!(e0.end_ip, 10);
         assert_eq!(e0.catch_ip, Some(11));
-        assert_eq!(e0.finally_ip, Some(20));
+        assert_eq!(e0.finally_ip, Some((20, 30)));
         assert_eq!(e0.depth, 0);
         let e1 = &decoded.functions[0].exception_table.entries[1];
         assert_eq!(e1.depth, 1);

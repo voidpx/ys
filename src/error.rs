@@ -160,66 +160,14 @@ pub struct YsError {
 }
 
 impl YsError {
-    /// Look up the source line for a given IP in a function's line table.
-    /// Returns the line whose offset is the greatest <= ip, or None if the
-    /// table is empty or ip is before the first entry.
-    fn lookup_source_line(module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
-        let func = cur_vm()
-            .get_module(module_idx)
-            .unwrap()
-            .module
-            .get_function(func_idx)?;
-        let ip = ip as u32;
-        // line_table is sorted by offset; find the last entry with offset <= ip.
-        let mut best: Option<u32> = None;
-        for entry in &func.line_table {
-            if entry.offset <= ip {
-                best = Some(entry.line);
-            } else {
-                break;
-            }
-        }
-        best
-    }
-    fn capture_stack_trace0(
-        stack_trace: &mut Vec<StackFrame>,
-        call_stack: &CallStack,
-    ) -> YsResult<()> {
-        stack_trace.clear();
-        for frame in &call_stack.frames {
-            // TODO: only lookup source lines when needed
-
-            let f = match &frame.frame {
-                crate::rt::Frame::NativeMethodFrame(f) => StackFrame::new(
-                    f.this.get_obj_type()?.name().to_string(),
-                    f.func_name.to_string(),
-                    0,
-                    Some(0),
-                ),
-                crate::rt::Frame::YsCallFrame(f) => {
-                    let sl = Self::lookup_source_line(f.module_idx, f.func_index, f.ip);
-                    StackFrame::new(f.module.name.clone(), f.function_name.clone(), f.ip, sl)
-                }
-            };
-            stack_trace.push(f);
-        }
-        Ok(())
-    }
-
-    fn capture_stack_trace() -> StackTrace {
-        let mut st = Vec::new();
-        if let Some(ref cur_yr) = cur_yr() {
-            Self::capture_stack_trace0(&mut st, &cur_yr.state().call_stack);
-        }
-        StackTrace::new(st)
-    }
-
     pub fn with_kind(kind: YsErrorKind) -> Self {
         Self {
             kind: kind.to_string(),
             message: None,
             cause: Value::null(),
-            stack_trace: Self::capture_stack_trace(),
+            stack_trace: cur_yr()
+                .map(|r| r.stack_trace().unwrap_or_else(|_| StackTrace::new(vec![])))
+                .unwrap_or_else(|| StackTrace::new(vec![])),
             kind_value: Cell::new(None),
             message_value: Cell::new(None),
             stack_trace_value: Cell::new(None),
@@ -231,7 +179,9 @@ impl YsError {
             kind: YsErrorKind::RuntimeError.to_string(),
             message: Some(message),
             cause: Value::null(),
-            stack_trace: Self::capture_stack_trace(),
+            stack_trace: cur_yr()
+                .map(|r| r.stack_trace().unwrap_or_else(|_| StackTrace::new(vec![])))
+                .unwrap_or_else(|| StackTrace::new(vec![])),
             kind_value: Cell::new(None),
             message_value: Cell::new(None),
             stack_trace_value: Cell::new(None),
@@ -243,7 +193,9 @@ impl YsError {
             kind: kind.to_string(),
             message: Some(message),
             cause: Value::null(),
-            stack_trace: Self::capture_stack_trace(),
+            stack_trace: cur_yr()
+                .map(|r| r.stack_trace().unwrap_or_else(|_| StackTrace::new(vec![])))
+                .unwrap_or_else(|| StackTrace::new(vec![])),
             kind_value: Cell::new(None),
             message_value: Cell::new(None),
             stack_trace_value: Cell::new(None),
@@ -283,6 +235,10 @@ impl YsError {
 
 impl ToString for YsError {
     fn to_string(&self) -> String {
-        format!("{}: {}", self.kind.as_str(), self.message.as_ref().map(|s| s.as_str()).unwrap_or(""))
+        format!(
+            "{}: {}",
+            self.kind.as_str(),
+            self.message.as_ref().map(|s| s.as_str()).unwrap_or("")
+        )
     }
 }

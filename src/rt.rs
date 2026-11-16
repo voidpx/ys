@@ -756,13 +756,10 @@ impl Value {
             VT_ERROR => self.get_error()?.to_string(),
             VT_RANGE => {
                 let range = self.get_range()?;
-                if range.is_empty() {
-                    return Ok("Range(EMPTY)".to_string());
-                }
                 let inclusive_str = if range.inclusive { ", inclusive" } else { "" };
                 format!(
-                    "Range(first: {}, last: {}{})",
-                    range.start, range.end, inclusive_str
+                    "Range(first: {}, step: {}, last: {}{})",
+                    range.start, range.step, range.end, inclusive_str
                 )
             }
             VT_ITERATOR => {
@@ -822,10 +819,6 @@ impl Range {
     pub fn rev(&self) -> Self {
         let end = if self.inclusive { self.end } else {self.end - 1};
         Self {start: end, end: self.start, step: -1, inclusive: true}
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.start > self.end || (self.end == self.start && !self.inclusive)
     }
 
 }
@@ -1203,6 +1196,11 @@ impl Stack {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
+
+    pub fn clear(&mut self) {
+        self.data.iter_mut().for_each(|v| {v.put();});
+        self.data.clear();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1259,6 +1257,13 @@ pub struct NativeMethodFrame {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingFinally {
+    pub start_ip: u32,
+    pub end_ip: u32, // exclusive
+    pub resume_ip: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct YsCallFrame {
     pub closure: Option<Value>, // VT_CLOSURE
     pub module_idx: usize,
@@ -1268,6 +1273,7 @@ pub struct YsCallFrame {
     pub ip: usize,
     pub upvalues: Vec<Value>, // borrows from closure
     pub function_name: String,
+    pub pending_finally: Vec<PendingFinally>,
 }
 
 #[derive(Debug, Clone)]
@@ -1280,12 +1286,12 @@ pub enum Frame {
 pub struct CallFrame {
     pub local_variables: Vec<(Value, Value)>,
     pub frame: Frame,
-    pub eval: bool,
+    pub stack_bp: usize,
 }
 
 impl CallFrame {
     /// consumes args & callable
-    pub fn new(vm: &Arc<YsVM>, args: Vec<Value>, callable: Callable) -> Result<Self, YsError> {
+    pub fn new(vm: &Arc<YsVM>, args: Vec<Value>, callable: Callable, stack_bp: usize) -> Result<Self, YsError> {
         let mut loc = Vec::with_capacity(args.len());
         for v in &args {
             loc.push((*v, Value::null())); // not referenced by any inner closure initially
@@ -1332,7 +1338,7 @@ impl CallFrame {
                         return Ok(Self {
                             local_variables: loc,
                             frame,
-                            eval: false
+                            stack_bp
                         });
                     }
                 }
@@ -1386,24 +1392,36 @@ impl CallFrame {
                 ip: 0,
                 upvalues: f.upvalues,
                 function_name: func.name.clone(),
+                pending_finally: vec![],
             }),
-            eval: false
+            stack_bp
         })
     }
 
-    /// close all still referenced upvalues and drop local variables
-    pub fn done(&self) {
-        let l = &self.local_variables;
-        l.iter().for_each(|(v, u)| {
-            if u.get_ref_count() > 1 { // someone else is referencing the upvalue
-                let u = u.get_upvalue().unwrap();
-                if matches!(u, UpValue::Open{ .. }) {
-                    u.close(*v);
-                }
+    pub fn drop_local(local: &mut (Value, Value)) {
+        let (v, u) = local;
+        if v.is_null() {
+            return;
+        }
+        if u.get_ref_count() > 1 { // someone else is referencing the upvalue
+            let u = u.get_upvalue().unwrap();
+            if matches!(u, UpValue::Open{ .. }) {
+                u.close(*v);
             }
-            // drop refs
-            v.put();
-            u.put();
+        }
+        // drop refs
+        // println!("dropping {}({}),", v.get_obj_type().unwrap().name, v);
+        v.put();
+        u.put();
+        *v = Value::null();
+        *u = Value::null();
+    }
+
+    /// close all still referenced upvalues and drop local variables
+    pub fn done(&mut self) {
+        let l = &mut self.local_variables;
+        l.iter_mut().for_each(|l| {
+            Self::drop_local(l);
         });
         
         match &self.frame {

@@ -1,6 +1,6 @@
 use std::{cell::UnsafeCell, sync::{Arc, Mutex, MutexGuard}};
 
-use crate::{error::YsError, rt::{CallStack, Callable, Stack, Value}, vm::cur_vm, yr::YrState::{RUNNABLE, WAITING}};
+use crate::{error::YsError, rt::{CallStack, Callable, Stack, StackFrame, StackTrace, Value, YsResult}, vm::cur_vm, yr::YrState::{RUNNABLE, WAITING}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -97,8 +97,50 @@ impl YsRoutine {
     pub fn wait(self: &Arc<Self>) -> YrWait {
         self.state().state = WAITING;
         YrWait{yr: self.clone()}
-    }   
+    }
 
+    pub fn stack_trace(&self) -> YsResult<StackTrace> {
+        let mut st = Vec::new();
+        for frame in &self.state().call_stack.frames {
+            // TODO: only lookup source lines when needed
+            let f = match &frame.frame {
+                crate::rt::Frame::NativeMethodFrame(f) => StackFrame::new(
+                    f.this.get_obj_type()?.name().to_string(),
+                    f.func_name.to_string(),
+                    0,
+                    Some(0),
+                ),
+                crate::rt::Frame::YsCallFrame(f) => {
+                    let sl = Self::lookup_source_line(f.module_idx, f.func_index, f.ip);
+                    StackFrame::new(f.module.name.clone(), f.function_name.clone(), f.ip, sl)
+                }
+            };
+            st.push(f);
+        }
+        Ok(StackTrace::new(st))
+    }
+
+    /// Look up the source line for a given IP in a function's line table.
+    /// Returns the line whose offset is the greatest <= ip, or None if the
+    /// table is empty or ip is before the first entry.
+    fn lookup_source_line(module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
+        let func = cur_vm()
+            .get_module(module_idx)
+            .unwrap()
+            .module
+            .get_function(func_idx)?;
+        let ip = ip as u32;
+        // line_table is sorted by offset; find the last entry with offset <= ip.
+        let mut best: Option<u32> = None;
+        for entry in &func.line_table {
+            if entry.offset <= ip {
+                best = Some(entry.line);
+            } else {
+                break;
+            }
+        }
+        best
+    }
 
 }
 

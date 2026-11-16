@@ -88,6 +88,7 @@ pub enum Stmt {
     Break { line: usize },
     Continue { line: usize },
     ExprStmt { expr: Expr, line: usize },
+    Block {stmts: Vec<Stmt>, line: usize},
     FnDecl { name: String, params: Vec<String>, body: Vec<Stmt>, line: usize, full_name: Option<String> },
     Import { names: Vec<String>, module: String, line: usize },
     ImportModule { path: String, alias: String, line: usize },
@@ -190,7 +191,12 @@ impl Parser {
             Token::Break => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Break { line }]) }
             Token::Continue => { let line = self.line(); self.advance(); self.skip_semi(); Ok(vec![Stmt::Continue { line }]) }
             Token::Throw => Ok(vec![self.parse_throw()?]),
-            _ => Ok(vec![self.parse_assign_or_expr_stmt(true)?]),
+            _ => Ok({
+                let p = self.pos;
+                vec![self.parse_assign_or_expr_stmt(true).or_else(|_| -> Result<Stmt, String> {
+                    self.pos = p;
+                    Ok(Stmt::Block { stmts: self.parse_block()?, line: self.line()})
+            })?]}),
         }
     }
 

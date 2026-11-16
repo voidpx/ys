@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::codegen::BlockScopeType::Else;
 use crate::parser::{self, BinOp, Expr, MatchArm, MatchPattern, Stmt, UnOp};
 
 #[derive(Debug, Clone, Copy)]
@@ -14,63 +15,55 @@ struct VarInfo {
     is_const: bool,
 }
 
-/// Where control resumes after a `finally` chain runs because of an early exit.
 #[derive(Debug, Clone)]
-enum CleanupResume {
-    /// Continue at a loop label (`break` / `continue`).
-    Jump(String),
-    /// Push the value held in this frame slot and return (`return`).
-    Return(u32),
+pub enum BlockScopeType {
+    Fn,
+    Block,
+    If,
+    ElseIf,
+    Else,
+    Loop { cont_label: String, blk_label: String },
+    Try { fin_label: Option<String> },
+    Catch { fin_label: Option<String> },
+    Finally,
+    Match,
+    MatchArm,
 }
 
-/// A deferred copy of an enclosing `finally` chain.
-///
-/// `break` / `continue` / `return` inside a `try` cannot simply `JMP` past the
-/// `finally` body, so they jump to a pad that runs the cleanups and then
-/// resumes. Pads are emitted after the `finally` body (which always ends in
-/// `EXIT_FINALLY`) and therefore outside the protected region: an exception
-/// raised while a cleanup runs propagates to the *enclosing* handlers instead of
-/// being caught by the `try` being unwound.
 #[derive(Debug, Clone)]
-struct CleanupPad {
-    label: String,
-    /// Index in `Scope::pending_finally` of the outermost cleanup to run.
-    start: usize,
-    resume: CleanupResume,
+pub struct BlockScope {
+    vars: HashMap<String, VarInfo>,
+    typ: BlockScopeType,
+    start_slot: usize,
 }
 
-/// An enclosing `try` block that has a `finally` clause.
-#[derive(Debug, Clone)]
-struct FinallyCtx {
-    /// The `finally` body to re-run when control leaves the region early.
-    block: Vec<Stmt>,
-    pads: Vec<CleanupPad>,
+impl BlockScope {
+    fn new(vars: HashMap<String, VarInfo>, typ: BlockScopeType, start_slot: usize) -> Self {
+        Self {
+            vars,
+            typ,
+            start_slot,
+        }
+    }
+
+    fn emit_exit(&self, cg: &mut CodeGen) {
+        cg.bc.exit_block(self.start_slot as u32);
+    }
+
+    fn get(&self, name: &str) -> Option<&VarInfo> {
+        self.vars.get(name)
+    }
 }
 
 /// function scope
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
-    vars: Vec<HashMap<String, VarInfo>>,
-    next_slot: usize,
-    /// (continue label, break label, length of `pending_finally` at loop entry)
-    loop_stack: Vec<(String, String, usize)>,
-    /// Enclosing `try`/`finally` regions, innermost last.
-    pending_finally: Vec<FinallyCtx>,
+    scopes: Vec<BlockScope>,
     /// Variables captured from enclosing scopes, in order (upvalue slot index = position).
     captures: Vec<String>,
 }
 
 impl Scope {
-    // fn new() -> Self {
-    //     Scope {
-    //         vars: vec![HashMap::new()],
-    //         next_slot: 0,
-    //         loop_stack: Vec::new(),
-    //         pending_finally: Vec::new(),
-    //         captures: Vec::new(),
-    //     }
-    // }
-
     fn with_params(params: &[String]) -> Self {
         let mut map = HashMap::new();
         for (i, p) in params.iter().enumerate() {
@@ -82,56 +75,65 @@ impl Scope {
                 },
             );
         }
+        let blk = BlockScope::new(map, BlockScopeType::Fn, 0);
         Scope {
-            vars: vec![map],
-            next_slot: params.len(),
-            loop_stack: Vec::new(),
-            pending_finally: Vec::new(),
+            scopes: vec![blk],
             captures: Vec::new(),
         }
     }
 
-    fn push(&mut self) {
-        self.vars.push(HashMap::new());
+    fn push(&mut self, typ: BlockScopeType) {
+        self.scopes
+            .push(BlockScope::new(HashMap::new(), typ, self.next_slot()));
     }
-    fn pop(&mut self, cg: &mut CodeGen) -> String {
-        let s = self.vars.pop().unwrap();
-        let label = cg.new_label("__cleanup");
-        cg.emit_label(&label);
-        s.iter().for_each(|(_, v)| {
-            cg.bc.drop_var(v.slot as u32);
-        });
-        label
+
+    fn next_slot(&self) -> usize {
+        let slot = if self.scopes.is_empty() {
+            0
+        } else {
+            let blk = self.scopes.last().unwrap();
+            blk.start_slot + blk.vars.len()
+        };
+        slot
+    }
+
+    fn pop(&mut self, cg: &mut CodeGen) {
+        let s = self.scopes.pop().unwrap();
+        if s.vars.is_empty() {
+            return; // nothing to cleanup
+        }
+        s.emit_exit(cg);
     }
 
     fn declare(&mut self, name: &str, is_const: bool) -> Result<usize, String> {
-        if name == "_" { // _ means not caring about it
+        if name == "_" {
+            // _ means not caring about it
             return self.declare_temp();
         }
-        if self.vars.last().unwrap().contains_key(name) {
+        if self.scopes.last().unwrap().vars.contains_key(name) {
             return Err(format!(
                 "Variable '{}' already declared in this scope",
                 name
             ));
         }
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        self.vars
+        let slot = self.next_slot();
+        self.scopes
             .last_mut()
             .unwrap()
+            .vars
             .insert(name.to_string(), VarInfo { slot, is_const });
         Ok(slot)
     }
 
     /// Declare an anonymous temporary variable (used by codegen for internal slots).
     fn declare_temp(&mut self) -> Result<usize, String> {
-        let name = format!("__tmp_{}", self.next_slot);
+        let name = format!("__tmp_{}", self.next_slot());
         self.declare(&name, false)
     }
 
     /// Look up a variable, returning whether it's a local slot or an upvalue index.
     fn lookup(&self, name: &str) -> Option<VarRef> {
-        for scope in self.vars.iter().rev() {
+        for scope in self.scopes.iter().rev() {
             if let Some(info) = scope.get(name) {
                 return Some(VarRef::Local(info.slot));
             }
@@ -145,7 +147,7 @@ impl Scope {
 
     /// Look up a variable's const status (doesn't care about local vs upvalue).
     fn is_const(&self, name: &str) -> bool {
-        for scope in self.vars.iter().rev() {
+        for scope in self.scopes.iter().rev() {
             if let Some(info) = scope.get(name) {
                 return info.is_const;
             }
@@ -154,12 +156,11 @@ impl Scope {
     }
 
     pub fn cleaup(&mut self) {
-        while self.vars.len() > 1 { // keep the outermost/module level vars
-            self.vars.pop();
+        while self.scopes.len() > 1 {
+            // keep the outermost/module level vars
+            self.scopes.pop();
         }
         self.captures = Vec::new();
-        self.loop_stack = Vec::new();
-        self.pending_finally = Vec::new();
     }
 }
 
@@ -388,6 +389,11 @@ impl<'a> CaptureAnalyzer<'a> {
             }
             Stmt::Throw { expr, .. } => self.analyze_expr(fn_name, expr, scopes, captures),
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Block { stmts, .. } => {
+                scopes.push(ScopeSet::new());
+                self.analyze_stmts(fn_name, stmts, scopes, captures);
+                scopes.pop();
+            }
         }
     }
 
@@ -601,8 +607,10 @@ impl<'a> CodeGen<'a> {
         label
     }
 
-    fn emit_label(&mut self, name: &str) {
-        self.labels.insert(name.to_string(), self.bc.len() as u32);
+    fn emit_label(&mut self, name: &str) -> u32 {
+        let off = self.bc.len() as u32;
+        self.labels.insert(name.to_string(), off);
+        off
     }
 
     /// Emit a constant-loading instruction.
@@ -647,6 +655,16 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    fn emit_call_finally(&mut self, label: &str) {
+        if let Some(&offset) = self.labels.get(label) {
+            self.bc.jmp(offset);
+        } else {
+            let pos = self.bc.len() + 1; // +1: after the JMP opcode byte
+            self.patches.push((pos, label.to_string()));
+            self.bc.call_finally(0); // placeholder
+        }
+    }
+
     fn emit_jz(&mut self, label: &str) {
         if let Some(&offset) = self.labels.get(label) {
             self.bc.jz(offset);
@@ -655,70 +673,6 @@ impl<'a> CodeGen<'a> {
             self.patches.push((pos, label.to_string()));
             self.bc.jz(0); // placeholder
         }
-    }
-
-    /// Emit inline copies of the pending `finally` blocks `start..` (innermost
-    /// first), so control leaving the region early still runs them.
-    fn gen_pending_finally(&mut self, scope: &mut Scope, start: usize) -> Result<(), String> {
-        let mut idx = scope.pending_finally.len();
-        while idx > start {
-            idx -= 1;
-            let block = scope.pending_finally[idx].block.clone();
-            // This block and everything nested inside it have been consumed;
-            // only the enclosing blocks may still run if it exits early.
-            let inner = scope.pending_finally.split_off(idx);
-            scope.push();
-            let result = self.gen_stmts(&block, scope);
-            scope.pop(self);
-            scope.pending_finally.extend(inner);
-            result?;
-        }
-        Ok(())
-    }
-
-    /// Jump to `target`, first running any `finally` blocks that enclose the
-    /// jump but are entered after `start` (the loop's cleanup depth).
-    fn emit_jump_with_cleanups(
-        &mut self,
-        scope: &mut Scope,
-        start: usize,
-        target: &str,
-    ) -> Result<(), String> {
-        if scope.pending_finally.len() <= start {
-            self.emit_jmp(target);
-            return Ok(());
-        }
-        let label = self.new_label("cleanup_");
-        self.emit_jmp(&label);
-        if let Some(ctx) = scope.pending_finally.last_mut() {
-            ctx.pads.push(CleanupPad {
-                label,
-                start,
-                resume: CleanupResume::Jump(target.to_string()),
-            });
-        }
-        Ok(())
-    }
-
-    /// Emit the deferred cleanup pads of a `try`/`finally` region.
-    fn emit_cleanup_pads(&mut self, scope: &mut Scope, ctx: FinallyCtx) -> Result<(), String> {
-        let FinallyCtx { block, pads } = ctx;
-        for pad in pads {
-            self.emit_label(&pad.label);
-            scope.push();
-            let result = self.gen_stmts(&block, scope);
-            scope.pop(self);
-            result?;
-            self.gen_pending_finally(scope, pad.start)?;
-            match pad.resume {
-                CleanupResume::Jump(target) => self.emit_jmp(&target),
-                CleanupResume::Return(slot) => {
-                    self.bc.load(slot);
-                    self.bc.ret();
-                }
-            }
-        }
-        Ok(())
     }
 
     fn resolve_patches(&mut self) -> Result<(), String> {
@@ -741,12 +695,7 @@ impl<'a> CodeGen<'a> {
         self.label_counter = 0;
     }
 
-    pub fn extend_module(
-        &mut self,
-        stmts: &[Stmt],
-        mut scope: Scope,
-    ) -> Result<Scope, String> {
-
+    pub fn extend_module(&mut self, stmts: &[Stmt], mut scope: Scope) -> Result<Scope, String> {
         let mut ca = CaptureAnalyzer {
             program: stmts,
             captures: HashMap::new(),
@@ -766,18 +715,19 @@ impl<'a> CodeGen<'a> {
             .collect();
 
         self.fn_captures = analyses;
-        
+
         {
             for (full_name, f) in fns {
                 let idx = self.mb.func_name_to_idx.get(full_name).unwrap();
                 self.compile_fn_def(full_name, *idx, f.params, f.body, &f.caps)?;
             }
-    
-            let (idx, f) = self.mb
+
+            let (idx, f) = self
+                .mb
                 .module
                 .load_function(MODULE_INIT)
                 .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
-    
+
             self.reset_for_function();
             self.gen_stmts(stmts, &mut scope)?;
             self.emit_implicit_return();
@@ -941,7 +891,7 @@ impl<'a> CodeGen<'a> {
             Stmt::Try { line, .. } => *line,
             Stmt::Throw { line, .. } => *line,
             Stmt::Match { line, .. } => *line,
-            // Stmt::Yield { line } => *line,
+            Stmt::Block { line, .. } => *line,
         };
         self.bc.mark_line(stmt_line as u32);
         match stmt {
@@ -1002,7 +952,7 @@ impl<'a> CodeGen<'a> {
 
                 self.gen_expr(condition, scope)?;
                 self.emit_jz(&next_label);
-                scope.push();
+                scope.push(BlockScopeType::If);
                 self.gen_stmts(then_block, scope)?;
                 scope.pop(self);
                 self.emit_jmp(&end_label);
@@ -1012,14 +962,14 @@ impl<'a> CodeGen<'a> {
                     next_label = self.new_label("if_elif_");
                     self.gen_expr(cond, scope)?;
                     self.emit_jz(&next_label);
-                    scope.push();
+                    scope.push(BlockScopeType::ElseIf);
                     self.gen_stmts(block, scope)?;
                     scope.pop(self);
                     self.emit_jmp(&end_label);
                 }
                 self.emit_label(&next_label);
                 if let Some(block) = else_block {
-                    scope.push();
+                    scope.push(Else);
                     self.gen_stmts(block, scope)?;
                     scope.pop(self);
                 }
@@ -1036,13 +986,7 @@ impl<'a> CodeGen<'a> {
                 let cont_label = self.new_label("loop_cont_");
                 let end_label = self.new_label("loop_end_");
 
-                scope.push();
-                let loop_cleanup_depth = scope.pending_finally.len();
-                scope.loop_stack.push((
-                    cont_label.clone(),
-                    end_label.clone(),
-                    loop_cleanup_depth,
-                ));
+                scope.push(BlockScopeType::Loop{ cont_label: cont_label.clone(), blk_label: end_label.clone() });
 
                 if var.is_empty() {
                     // Infinite loop: `for { ... }`
@@ -1052,11 +996,7 @@ impl<'a> CodeGen<'a> {
                     self.emit_jmp(&start_label);
                     self.emit_label(&end_label);
                 } else {
-                    let v2 = if let Some(v) = var2 {
-                        v
-                    } else {
-                        "_"
-                    };
+                    let v2 = if let Some(v) = var2 { v } else { "_" };
 
                     let obj_slot = scope.declare_temp()? as u32;
                     let it_slot = scope.declare_temp()? as u32;
@@ -1075,7 +1015,7 @@ impl<'a> CodeGen<'a> {
                     self.bc.iter_next(); // top of stack is the EOF flag
                     self.emit_jz(&end_label);
                     self.bc.store(item_slot);
-                    
+
                     self.bc.load(item_slot);
                     self.emit_const(Constant::Integer(0));
                     self.bc.get_attr();
@@ -1089,13 +1029,10 @@ impl<'a> CodeGen<'a> {
                     self.gen_stmts(body, scope)?;
                     self.emit_label(&cont_label);
                     self.emit_jmp(&start_label);
-                    
+
                     self.emit_label(&end_label);
-
                 }
-                
 
-                scope.loop_stack.pop();
                 scope.pop(self);
             }
             Stmt::Return { value: expr, .. } => {
@@ -1107,36 +1044,78 @@ impl<'a> CodeGen<'a> {
                         self.bc.const_null();
                     }
                 }
-                if scope.pending_finally.is_empty() {
-                    self.bc.ret();
-                } else {
-                    // Stash the value, run the `finally` blocks, then return it.
-                    let slot = scope.declare_temp()? as u32;
-                    self.bc.store(slot);
-                    let label = self.new_label("__cleanup_");
-                    self.emit_jmp(&label);
-                    scope.pending_finally.last_mut().unwrap().pads.push(CleanupPad {
-                        label,
-                        start: 0,
-                        resume: CleanupResume::Return(slot),
+
+                let mut finals = vec![];
+                for s in scope.scopes.iter().rev() {
+                    if let BlockScopeType::Try { fin_label } | BlockScopeType::Catch { fin_label } =
+                        &s.typ
+                        && fin_label.is_some()
+                    {
+                        finals.push(fin_label.clone().unwrap());
+                    }
+                }
+                if !finals.is_empty() {
+                    finals.iter().for_each(|f| {
+                        self.emit_call_finally(f);
                     });
                 }
+                self.bc.ret();
             }
             Stmt::Break { .. } => {
-                let (_, label, cleanup_depth) = scope
-                    .loop_stack
-                    .last()
-                    .ok_or_else(|| "'break' outside of loop".to_string())?
-                    .clone();
-                self.emit_jump_with_cleanups(scope, cleanup_depth, &label)?;
+                let mut finals = vec![];
+                let mut bi:usize = 0;
+                let mut bl = None;
+                for s in scope.scopes.iter().rev() {
+                    if let BlockScopeType::Loop{ref blk_label, ..} = s.typ { // break the inner most loop
+                        bi = s.start_slot;
+                        bl = Some(blk_label);
+                        break;
+                    }
+                    if let BlockScopeType::Try { fin_label } | BlockScopeType::Catch { fin_label } =
+                        &s.typ
+                        && fin_label.is_some()
+                    {
+                        finals.push(fin_label.clone().unwrap());
+                    }
+                }
+                if bl.is_none() {
+                    return Err(format!("'break' outside of loop at line[{}]", stmt_line));
+                }
+                if !finals.is_empty() {
+                    finals.iter().for_each(|f| {
+                        self.emit_call_finally(f);
+                    });
+                }
+                self.bc.exit_block(bi as u32);
+                self.emit_jmp(bl.unwrap());
             }
             Stmt::Continue { .. } => {
-                let (label, _, cleanup_depth) = scope
-                    .loop_stack
-                    .last()
-                    .ok_or_else(|| "'continue' outside of loop".to_string())?
-                    .clone();
-                self.emit_jump_with_cleanups(scope, cleanup_depth, &label)?;
+                let mut finals = vec![];
+                let mut bi:usize = 0;
+                let mut cl = None;
+                for s in scope.scopes.iter().rev() {
+                    if let BlockScopeType::Loop{ref cont_label, ..} = s.typ { // break the inner most loop
+                        cl = Some(cont_label);
+                        break;
+                    }
+                    bi = s.start_slot;
+                    if let BlockScopeType::Try { fin_label } | BlockScopeType::Catch { fin_label } =
+                        &s.typ
+                        && fin_label.is_some()
+                    {
+                        finals.push(fin_label.clone().unwrap());
+                    }
+                }
+                if cl.is_none() {
+                    return Err(format!("'continue' outside of loop at line[{}]", stmt_line));
+                }
+                if !finals.is_empty() {
+                    finals.iter().for_each(|f| {
+                        self.emit_call_finally(f);
+                    });
+                }
+                self.bc.exit_block(bi as u32);
+                self.emit_jmp(cl.unwrap());
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.gen_expr(expr, scope)?;
@@ -1215,12 +1194,9 @@ impl<'a> CodeGen<'a> {
                     let inner_start = self.bc.len() as u32;
                     let inner_depth = outer_depth + 1;
 
-                    scope.pending_finally.push(FinallyCtx {
-                        block: finally_block.clone().unwrap_or_default(),
-                        pads: Vec::new(),
+                    scope.push(BlockScopeType::Try {
+                        fin_label: finally_label.clone(),
                     });
-
-                    scope.push();
                     self.gen_stmts(try_block, scope)?;
                     scope.pop(self);
 
@@ -1231,7 +1207,9 @@ impl<'a> CodeGen<'a> {
 
                     if let Some(ref cl) = catch_label {
                         self.emit_label(cl);
-                        scope.push();
+                        scope.push(BlockScopeType::Catch {
+                            fin_label: finally_label.clone(),
+                        });
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         self.gen_stmts(catch_body, scope)?;
@@ -1241,7 +1219,7 @@ impl<'a> CodeGen<'a> {
                         }
                     }
 
-                    let ctx = scope.pending_finally.pop();
+                    // let ctx = scope.pending_finally.pop();
 
                     let outer_end = self.bc.len() as u32;
 
@@ -1250,6 +1228,18 @@ impl<'a> CodeGen<'a> {
                         self.emit_label(fl);
                     }
 
+                    if let Some(finally_body) = finally_block {
+                        scope.push(BlockScopeType::Finally);
+                        self.gen_stmts(finally_body, scope)?;
+                        scope.pop(self);
+                        let pos = self.bc.len() + 1;
+                        self.patches.push((pos, after_label.clone()));
+                        self.bc.exit_finally(0);
+                        // if let Some(ctx) = ctx {
+                        //     self.emit_cleanup_pads(scope, ctx)?;
+                        // }
+                    }
+                    let off = self.emit_label(&after_label);
                     self.exn_entries.push(ExceptionEntry {
                         start_ip: inner_start,
                         end_ip: inner_end,
@@ -1265,34 +1255,16 @@ impl<'a> CodeGen<'a> {
                         catch_ip: None,
                         finally_ip: finally_label
                             .as_ref()
-                            .and_then(|l| self.labels.get(l).copied()),
+                            .map(|l| (self.labels.get(l).copied().unwrap(), off)),
                         depth: outer_depth,
                     });
-
-                    if let Some(finally_body) = finally_block {
-                        scope.push();
-                        self.gen_stmts(finally_body, scope)?;
-                        scope.pop(self);
-                        let pos = self.bc.len() + 1;
-                        self.patches.push((pos, after_label.clone()));
-                        self.bc.exit_finally(0);
-                        if let Some(ctx) = ctx {
-                            self.emit_cleanup_pads(scope, ctx)?;
-                        }
-                    }
-                    self.emit_label(&after_label);
                     self.try_depth -= 1;
                 } else {
                     let start_ip = self.bc.len() as u32;
 
-                    if has_finally {
-                        scope.pending_finally.push(FinallyCtx {
-                            block: finally_block.clone().unwrap_or_default(),
-                            pads: Vec::new(),
-                        });
-                    }
-
-                    scope.push();
+                    scope.push(BlockScopeType::Try {
+                        fin_label: finally_label.clone(),
+                    });
                     self.gen_stmts(try_block, scope)?;
                     scope.pop(self);
 
@@ -1309,7 +1281,9 @@ impl<'a> CodeGen<'a> {
                         let (var_name, catch_body) = catch_block.as_ref().unwrap();
                         self.emit_label(cl);
 
-                        scope.push();
+                        scope.push(BlockScopeType::Catch {
+                            fin_label: finally_label.clone(),
+                        });
                         let slot = scope.declare(var_name, false)? as u32;
                         self.bc.store(slot);
                         self.gen_stmts(catch_body, scope)?;
@@ -1322,27 +1296,27 @@ impl<'a> CodeGen<'a> {
                         }
                     }
 
-                    let ctx = if has_finally {
-                        scope.pending_finally.pop()
-                    } else {
-                        None
-                    };
+                    // let ctx = if has_finally {
+                    //     scope.pending_finally.pop()
+                    // } else {
+                    //     None
+                    // };
 
                     if finally_label.is_some() {
                         let fl = finally_label.as_ref().unwrap();
                         let finally_body = finally_block.as_ref().unwrap();
                         self.emit_label(fl);
-                        scope.push();
+                        scope.push(BlockScopeType::Finally);
                         self.gen_stmts(finally_body, scope)?;
                         scope.pop(self);
                         let pos = self.bc.len() + 1;
                         self.patches.push((pos, after_label.clone()));
                         self.bc.exit_finally(0);
-                        if let Some(ctx) = ctx {
-                            self.emit_cleanup_pads(scope, ctx)?;
-                        }
+                        // if let Some(ctx) = ctx {
+                        //     self.emit_cleanup_pads(scope, ctx)?;
+                        // }
                     }
-                    self.emit_label(&after_label);
+                    let off = self.emit_label(&after_label);
 
                     self.exn_entries.push(ExceptionEntry {
                         start_ip,
@@ -1353,7 +1327,7 @@ impl<'a> CodeGen<'a> {
                         finally_ip: if catch_label.is_none() {
                             finally_label
                                 .as_ref()
-                                .and_then(|l| self.labels.get(l).copied())
+                                .map(|l| (self.labels.get(l).copied().unwrap(), off))
                         } else {
                             None
                         },
@@ -1369,6 +1343,11 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::Match { value, arms, .. } => {
                 self.gen_match(value, arms, scope)?;
+            }
+            Stmt::Block { stmts, .. } => {
+                scope.push(BlockScopeType::Block);
+                self.gen_stmts(stmts, scope);
+                scope.pop(self);
             }
         }
         Ok(())
@@ -1386,7 +1365,7 @@ impl<'a> CodeGen<'a> {
         arms: &[MatchArm],
         scope: &mut Scope,
     ) -> Result<(), String> {
-        scope.push();
+        scope.push(BlockScopeType::Match);
         let subject_slot = scope.declare_temp()? as u32;
         self.gen_expr(value, scope)?;
         self.bc.store(subject_slot);
@@ -1396,7 +1375,7 @@ impl<'a> CodeGen<'a> {
         for arm in arms {
             let next_arm = self.new_label("match_arm_");
             let matched = self.new_label("match_hit_");
-            scope.push();
+            scope.push(BlockScopeType::MatchArm);
 
             let last_idx = arm.patterns.len().saturating_sub(1);
             for (i, pattern) in arm.patterns.iter().enumerate() {
@@ -1771,7 +1750,7 @@ impl<'a> CodeGen<'a> {
                 iterable,
                 condition,
             } => {
-                scope.push();
+                scope.push(BlockScopeType::Block);
                 self.bc.new_array(0);
                 let result_slot = scope.declare_temp()? as u32;
                 self.bc.store(result_slot);
@@ -1784,11 +1763,7 @@ impl<'a> CodeGen<'a> {
                     None
                 };
 
-                let v2 = if let Some(v) = var2 {
-                    v
-                } else {
-                    "_"
-                };
+                let v2 = if let Some(v) = var2 { v } else { "_" };
 
                 let obj_slot = scope.declare_temp()? as u32;
                 let it_slot = scope.declare_temp()? as u32;
@@ -1847,7 +1822,7 @@ impl<'a> CodeGen<'a> {
                 iterable,
                 condition,
             } => {
-                scope.push();
+                scope.push(BlockScopeType::Block);
                 // Create empty object
                 self.bc.new_obj();
                 let result_slot = scope.declare_temp()? as u32;
@@ -1861,12 +1836,7 @@ impl<'a> CodeGen<'a> {
                     None
                 };
 
-
-                let v2 = if let Some(v) = var2 {
-                    v
-                } else {
-                    "_"
-                };
+                let v2 = if let Some(v) = var2 { v } else { "_" };
 
                 let obj_slot = scope.declare_temp()? as u32;
                 let it_slot = scope.declare_temp()? as u32;

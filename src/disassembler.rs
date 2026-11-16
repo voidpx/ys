@@ -107,7 +107,7 @@ pub fn format_module(module: &Module) -> String {
                     .unwrap_or_else(|| "-".to_string());
                 let finally = e
                     .finally_ip
-                    .map(|a| format!("0x{a:04x}"))
+                    .map(|a| format!("start: 0x{:04x}, end: 0x{:04x}", a.0, a.1))
                     .unwrap_or_else(|| "-".to_string());
                 let _ = writeln!(
                     out,
@@ -229,19 +229,20 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             | OpCode::LSHR
             | OpCode::RET
             | OpCode::NEW_OBJ
-            | OpCode::OBJECT_KEYS
-            | OpCode::ARRAY_LEN
-            | OpCode::ARRAY_GET
-            | OpCode::ARRAY_SET
+            // | OpCode::OBJECT_KEYS
+            // | OpCode::ARRAY_LEN
+            // | OpCode::ARRAY_GET
+            // | OpCode::ARRAY_SET
             | OpCode::ARRAY_PUSH
             // | OpCode::TOSTR
-            | OpCode::IS_OBJ
+            // | OpCode::IS_OBJ
             | OpCode::THROW
             | OpCode::RANGE
-            | OpCode::RANGE_INC
-            | OpCode::REVERSE
+            // | OpCode::RANGE_INC
+            // | OpCode::REVERSE
             | OpCode::ITER_NEW
-            | OpCode::ITER_NEXT => (1, mnemonic(opcode).to_string(), None),
+            | OpCode::ITER_NEXT
+             => (1, mnemonic(opcode).to_string(), None),
 
             // ---- HALT: opcode + exit code byte ----
             OpCode::HALT => {
@@ -306,6 +307,10 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
                 let Some(count) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("newarray {count}"), None)
             }
+            OpCode::CALL_FINALLY => {
+                let Some(fa) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
+                (5, format!("call_finally 0x{fa:04x}"), Some(format!("finally -> 0x{fa:04x}")))
+            }
             OpCode::EXIT_FINALLY => {
                 let Some(resume) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("exit_finally 0x{resume:04x}"), Some(format!("resume -> 0x{resume:04x}")))
@@ -321,6 +326,11 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             OpCode::LOAD_MODULE => {
                 let Some(idx) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("load_module {idx}"), string_const_comment(module, idx))
+            }
+
+            OpCode::EXIT_BLOCK => {
+                let Some(idx) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
+                (5, format!("exit_block {idx}"), Some(format!("free var from {}", idx)))
             }
 
             // ---- CLOSURE: func_const (u32), n_upvalues (u32), n × descriptor (u32) ----
@@ -464,20 +474,23 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::NEW_OBJ => "newobj",
         OpCode::GET_ATTR => "getattr",
         OpCode::SET_ATTR => "setattr",
-        OpCode::OBJECT_KEYS => "object_keys",
+
+        OpCode::EXIT_BLOCK => "exit_block",
+        // OpCode::OBJECT_KEYS => "object_keys",
         OpCode::NEW_ARRAY => "newarray",
-        OpCode::ARRAY_LEN => "array_len",
-        OpCode::ARRAY_GET => "array_get",
-        OpCode::ARRAY_SET => "array_set",
+        // OpCode::ARRAY_LEN => "array_len",
+        // OpCode::ARRAY_GET => "array_get",
+        // OpCode::ARRAY_SET => "array_set",
         OpCode::ARRAY_PUSH => "array_push",
         // OpCode::TOSTR => "tostr",
-        OpCode::IS_OBJ => "is_obj",
+        // OpCode::IS_OBJ => "is_obj",
         OpCode::THROW => "throw",
+        OpCode::CALL_FINALLY => "call_finally",
         OpCode::EXIT_FINALLY => "exit_finally",
         OpCode::LOAD_MODULE => "load_module",
         OpCode::RANGE => "range",
-        OpCode::RANGE_INC => "range_inc",
-        OpCode::REVERSE => "reverse",
+        // OpCode::RANGE_INC => "range_inc",
+        // OpCode::REVERSE => "reverse",
         OpCode::ITER_NEW => "iter_new",
         OpCode::ITER_NEXT => "iter_next",
         OpCode::YR => "yr",
@@ -662,7 +675,7 @@ mod tests {
             "catch handler address not shown"
         );
         assert!(
-            text.contains("finally: 0x"),
+            text.contains("finally: start: 0x"),
             "finally handler address not shown"
         );
         assert!(text.contains("depth: 0"), "exception depth not shown");
@@ -718,8 +731,8 @@ mod tests {
             (OpCode::LSHR, "lshr"),
             (OpCode::EXIT_FINALLY, "exit_finally"),
             (OpCode::RANGE, "range"),
-            (OpCode::RANGE_INC, "range_inc"),
-            (OpCode::REVERSE, "reverse"),
+            // (OpCode::RANGE_INC, "range_inc"),
+            // (OpCode::REVERSE, "reverse"),
             (OpCode::ITER_NEW, "iter_new"),
             (OpCode::ITER_NEXT, "iter_next"),
         ];

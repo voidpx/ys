@@ -58,6 +58,30 @@ impl Builtin {
             "Number of Y routines: {}",
             vm.ys_routines.do_read(|m| m.len())
         );
+        let cur_yr_id = cur_yr().map(|y| y.id).unwrap_or(0);
+        vm.ys_routines.do_read(|m| {
+            m.iter().for_each(|(k, v)| {
+                let _lock;
+                if *k != cur_yr_id { // current yr was already locked
+                    _lock = v.lock()
+                }
+                let st = v.stack_trace();
+                let sts;
+                if st.is_ok() {
+                    sts = st.unwrap().format();
+                } else {
+                    sts = st.unwrap_err().to_string();
+                }
+                println!("  yr: {}, call stack:\n{}", *k, sts);
+                let stack = &v.state().stack;
+                println!("------------------------");
+                println!("stack objects: {}", stack.len());
+                stack.data.iter().for_each(|o| {
+                    println!(" {}({})", o.get_type_name().unwrap(), o);
+                });
+            });
+
+        });
 
         println!("Number of heap objects: {}", vm.heap.len());
         vm.heap.visit(|o| {
@@ -65,6 +89,7 @@ impl Builtin {
             println!("  Heap Object: {}, RC: {}", t.name(), o.rc.load(Relaxed));
 
         });
+
         // let heap = &vm.heap;
         // let objects = unsafe {&*heap.objects.get()};
         // let free_list = unsafe {&*heap.free_list.get()};

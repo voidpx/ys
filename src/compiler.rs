@@ -1108,6 +1108,23 @@ use super::*;
         assert!(run_script(code).is_err());
     }
 
+
+    #[test]
+    fn test_normal_try_catch_finally() {
+        let code = r#"
+            try {
+                let a = 3, b = 4
+                print(a+b)
+            } catch (e) {
+                print("unreachable")
+            } finally {
+                print("finally, ok")
+            }
+        "#;
+        assert!(run_script(code).is_ok());
+    }
+
+
     #[test]
     fn test_try_without_catch_or_finally_error() {
         let source = "

@@ -69,41 +69,39 @@ pub enum OpCode {
     NEW_OBJ = 0x29,
     GET_ATTR = 0x2A,
     SET_ATTR = 0x2B,
-    OBJECT_KEYS = 0x2C,
+
+    EXIT_BLOCK = 0x2C,
 
     // ── Arrays ──
     NEW_ARRAY = 0x2D,
-    ARRAY_LEN = 0x2E,
-    ARRAY_GET = 0x2F,
-    ARRAY_SET = 0x30,
+    // ARRAY_LEN = 0x2E,
+    // ARRAY_GET = 0x2F,
+    // ARRAY_SET = 0x30,
     ARRAY_PUSH = 0x31,
-
-    // ── Type / Conversion ──
-    // TOSTR = 0x31,
-    IS_OBJ = 0x32,
 
     // ── Exceptions ──
     THROW = 0x33,
-    EXIT_FINALLY = 0x34,
-
-    // ── Modules ──
-    LOAD_MODULE = 0x35,
-
+    
+    CALL_FINALLY = 0x34,
+    EXIT_FINALLY = 0x35,
+    
     // ── Ranges & Iterators ──
     /// `a .. b` (exclusive): pop end, pop start, push RangeRef.
     RANGE = 0x36,
-    /// `a ..= b` (inclusive): pop end, pop start, push RangeRef.
-    RANGE_INC = 0x37,
-    /// Reverse an iterable (range/array): pop value, push reversed value.
-    REVERSE = 0x38,
+    // /// `a ..= b` (inclusive): pop end, pop start, push RangeRef.
+    // RANGE_INC = 0x37,
+    // /// Reverse an iterable (range/array): pop value, push reversed value.
+    // REVERSE = 0x38,
     /// Pop an iterable, push a fresh IteratorRef over it.
     ITER_NEW = 0x39,
     /// Pop an IteratorRef, push next element + Bool(true), or just Bool(false) when exhausted.
     ITER_NEXT = 0x3A,
-
+    
     // Y routine
     YR = 0x3B,
     AWAIT = 0x3C,
+    // ── Modules ──
+    LOAD_MODULE = 0x40,
 
 }
 
@@ -154,20 +152,24 @@ impl ToString for OpCode {
             OpCode::NEW_OBJ => stringify!(NEW_OBJ).to_string(),
             OpCode::GET_ATTR => stringify!(GET_ATTR).to_string(),
             OpCode::SET_ATTR => stringify!(SET_ATTR).to_string(),
-            OpCode::OBJECT_KEYS => stringify!(OBJECT_KEYS).to_string(),
+
+            OpCode::EXIT_BLOCK => stringify!(EXIT_BLOCK).to_string(),
+
+            // OpCode::OBJECT_KEYS => stringify!(OBJECT_KEYS).to_string(),
             OpCode::NEW_ARRAY => stringify!(NEW_ARRAY).to_string(),
-            OpCode::ARRAY_LEN => stringify!(ARRAY_LEN).to_string(),
-            OpCode::ARRAY_GET => stringify!(ARRAY_GET).to_string(),
-            OpCode::ARRAY_SET => stringify!(ARRAY_SET).to_string(),
+            // OpCode::ARRAY_LEN => stringify!(ARRAY_LEN).to_string(),
+            // OpCode::ARRAY_GET => stringify!(ARRAY_GET).to_string(),
+            // OpCode::ARRAY_SET => stringify!(ARRAY_SET).to_string(),
             OpCode::ARRAY_PUSH => stringify!(ARRAY_PUSH).to_string(),
             // OpCode::TOSTR => stringify!(NTOSTROP).to_string(),
-            OpCode::IS_OBJ => stringify!(IS_OBJ).to_string(),
+            // OpCode::IS_OBJ => stringify!(IS_OBJ).to_string(),
             OpCode::THROW => stringify!(THROW).to_string(),
+            OpCode::CALL_FINALLY => stringify!(CALL_FINALLY).to_string(),
             OpCode::EXIT_FINALLY => stringify!(EXIT_FINALLY).to_string(),
             OpCode::LOAD_MODULE => stringify!(LOAD_MODULE).to_string(),
             OpCode::RANGE => stringify!(RANGE).to_string(),
-            OpCode::RANGE_INC => stringify!(RANGE_INC).to_string(),
-            OpCode::REVERSE => stringify!(REVERSE).to_string(),
+            // OpCode::RANGE_INC => stringify!(RANGE_INC).to_string(),
+            // OpCode::REVERSE => stringify!(REVERSE).to_string(),
             OpCode::ITER_NEW => stringify!(ITER_NEW).to_string(),
             OpCode::ITER_NEXT => stringify!(ITER_NEXT).to_string(),
             OpCode::YR => stringify!(YR).to_string(),
@@ -236,33 +238,37 @@ impl TryFrom<u8> for OpCode {
             0x29 => Ok(OpCode::NEW_OBJ),
             0x2A => Ok(OpCode::GET_ATTR),
             0x2B => Ok(OpCode::SET_ATTR),
-            0x2C => Ok(OpCode::OBJECT_KEYS),
+
+            0x2C => Ok(OpCode::EXIT_BLOCK),
+            // 0x2C => Ok(OpCode::OBJECT_KEYS),
+
             // ── Arrays ──
             0x2D => Ok(OpCode::NEW_ARRAY),
-            0x2E => Ok(OpCode::ARRAY_LEN),
-            0x2F => Ok(OpCode::ARRAY_GET),
-            0x30 => Ok(OpCode::ARRAY_SET),
+            // 0x2E => Ok(OpCode::ARRAY_LEN),
+            // 0x2F => Ok(OpCode::ARRAY_GET),
+            // 0x30 => Ok(OpCode::ARRAY_SET),
             0x31 => Ok(OpCode::ARRAY_PUSH),
             // ── Type / Conversion ──
             // 0x31 => Ok(OpCode::TOSTR),
-            0x32 => Ok(OpCode::IS_OBJ),
+            // 0x32 => Ok(OpCode::IS_OBJ),
             // ── Exceptions ──
             0x33 => Ok(OpCode::THROW),
             // 0x27 => Ok(OpCode::TRY),
             // 0x28 => Ok(OpCode::CATCH_POP),
-            0x34 => Ok(OpCode::EXIT_FINALLY),
-            // ── Modules ──
-            0x35 => Ok(OpCode::LOAD_MODULE),
+            0x34 => Ok(OpCode::CALL_FINALLY),
+            0x35 => Ok(OpCode::EXIT_FINALLY),
             // ── Ranges & Iterators ──
             0x36 => Ok(OpCode::RANGE),
-            0x37 => Ok(OpCode::RANGE_INC),
-            0x38 => Ok(OpCode::REVERSE),
+            // 0x37 => Ok(OpCode::RANGE_INC),
+            // 0x38 => Ok(OpCode::REVERSE),
             0x39 => Ok(OpCode::ITER_NEW),
             0x3A => Ok(OpCode::ITER_NEXT),
             
             // YR
             0x3B => Ok(OpCode::YR),
             0x3C => Ok(OpCode::AWAIT),
+            // ── Modules ──
+            0x40 => Ok(OpCode::LOAD_MODULE),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }
     }

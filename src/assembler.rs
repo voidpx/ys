@@ -56,6 +56,7 @@ impl ByteCodeBuilder {
 
     fn emit_op_code(&mut self, b: u8) {
         self.last_op = OpCode::try_from(b).ok();
+
         self.code.push(b);
     }
 
@@ -97,26 +98,31 @@ impl ByteCodeBuilder {
     pub fn load(&mut self, index: u32) {
         self.emit_op_code(OpCode::LOAD as u8);
         self.emit_u32(index);
+       
     }
 
     pub fn store(&mut self, index: u32) {
         self.emit_op_code(OpCode::STORE as u8);
         self.emit_u32(index);
+       
     }
 
     pub fn load_upvalue(&mut self, index: u32) {
         self.emit_op_code(OpCode::LOAD_UPVALUE as u8);
         self.emit_u32(index);
+        
     }
 
     pub fn store_upvalue(&mut self, index: u32) {
         self.emit_op_code(OpCode::STORE_UPVALUE as u8);
         self.emit_u32(index);
+        
     }
 
     pub fn jz(&mut self, offset: u32) {
         self.emit_op_code(OpCode::JZ as u8);
         self.emit_u32(offset);
+       
     }
 
     pub fn jmp(&mut self, offset: u32) {
@@ -128,6 +134,7 @@ impl ByteCodeBuilder {
     pub fn const_idx(&mut self, pool_idx: u32) {
         self.emit_op_code(OpCode::CONST as u8);
         self.emit_u32(pool_idx);
+       
     }
 
     /// Emit a dedicated small-integer push for `0..=9` (`const_0`..`const_9`).
@@ -148,6 +155,7 @@ impl ByteCodeBuilder {
             _ => panic!("const_small_int expects 0..=9, got {}", n),
         };
         self.emit_op_code(op as u8);
+       
     }
 
     /// Emit `const_true` (1 byte).
@@ -157,12 +165,7 @@ impl ByteCodeBuilder {
     pub fn const_false(&mut self) { self.emit_op_code(OpCode::CONST_FALSE as u8); }
 
         /// Emit `const_null` (1 byte).
-    pub fn const_null(&mut self) { self.emit_op_code(OpCode::CONST_NULL as u8); }
-
-    pub fn drop_var(&mut self, slot: u32) {
-        self.const_null();
-        self.store(slot);
-    }
+    pub fn const_null(&mut self) { self.emit_op_code(OpCode::CONST_NULL as u8);}
 
     // call or async call, e.g. yr
     pub fn call(&mut self, num_args: u32, yr: bool) {
@@ -172,6 +175,7 @@ impl ByteCodeBuilder {
 
     pub fn await_yr(&mut self) {
         self.emit_op_code(OpCode::AWAIT as u8);
+       
     }
 
     /// Emit CLOSURE: func_pool_idx, num_upvalues, then (is_local | (index << 1)) pairs.
@@ -184,7 +188,15 @@ impl ByteCodeBuilder {
             let encoded: u32 = if is_local { idx } else { idx | (1 << 31) };
             self.emit_u32(encoded);
         }
+       
     }
+
+    /// Emit CALL_FINALLY <finally addr>
+    pub fn call_finally(&mut self, finally_addr: u32) {
+        self.emit_op_code(OpCode::CALL_FINALLY as u8);
+        self.emit_u32(finally_addr);
+    }
+
 
     /// Emit EXIT_FINALLY <resume_addr>
     pub fn exit_finally(&mut self, resume_addr: u32) {
@@ -192,10 +204,17 @@ impl ByteCodeBuilder {
         self.emit_u32(resume_addr);
     }
 
+    /// Emit EXIT_FINALLY <resume_addr>
+    pub fn exit_block(&mut self, idx: u32) {
+        self.emit_op_code(OpCode::EXIT_BLOCK as u8);
+        self.emit_u32(idx);
+    }
+
     /// Emit NEW_ARRAY <num_elements> — pops N values and creates an array.
     pub fn new_array(&mut self, num_elems: u32) {
         self.emit_op_code(OpCode::NEW_ARRAY as u8);
         self.emit_u32(num_elems);
+       
     }
 
     /// Emit LOAD_MODULE <module_name_const_idx> — loads a module and pushes
@@ -203,40 +222,17 @@ impl ByteCodeBuilder {
     pub fn load_module(&mut self, module_name_idx: u32) {
         self.emit_op_code(OpCode::LOAD_MODULE as u8);
         self.emit_u32(module_name_idx);
+       
     }
 
-    // pub fn array_len(&mut self) {
-    //     self.emit_op_code(OpCode::ARRAY_LEN as u8);
-    // }
-
-    pub fn array_get(&mut self) {
-        self.emit_op_code(OpCode::ARRAY_GET as u8);
-    }
     pub fn array_push(&mut self) {
         self.emit_op_code(OpCode::ARRAY_PUSH as u8);
-    }
-    pub fn array_set(&mut self) {
-        self.emit_op_code(OpCode::ARRAY_SET as u8);
-    }
-    // pub fn tostr(&mut self) {
-    //     self.emit_op_code(OpCode::TOSTR as u8);
-    // }
-    pub fn is_obj(&mut self) {
-        self.emit_op_code(OpCode::IS_OBJ as u8);
-    }
-
-    pub fn object_keys(&mut self) {
-        self.emit_op_code(OpCode::OBJECT_KEYS as u8);
+       
     }
 
     /// Emit RANGE (exclusive `a .. b`) — pops end then start, pushes a RangeRef.
     pub fn range(&mut self) { self.emit_op_code(OpCode::RANGE as u8); }
 
-    /// Emit RANGE_INC (inclusive `a ..= b`) — pops end then start, pushes a RangeRef.
-    pub fn range_inc(&mut self) { self.emit_op_code(OpCode::RANGE_INC as u8); }
-
-    /// Emit REVERSE — pops a range/array, pushes its reversed copy.
-    pub fn reverse(&mut self) { self.emit_op_code(OpCode::REVERSE as u8); }
 
     /// Emit ITER_NEW — pops an iterable, pushes a fresh iterator over it.
     pub fn iter_new(&mut self) { self.emit_op_code(OpCode::ITER_NEW as u8); }
@@ -245,8 +241,6 @@ impl ByteCodeBuilder {
     /// or just Bool(false) when exhausted.
     pub fn iter_next(&mut self) { self.emit_op_code(OpCode::ITER_NEXT as u8); }
 }
-
-
 
 
 #[derive(Debug, Clone)]
@@ -500,7 +494,7 @@ struct TryLayout {
     start_ip: u32,
     end_ip: u32,
     catch_ip: Option<u32>,
-    finally_ip: Option<u32>,
+    finally_ip: Option<(u32, u32)>,
     after_block: u32,
 }
 
@@ -539,6 +533,7 @@ fn assemble_function(
     // 3. Offset pass
     let mut labels = HashMap::new();
     let mut offset: u32 = 0;
+    let mut finally_end = HashMap::new();
     for item in &emit {
         match item {
             Emit::Label { name, line_num } => {
@@ -555,11 +550,19 @@ fn assemble_function(
             Emit::TryStart { id } => layouts[*id].start_ip = offset,
             Emit::TryEnd { id } => layouts[*id].end_ip = offset,
             Emit::CatchStart { id } => layouts[*id].catch_ip = Some(offset),
-            Emit::FinallyStart { id } => layouts[*id].finally_ip = Some(offset),
+            Emit::FinallyStart { id } => layouts[*id].finally_ip = Some((offset, 0)),
             Emit::FinallyEnd { .. } => offset += 5, // EXIT_FINALLY <u32 resume>
             Emit::JumpFinally { .. } | Emit::JumpAfter { .. } => offset += 5, // jmp <u32>
-            Emit::AfterBlock { id } => layouts[*id].after_block = offset,
+            Emit::AfterBlock { id } => {layouts[*id].after_block = offset; finally_end.insert(*id, offset);},
         }
+        layouts.iter_mut().enumerate().for_each(|(i, t)| {
+            if let Some(ref mut f) = t.finally_ip {
+                f.1 = finally_end.get(&i).as_deref().cloned().unwrap_or(0);
+            }
+
+        });
+
+
     }
 
     // 4. Exception table
@@ -588,7 +591,8 @@ fn assemble_function(
             Emit::JumpFinally { id } => {
                 let target = layouts[*id].finally_ip.expect("finally must exist");
                 instructions.push(OpCode::JMP as u8);
-                instructions.extend_from_slice(&target.to_le_bytes());
+                instructions.extend_from_slice(&target.0.to_le_bytes());
+                instructions.extend_from_slice(&target.1.to_le_bytes());
             }
             Emit::JumpAfter { id } => {
                 instructions.push(OpCode::JMP as u8);
@@ -861,8 +865,8 @@ fn assemble_instruction(
         "throw" => bytecode.push(OpCode::THROW as u8),
         // "yield" => bytecode.push(OpCode::YIELD as u8),
         "range" => bytecode.push(OpCode::RANGE as u8),
-        "range_inc" => bytecode.push(OpCode::RANGE_INC as u8),
-        "reverse" => bytecode.push(OpCode::REVERSE as u8),
+        // "range_inc" => bytecode.push(OpCode::RANGE_INC as u8),
+        // "reverse" => bytecode.push(OpCode::REVERSE as u8),
         "iter_new" => bytecode.push(OpCode::ITER_NEW as u8),
         "iter_next" => bytecode.push(OpCode::ITER_NEXT as u8),
         "const_0" => bytecode.push(OpCode::CONST_0 as u8),
