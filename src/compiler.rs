@@ -405,7 +405,7 @@ use super::*;
     fn test_match_in_lambda_captures_outer() {
         let code = "
             let limit = 5;
-            let f = (n) => {
+            let f = |n| {
                 match n {
                     v if v > limit => return 1;
                     _ => return 0;
@@ -1437,10 +1437,10 @@ use super::*;
             fn a() { return 1; }
             fn b() {
                 fn c() { return 2; }
-                let lam = (x) => x;
+                let lam = |x| x;
                 return c() + lam(0);
             }
-            let top_lambda = (x) => x;
+            let top_lambda = |x| x;
             return 0;
         ";
         let module = compile_to_module("main", source).unwrap();
