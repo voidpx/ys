@@ -1,7 +1,13 @@
 use std::{
-    cell::UnsafeCell, collections::{HashMap, HashSet, hash_map::Iter}, fmt::{Display, Error}, marker::PhantomData, sync::{
-        Arc, LazyLock, atomic::{
-            AtomicU64, Ordering::{Acquire, Relaxed, Release},
+    cell::UnsafeCell,
+    collections::{HashMap, HashSet, hash_map::Iter},
+    fmt::{Display, Error},
+    marker::PhantomData,
+    sync::{
+        Arc, LazyLock,
+        atomic::{
+            AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
         },
     },
 };
@@ -9,7 +15,14 @@ use std::{
 use ys_macros::ys_type;
 
 use crate::{
-    argument_error, endofiter_error, error::YsError, heap::Node, index_out_of_bounds_error, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, vm::{YsVM, cur_vm, cur_yr}, vm_error,
+    argument_error, endofiter_error,
+    error::YsError,
+    heap::Node,
+    index_out_of_bounds_error,
+    module::{Function, Module},
+    runtime_error, stack_underflow_error, type_error,
+    vm::{YsVM, cur_vm, cur_yr},
+    vm_error,
 };
 
 pub enum CallResult {
@@ -590,7 +603,7 @@ impl Value {
                             _ => {}
                         }
                     }
-                     _ => {}
+                    _ => {}
                 }
             }
         }
@@ -601,7 +614,11 @@ impl Value {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
             let r = o.rc.load(Relaxed);
-            assert!(r > 0, "BUG: heap object has zero reference count: {:?}", self);
+            assert!(
+                r > 0,
+                "BUG: heap object has zero reference count: {:?}",
+                self
+            );
             r
         } else {
             0
@@ -613,7 +630,7 @@ impl Value {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
             o.put()
         } else {
-             // handle heap objects wrapped in non-heap objects
+            // handle heap objects wrapped in non-heap objects
             let callable = self.get_callable();
             if callable.is_ok() {
                 let c = callable.unwrap();
@@ -795,7 +812,6 @@ pub struct Range {
 }
 
 impl Range {
-    
     pub const EMPTY: Range = Range {
         start: 0,
         end: 0,
@@ -817,10 +833,18 @@ impl Range {
     }
 
     pub fn rev(&self) -> Self {
-        let end = if self.inclusive { self.end } else {self.end - 1};
-        Self {start: end, end: self.start, step: -1, inclusive: true}
+        let end = if self.inclusive {
+            self.end
+        } else {
+            self.end - 1
+        };
+        Self {
+            start: end,
+            end: self.start,
+            step: -1,
+            inclusive: true,
+        }
     }
-
 }
 
 #[derive(Debug, Clone)]
@@ -832,8 +856,8 @@ pub struct Iterator {
 
 #[derive(Debug, Clone)]
 pub enum IterFunc {
-    map(Callable),
-    filter(Callable)
+    map(Value),
+    filter(Value),
 }
 
 #[derive(Debug, Clone)]
@@ -858,7 +882,11 @@ impl UpValue {
     }
 
     pub fn close_on_stack(&mut self, stack: &CallStack) {
-        if let UpValue::Open { frame_index, slot_index } = self {
+        if let UpValue::Open {
+            frame_index,
+            slot_index,
+        } = self
+        {
             let v = &stack.frames[*frame_index].local_variables[*slot_index];
             self.close(v.0);
         }
@@ -1173,9 +1201,10 @@ impl Stack {
     }
 
     pub fn pop(&mut self) -> Result<Value, YsError> {
-        let r = self.data
-        .pop()
-        .ok_or_else(|| stack_underflow_error!("Stack underflow"));
+        let r = self
+            .data
+            .pop()
+            .ok_or_else(|| stack_underflow_error!("Stack underflow"));
 
         // if let Ok(ret) = r.clone() {
         //     println!("stack pop {}", ret);
@@ -1199,7 +1228,9 @@ impl Stack {
     }
 
     pub fn clear(&mut self) {
-        self.data.iter_mut().for_each(|v| {v.put();});
+        self.data.iter_mut().for_each(|v| {
+            v.put();
+        });
         self.data.clear();
     }
 }
@@ -1292,7 +1323,12 @@ pub struct CallFrame {
 
 impl CallFrame {
     /// consumes args & callable
-    pub fn new(vm: &Arc<YsVM>, args: Vec<Value>, callable: Callable, stack_bp: usize) -> Result<Self, YsError> {
+    pub fn new(
+        vm: &Arc<YsVM>,
+        args: Vec<Value>,
+        callable: Callable,
+        stack_bp: usize,
+    ) -> Result<Self, YsError> {
         let mut loc = Vec::with_capacity(args.len());
         for v in &args {
             loc.push((*v, Value::null())); // not referenced by any inner closure initially
@@ -1305,18 +1341,38 @@ impl CallFrame {
         }
 
         let f = match callable {
-            Callable::Func(f) => FrameInfo { closure: None, func: f, this: None, upvalues: Vec::new() },
+            Callable::Func(f) => FrameInfo {
+                closure: None,
+                func: f,
+                this: None,
+                upvalues: Vec::new(),
+            },
             Callable::Closure(c) => {
                 let closure = c.get_closure()?;
-                FrameInfo { closure: Some(c), func: closure.func, this: None, upvalues: closure.upvalues.clone() }
+                FrameInfo {
+                    closure: Some(c),
+                    func: closure.func,
+                    this: None,
+                    upvalues: closure.upvalues.clone(),
+                }
             }
             Callable::ObjectMeth(m) => {
                 let this = m.this;
                 match m.method {
-                    MethodCallable::Func(f) => FrameInfo { closure: None, func: f, this: Some(this), upvalues: Vec::new() },
+                    MethodCallable::Func(f) => FrameInfo {
+                        closure: None,
+                        func: f,
+                        this: Some(this),
+                        upvalues: Vec::new(),
+                    },
                     MethodCallable::Closure(c) => {
                         let closure = c.get_closure()?;
-                        FrameInfo { closure: Some(c), func: closure.func, this: Some(this), upvalues: closure.upvalues.clone() }
+                        FrameInfo {
+                            closure: Some(c),
+                            func: closure.func,
+                            this: Some(this),
+                            upvalues: closure.upvalues.clone(),
+                        }
                     }
                     MethodCallable::Method(m) => {
                         let t = this.get_obj_type()?;
@@ -1339,7 +1395,7 @@ impl CallFrame {
                         return Ok(Self {
                             local_variables: loc,
                             frame,
-                            stack_bp
+                            stack_bp,
                         });
                     }
                 }
@@ -1395,7 +1451,7 @@ impl CallFrame {
                 function_name: func.name.clone(),
                 pending_finally: vec![],
             }),
-            stack_bp
+            stack_bp,
         })
     }
 
@@ -1404,9 +1460,10 @@ impl CallFrame {
         if v.is_null() {
             return;
         }
-        if u.get_ref_count() > 1 { // someone else is referencing the upvalue
+        if u.get_ref_count() > 1 {
+            // someone else is referencing the upvalue
             let u = u.get_upvalue().unwrap();
-            if matches!(u, UpValue::Open{ .. }) {
+            if matches!(u, UpValue::Open { .. }) {
                 u.close(*v);
             }
         }
@@ -1424,7 +1481,7 @@ impl CallFrame {
         l.iter_mut().for_each(|l| {
             Self::drop_local(l);
         });
-        
+
         match &self.frame {
             Frame::NativeMethodFrame(f) => {
                 f.this.put();
@@ -1435,9 +1492,7 @@ impl CallFrame {
                 }
             }
         }
-
     }
-
 }
 
 /// Stack frame information for debugging
@@ -1606,7 +1661,6 @@ impl NullType {}
 
 #[ys_type(i64, "Integer", VT_INTEGER)]
 impl IntegerType {
-
     #[method("+")]
     pub fn add(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -1640,7 +1694,9 @@ impl IntegerType {
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0]).unwrap_or(Value::bool(false)))))
+        Ok(CallResult::Return(Some(
+            numeric_equal(&this, &args[0]).unwrap_or(Value::bool(false)),
+        )))
     }
 
     #[method("<")]
@@ -1672,7 +1728,7 @@ impl IntegerType {
 
     #[method]
     pub fn max(this: Value, args: &[Value]) -> YsResult<CallResult> {
-       numeric_max(this, args)
+        numeric_max(this, args)
     }
 
     #[method]
@@ -1734,7 +1790,9 @@ impl FloatType {
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        Ok(CallResult::Return(Some(numeric_equal(&this, &args[0]).unwrap_or(Value::bool(false)))))
+        Ok(CallResult::Return(Some(
+            numeric_equal(&this, &args[0]).unwrap_or(Value::bool(false)),
+        )))
     }
 
     #[method("<")]
@@ -1761,12 +1819,14 @@ impl FloatType {
 
     #[method]
     pub fn abs(this: Value, _args: &[Value]) -> YsResult<CallResult> {
-        Ok(CallResult::Return(Some(Value::float(this.get_float()?.abs()))))
+        Ok(CallResult::Return(Some(Value::float(
+            this.get_float()?.abs(),
+        ))))
     }
 
     #[method]
     pub fn max(this: Value, args: &[Value]) -> YsResult<CallResult> {
-       numeric_max(this, args)
+        numeric_max(this, args)
     }
 
     #[method]
@@ -1787,9 +1847,11 @@ impl BoolType {
 
     #[method("asInt")]
     pub fn as_int(this: Value, args: &[Value]) -> YsResult<CallResult> {
-        Ok(CallResult::Return(Some(Value::int(
-            if this.get_bool()? { 1 } else { 0 }
-        ))))
+        Ok(CallResult::Return(Some(Value::int(if this.get_bool()? {
+            1
+        } else {
+            0
+        }))))
     }
 }
 
@@ -1935,7 +1997,11 @@ impl StrType {
 
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
-        let it = Iterator{source: this.get(), state: 0 as *const (), func: None};
+        let it = Iterator {
+            source: this.get(),
+            state: 0 as *const (),
+            func: None,
+        };
         Ok(Value::iterator(it))
     }
 
@@ -2066,7 +2132,9 @@ impl ObjectType {
 
     #[destructor]
     fn destructor(m: &mut Obj) {
-        m.iter().for_each(|(_, v)| { v.put(); });
+        m.iter().for_each(|(_, v)| {
+            v.put();
+        });
     }
 
     #[iterator]
@@ -2074,7 +2142,11 @@ impl ObjectType {
         let m = this.get_object()?;
         let mit = m.iter();
         let a = Box::leak(Box::new(mit)) as *const Iter<String, Value> as *const ();
-        let it = Iterator{source: this.get(), state: a as *const (), func: None};
+        let it = Iterator {
+            source: this.get(),
+            state: a as *const (),
+            func: None,
+        };
         Ok(Value::iterator(it))
     }
 
@@ -2087,9 +2159,7 @@ impl ObjectType {
     #[iter_next]
     fn iter_next(this: Value) -> YsResult<CallResult> {
         let it = this.get_iterator()?;
-        let state = unsafe {
-            &mut *(it.state as * mut Iter<String, Value>)
-        };
+        let state = unsafe { &mut *(it.state as *mut Iter<String, Value>) };
         if let Some(e) = state.next() {
             let mut ret = Vec::with_capacity(2);
             ret.push(Value::string(e.0.clone()));
@@ -2103,18 +2173,19 @@ impl ObjectType {
 
 #[ys_type(UpValue, "UpValue", VT_UPVALUE)]
 impl UpValueType {
-
     #[destructor]
     fn destructor(v: &mut UpValue) {
         match v {
-            UpValue::Open { frame_index, slot_index} => {
+            UpValue::Open {
+                frame_index,
+                slot_index,
+            } => {
                 let yr = cur_yr().unwrap();
                 let frame = yr.state().call_stack.frames.get(*frame_index).unwrap();
                 let (val, _) = frame.local_variables.get(*slot_index).unwrap();
                 val.put();
-
-            },
-            UpValue::Closed (v) => {
+            }
+            UpValue::Closed(v) => {
                 v.put();
             }
         }
@@ -2123,12 +2194,12 @@ impl UpValueType {
 
 #[ys_type(Closure, "Closure", VT_CLOSURE)]
 impl ClosureType {
-
     #[destructor]
     fn destructor(v: &mut Closure) {
-        v.upvalues.iter().for_each(|v| {v.put();});
+        v.upvalues.iter().for_each(|v| {
+            v.put();
+        });
     }
-
 }
 
 type Array = Vec<Value>;
@@ -2163,7 +2234,12 @@ impl ArrayType {
         let i = key.get_int()?;
         let arr = this.get_array()?;
         if i < 0 || (i as usize) >= arr.len() {
-            return Err(index_out_of_bounds_error!("{:?} has length {}, given index was {}", arr, arr.len(), i));
+            return Err(index_out_of_bounds_error!(
+                "{:?} has length {}, given index was {}",
+                arr,
+                arr.len(),
+                i
+            ));
         }
         Ok(Some(arr[i as usize].get()))
     }
@@ -2171,9 +2247,15 @@ impl ArrayType {
     #[set_attr]
     fn set_attr(this: Value, key: Value, val: Value) -> YsResult<()> {
         let a = this.get_array()?;
-        let i = key.get_int().map_err(|_| argument_error!("Array index was not an integer: {:?}", key))?;
+        let i = key
+            .get_int()
+            .map_err(|_| argument_error!("Array index was not an integer: {:?}", key))?;
         if i < 0 || i >= a.len() as i64 {
-            return Err(argument_error!("Index out of bounds, index: {}, length: {}", i, a.len()));
+            return Err(argument_error!(
+                "Index out of bounds, index: {}, length: {}",
+                i,
+                a.len()
+            ));
         }
         let old = a[i as usize];
         a[i as usize] = val.get();
@@ -2183,12 +2265,18 @@ impl ArrayType {
 
     #[destructor]
     fn destructor(v: &mut Array) {
-        v.iter().for_each(|v| {v.put();});
+        v.iter().for_each(|v| {
+            v.put();
+        });
     }
 
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
-        let it = Iterator{source: this.get(), state: 0 as *const (), func: None};
+        let it = Iterator {
+            source: this.get(),
+            state: 0 as *const (),
+            func: None,
+        };
         Ok(Value::iterator(it))
     }
 
@@ -2217,7 +2305,6 @@ impl ArrayType {
 type ByteArray = Vec<u8>;
 #[ys_type(ByteArray, "ByteArray", VT_BYTEARRAY)]
 impl ByteArrayType {
-
     #[method]
     pub fn push(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -2241,17 +2328,28 @@ impl ByteArrayType {
         let i = key.get_int()?;
         let arr = this.get_byte_array()?;
         if i < 0 || (i as usize) >= arr.len() {
-            return Err(index_out_of_bounds_error!("{:?} has length {}, given index was {}", arr, arr.len(), i));
+            return Err(index_out_of_bounds_error!(
+                "{:?} has length {}, given index was {}",
+                arr,
+                arr.len(),
+                i
+            ));
         }
         Ok(Some(Value::int(arr[i as usize] as i64)))
     }
 
     #[set_attr]
     fn set_attr(this: Value, key: Value, val: Value) -> YsResult<()> {
-       let a = this.get_byte_array()?;
-        let i = key.get_int().map_err(|_| argument_error!("ByteArray index was not an integer: {:?}", key))?;
+        let a = this.get_byte_array()?;
+        let i = key
+            .get_int()
+            .map_err(|_| argument_error!("ByteArray index was not an integer: {:?}", key))?;
         if i < 0 || i >= a.len() as i64 {
-            return Err(argument_error!("Index out of bounds, index: {}, length: {}", i, a.len()));
+            return Err(argument_error!(
+                "Index out of bounds, index: {}, length: {}",
+                i,
+                a.len()
+            ));
         }
         a[i as usize] = val.get_int()? as u8;
         Ok(())
@@ -2259,7 +2357,11 @@ impl ByteArrayType {
 
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
-        let it = Iterator{source: this.get(), state: 0 as *const (), func: None};
+        let it = Iterator {
+            source: this.get(),
+            state: 0 as *const (),
+            func: None,
+        };
         Ok(Value::iterator(it))
     }
 
@@ -2283,36 +2385,122 @@ impl ByteArrayType {
         it.state = (pos + 1) as *const ();
         Ok(CallResult::Return(Some(Value::array(ret))))
     }
-
 }
-
 
 #[ys_type(Iterator, "Iterator", VT_ITERATOR)]
 impl IteratorType {
+    #[iter_next]
+    fn iter_next(this: Value) -> YsResult<CallResult> {
+        let i = this.get_iterator()?;
+        let n = i
+            .source
+            .get_obj_type()?
+            .iter_next
+            .ok_or_else(|| vm_error!("{} is not an itarable!", this))?;
+        loop {
+            let v = n(if i.source.is(VT_ITERATOR) {i.source} else {this})?;
+            if let Some(f) = &i.func {
+                match v {
+                    CallResult::Return(r) => {
+                        if let Some(val) = r {
+                            let args;
+                            if val.is(VT_ARRAY) {
+                                args = val.get_array()?.clone();
+                                args.iter().for_each(|v| {v.get();});
+                            } else {
+                                args = vec![val];
+                            }
+                            match f {
+                                IterFunc::map(m) => {
+                                    let c = m.get_callable()?;
+                                    let ret = cur_vm().call_func(c, args)?;
+                                    match ret {
+                                        CallResult::Return(mr) => {
+                                            val.put();
+                                            return Ok(CallResult::Return(mr));
+                                        }
+                                        _ => unreachable!() // call_func doesn't return other values
+                                    }
+                                }
+                                IterFunc::filter(m) => {
+                                    let filter = m.get_callable()?;
+                                    let ret = cur_vm().call_func(filter, args)?;
+                                    match ret {
+                                        CallResult::Return(fv) => {
+                                            if fv.is_none() || !fv.unwrap().get_bool()? {
+                                                val.put(); // discard
+                                                continue;
+                                            }
+                                        }
+                                        _ => unreachable!() // call_func doesn't return other values
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+    
+            return Ok(v);
+        }
+    }
 
     #[method("$next")]
-    fn iter_next(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+    fn __next(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        Self::iter_next(this)
+    }
+
+    #[method]
+    fn map(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        args[0].get_callable()?;
+        let ret = Iterator {
+            source: this.get(),
+            state: std::ptr::null(),
+            func: Some(IterFunc::map(args[0].get())),
+        };
+        let v = Value::iterator(ret);
+        return Ok(CallResult::Return(Some(v)));
+    }
+
+    #[method]
+    fn filter(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
         let i = this.get_iterator()?;
-        let n = i.source.get_obj_type()?.iter_next.ok_or(vm_error!("{} is not an itarable!", this))?;
-        n(this)
+        args[0].get_callable()?;
+        let ret = Iterator {
+            source: this.get(),
+            state: std::ptr::null(),
+            func: Some(IterFunc::filter(args[0].get())),
+        };
+        let v = Value::iterator(ret);
+        return Ok(CallResult::Return(Some(v)));
     }
 
     #[method]
     pub fn next(this: Value, args: &[Value]) -> YsResult<CallResult> {
-        let r = Self::iter_next(this, args)?;
+        let r = Self::__next(this, args)?;
         match r {
-            CallResult::Return(v) => {
-                match v {
-                    Some(r) => {
+            CallResult::Return(v) => match v {
+                Some(r) => {
+                    let ret;
+                    if r.is(VT_ARRAY) {
                         let arr = r.get_array()?;
-                        let ret = arr[0].get();
+                        ret = arr[0].get();
                         r.put();
-                        return Ok(CallResult::Return(Some(ret)));
+                    } else {
+                        ret = r;
                     }
-                    None => {return Err(endofiter_error!("EOI"));}
+                    return Ok(CallResult::Return(Some(ret)));
                 }
+                None => {
+                    return Err(endofiter_error!("EOI"));
+                }
+            },
+            _ => {
+                return Ok(r);
             }
-            _ => {return Ok(r);}
         }
     }
 
@@ -2320,13 +2508,10 @@ impl IteratorType {
     fn destructor(v: &mut Iterator) {
         v.source.put();
     }
-    
-
 }
 
 #[ys_type(Range, "Range", VT_RANGE)]
 impl RangeType {
-
     #[method]
     fn rev(this: Value, _: &[Value]) -> YsResult<CallResult> {
         let r = this.get_range()?;
@@ -2337,7 +2522,11 @@ impl RangeType {
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
         let r = this.get_range()?;
-        let it = Iterator{source: this.get(), state: r.start as *const (), func: None};
+        let it = Iterator {
+            source: this.get(),
+            state: r.start as *const (),
+            func: None,
+        };
         Ok(Value::iterator(it))
     }
 
@@ -2352,7 +2541,8 @@ impl RangeType {
         let it = this.get_iterator()?;
         let r = it.source.get_range()?;
         let cur: i64 = it.state as i64;
-        if (r.step > 0 && cur > r.end || r.step < 0 && cur < r.end) || cur == r.end && !r.inclusive {
+        if (r.step > 0 && cur > r.end || r.step < 0 && cur < r.end) || cur == r.end && !r.inclusive
+        {
             return Ok(CallResult::Return(None));
         }
         let mut ret = Vec::with_capacity(2);

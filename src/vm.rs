@@ -620,6 +620,9 @@ impl YsVM {
         } else {
             if !s.stack.is_empty() {
                 s.ret_value = Some(s.stack.pop().unwrap());
+                while !s.stack.is_empty() {
+                    s.stack.pop().unwrap().put();
+                }
             }
         }
         s.state = STOPPED;
@@ -634,9 +637,13 @@ impl YsVM {
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
     pub fn run_yroutine(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
+        // save current yr (if any)
+        let cyr = cur_yr();
+        // set current yr to the one about to be executed
         set_cur_yr(Some(yr.clone()));
         let ret = self.run_yroutine0(yr, no_yield);
-        set_cur_yr(None);
+        // restore previous yr (if any)
+        set_cur_yr(cyr);
         ret
     }
 
