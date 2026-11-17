@@ -229,19 +229,13 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             | OpCode::LSHR
             | OpCode::RET
             | OpCode::NEW_OBJ
-            // | OpCode::OBJECT_KEYS
-            // | OpCode::ARRAY_LEN
-            // | OpCode::ARRAY_GET
-            // | OpCode::ARRAY_SET
             | OpCode::ARRAY_PUSH
-            // | OpCode::TOSTR
-            // | OpCode::IS_OBJ
             | OpCode::THROW
             | OpCode::RANGE
-            // | OpCode::RANGE_INC
-            // | OpCode::REVERSE
             | OpCode::ITER_NEW
-            | OpCode::ITER_NEXT
+            // | OpCode::ITER_NEXT
+            | OpCode::GET_ATTR
+            | OpCode::SET_ATTR
              => (1, mnemonic(opcode).to_string(), None),
 
             // ---- HALT: opcode + exit code byte ----
@@ -314,14 +308,6 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             OpCode::EXIT_FINALLY => {
                 let Some(resume) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
                 (5, format!("exit_finally 0x{resume:04x}"), Some(format!("resume -> 0x{resume:04x}")))
-            }
-            OpCode::GET_ATTR => {
-                let Some(idx) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
-                (5, format!("getattr {idx}"), string_const_comment(module, idx))
-            }
-            OpCode::SET_ATTR => {
-                let Some(idx) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
-                (5, format!("setattr {idx}"), string_const_comment(module, idx))
             }
             OpCode::LOAD_MODULE => {
                 let Some(idx) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
@@ -492,7 +478,7 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         // OpCode::RANGE_INC => "range_inc",
         // OpCode::REVERSE => "reverse",
         OpCode::ITER_NEW => "iter_new",
-        OpCode::ITER_NEXT => "iter_next",
+        // OpCode::ITER_NEXT => "iter_next",
         OpCode::YR => "yr",
     }
 }
@@ -734,7 +720,7 @@ mod tests {
             // (OpCode::RANGE_INC, "range_inc"),
             // (OpCode::REVERSE, "reverse"),
             (OpCode::ITER_NEW, "iter_new"),
-            (OpCode::ITER_NEXT, "iter_next"),
+            // (OpCode::ITER_NEXT, "iter_next"),
         ];
         for (op, want) in known {
             assert_eq!(mnemonic(op), want);

@@ -95,7 +95,7 @@ pub enum OpCode {
     /// Pop an iterable, push a fresh IteratorRef over it.
     ITER_NEW = 0x39,
     /// Pop an IteratorRef, push next element + Bool(true), or just Bool(false) when exhausted.
-    ITER_NEXT = 0x3A,
+    // ITER_NEXT = 0x3A,
     
     // Y routine
     YR = 0x3B,
@@ -171,7 +171,7 @@ impl ToString for OpCode {
             // OpCode::RANGE_INC => stringify!(RANGE_INC).to_string(),
             // OpCode::REVERSE => stringify!(REVERSE).to_string(),
             OpCode::ITER_NEW => stringify!(ITER_NEW).to_string(),
-            OpCode::ITER_NEXT => stringify!(ITER_NEXT).to_string(),
+            // OpCode::ITER_NEXT => stringify!(ITER_NEXT).to_string(),
             OpCode::YR => stringify!(YR).to_string(),
             OpCode::AWAIT => stringify!(AWAIT).to_string(),
         }
@@ -262,7 +262,7 @@ impl TryFrom<u8> for OpCode {
             // 0x37 => Ok(OpCode::RANGE_INC),
             // 0x38 => Ok(OpCode::REVERSE),
             0x39 => Ok(OpCode::ITER_NEW),
-            0x3A => Ok(OpCode::ITER_NEXT),
+            // 0x3A => Ok(OpCode::ITER_NEXT),
             
             // YR
             0x3B => Ok(OpCode::YR),

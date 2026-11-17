@@ -946,7 +946,6 @@ pub struct YsObjectType<T: Sized + 'static> {
     pub set_attr: Option<fn(Value, Value, Value) -> YsResult<()>>,
     pub iter: Option<fn(Value) -> YsResult<Value>>,
     pub iter_next: Option<fn(Value) -> YsResult<CallResult>>,
-    pub __iter_next: Option<NativeMethod>,
     pub operators: Operators,
     _mark: PhantomData<T>,
 }
@@ -982,7 +981,6 @@ fn init_ys_object_root_type() -> &'static YsObjectType<()> {
         set_attr: None,
         iter: None,
         iter_next: None,
-        __iter_next: None,
         operators: Operators::new(),
         _mark: PhantomData,
     };
@@ -1006,7 +1004,6 @@ impl<T: Sized + 'static> YsObjectType<T> {
             set_attr: None,
             iter: None,
             iter_next: None,
-            __iter_next: None,
             operators: Operators::new(),
             _mark: PhantomData,
         }
@@ -1071,8 +1068,6 @@ impl<T: Sized + 'static> YsObjectType<T> {
         t.operators.rem = methods.get("%").copied();
         t.operators.eq = methods.get("=").copied();
         t.operators.lt = methods.get("<").copied();
-
-        t.__iter_next = methods.get("$iter_next").copied();
 
         let p = Box::new(t);
         let mp = Box::leak(p);
@@ -1173,13 +1168,19 @@ impl Stack {
     }
 
     pub fn push(&mut self, val: Value) {
+        // println!("stack push {}", val);
         self.data.push(val);
     }
 
     pub fn pop(&mut self) -> Result<Value, YsError> {
-        self.data
-            .pop()
-            .ok_or_else(|| stack_underflow_error!("Stack underflow"))
+        let r = self.data
+        .pop()
+        .ok_or_else(|| stack_underflow_error!("Stack underflow"));
+
+        // if let Ok(ret) = r.clone() {
+        //     println!("stack pop {}", ret);
+        // }
+        r
     }
 
     pub fn peek(&self) -> Result<Value, YsError> {
@@ -1931,6 +1932,33 @@ impl StrType {
         let v = this.get_str()?.as_bytes().to_vec();
         Ok(CallResult::Return(Some(Value::byte_array(v))))
     }
+
+    #[iterator]
+    fn iterator(this: Value) -> YsResult<Value> {
+        let it = Iterator{source: this.get(), state: 0 as *const (), func: None};
+        Ok(Value::iterator(it))
+    }
+
+    #[method]
+    fn iter(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let it = Self::iterator(this)?;
+        Ok(CallResult::Return(Some(it)))
+    }
+
+    #[iter_next]
+    fn iter_next(this: Value) -> YsResult<CallResult> {
+        let it = this.get_iterator()?;
+        let str = it.source.get_str()?;
+        let pos = it.state as usize;
+        if pos >= str.len() {
+            return Ok(CallResult::Return(None));
+        }
+        let mut ret = Vec::with_capacity(2);
+        ret.push(Value::int(str.as_bytes()[pos].into()));
+        ret.push(Value::int(pos as i64));
+        it.state = (pos + 1) as *const ();
+        Ok(CallResult::Return(Some(Value::array(ret))))
+    }
 }
 
 #[ys_type(String, "String", VT_STRING)]
@@ -1977,48 +2005,17 @@ impl StringType {
 
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
-        let it = Iterator{source: this.get(), state: 0 as *const (), func: None};
-        Ok(Value::iterator(it))
+        StrType::iterator(this)
     }
 
     #[method]
-    fn iter(this: Value, _: &[Value]) -> YsResult<CallResult> {
-        let it = Self::iterator(this)?;
-        Ok(CallResult::Return(Some(it)))
-    }
-
-    #[method("$iter_next")]
-    pub fn __iter_next(this: Value, _: &[Value]) -> YsResult<CallResult> {
-        let it = Self::iter_next(this)?;
-        match it {
-            CallResult::Return(v) => {
-                match v {
-                    Some(r) => {
-                        let arr = r.get_array()?;
-                        let ret = arr[0].get();
-                        r.put();
-                        return Ok(CallResult::Return(Some(ret)));
-                    }
-                    None => {return Err(endofiter_error!("EOI"));}
-                }
-            }
-            _ => {return Ok(it);}
-        }
+    fn iter(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        StrType::iter(this, args)
     }
 
     #[iter_next]
     fn iter_next(this: Value) -> YsResult<CallResult> {
-        let it = this.get_iterator()?;
-        let str = it.source.get_str()?;
-        let pos = it.state as usize;
-        if pos >= str.len() {
-            return Ok(CallResult::Return(None));
-        }
-        let mut ret = Vec::with_capacity(2);
-        ret.push(Value::int(str.as_bytes()[pos].into()));
-        ret.push(Value::int(pos as i64));
-        it.state = (pos + 1) as *const ();
-        Ok(CallResult::Return(Some(Value::array(ret))))
+        StrType::iter_next(this)
     }
 }
 
@@ -2072,8 +2069,6 @@ impl ObjectType {
         m.iter().for_each(|(_, v)| { v.put(); });
     }
 
-
-
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
         let m = this.get_object()?;
@@ -2087,21 +2082,6 @@ impl ObjectType {
     fn iter(this: Value, _: &[Value]) -> YsResult<CallResult> {
         let it = Self::iterator(this)?;
         Ok(CallResult::Return(Some(it)))
-    }
-
-     #[method("$iter_next")]
-    pub fn __iter_next(this: Value, _: &[Value]) -> YsResult<CallResult> {
-        let r = Self::iter_next(this)?;
-        match r {
-            CallResult::Return(v) => {
-                match v {
-                    None => {return Err(endofiter_error!("EOI"));}
-                    _ => {}
-                }
-            }
-            _ => { }
-        }
-        Ok(r)
     }
 
     #[iter_next]
@@ -2218,36 +2198,17 @@ impl ArrayType {
         Ok(CallResult::Return(Some(it)))
     }
 
-     #[method("$iter_next")]
-    pub fn __iter_next(this: Value, _: &[Value]) -> YsResult<CallResult> {
-        let it = Self::iter_next(this)?;
-        match it {
-            CallResult::Return(v) => {
-                match v {
-                    Some(r) => {
-                        let arr = r.get_array()?;
-                        let ret = arr[0].get();
-                        r.put();
-                        return Ok(CallResult::Return(Some(ret)));
-                    }
-                    None => {return Err(endofiter_error!("EOI"));}
-                }
-            }
-            _ => {return Ok(it);}
-        }
-    }
-
     #[iter_next]
     fn iter_next(this: Value) -> YsResult<CallResult> {
         let it = this.get_iterator()?;
         let arr = it.source.get_array()?;
         let pos = it.state as usize;
         if pos >= arr.len() {
-            return Ok(CallResult::Return(None));
+            return Ok(CallResult::Return(None)); // end of iterator
         }
         let mut ret = Vec::with_capacity(2);
-        ret.push(arr[pos].get());
-        ret.push(Value::int(pos as i64));
+        ret.push(arr[pos].get()); // 1. value
+        ret.push(Value::int(pos as i64)); // 2. position
         it.state = (pos + 1) as *const ();
         Ok(CallResult::Return(Some(Value::array(ret))))
     }
@@ -2302,6 +2263,12 @@ impl ByteArrayType {
         Ok(Value::iterator(it))
     }
 
+    #[method]
+    fn iter(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let it = Self::iterator(this)?;
+        Ok(CallResult::Return(Some(it)))
+    }
+
     #[iter_next]
     fn iter_next(this: Value) -> YsResult<CallResult> {
         let it = this.get_iterator()?;
@@ -2316,32 +2283,44 @@ impl ByteArrayType {
         it.state = (pos + 1) as *const ();
         Ok(CallResult::Return(Some(Value::array(ret))))
     }
+
 }
 
 
 #[ys_type(Iterator, "Iterator", VT_ITERATOR)]
 impl IteratorType {
 
-    #[iter_next]
-    fn iter_next(this: Value) -> YsResult<CallResult> {
+    #[method("$next")]
+    fn iter_next(this: Value, _args: &[Value]) -> YsResult<CallResult> {
         let i = this.get_iterator()?;
-        let n = i.source.get_obj_type()?.iter_next.ok_or(vm_error!("Not itarable!"))?;
+        let n = i.source.get_obj_type()?.iter_next.ok_or(vm_error!("{} is not an itarable!", this))?;
         n(this)
     }
 
     #[method]
     pub fn next(this: Value, args: &[Value]) -> YsResult<CallResult> {
-        let i = this.get_iterator()?;
-        let st = i.source.get_obj_type()?;
-        let mn = "$iter_next";
-        let m = st.__iter_next.ok_or_else(|| type_error!("method {}.{} not defined", st.name(), mn))?;
-        m(this, args)
+        let r = Self::iter_next(this, args)?;
+        match r {
+            CallResult::Return(v) => {
+                match v {
+                    Some(r) => {
+                        let arr = r.get_array()?;
+                        let ret = arr[0].get();
+                        r.put();
+                        return Ok(CallResult::Return(Some(ret)));
+                    }
+                    None => {return Err(endofiter_error!("EOI"));}
+                }
+            }
+            _ => {return Ok(r);}
+        }
     }
 
     #[destructor]
     fn destructor(v: &mut Iterator) {
         v.source.put();
     }
+    
 
 }
 
@@ -2360,6 +2339,12 @@ impl RangeType {
         let r = this.get_range()?;
         let it = Iterator{source: this.get(), state: r.start as *const (), func: None};
         Ok(Value::iterator(it))
+    }
+
+    #[method]
+    fn iter(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let it = Self::iterator(this)?;
+        Ok(CallResult::Return(Some(it)))
     }
 
     #[iter_next]

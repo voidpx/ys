@@ -647,16 +647,15 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    fn emit_jmp_to_label<F>(&mut self, label: &str, emitter: F)
+    fn emit_jmp_to_label<F>(&mut self, label: &str, jmper: F)
     where F: Fn(&mut CodeGen, u32)
     {
         if let Some(&offset) = self.labels.get(label) {
-            emitter(self, offset);
-            self.bc.jmp(offset);
+            jmper(self, offset);
         } else {
             let pos = self.bc.len() + 1; // +1: after the JMP opcode byte
             self.patches.push((pos, label.to_string()));
-            emitter(self, 0);
+            jmper(self, 0);
         }
     }
 
@@ -1009,9 +1008,12 @@ impl<'a> CodeGen<'a> {
 
                     self.emit_label(&start_label);
                     self.bc.load(it_slot);
-                    self.bc.iter_next(); // top of stack is the EOF flag
-                    self.emit_jz(&end_label);
+                    self.emit_const(Constant::String("$next".to_string())); //iterator.$next()
+                    self.bc.get_attr();
+                    self.bc.call(0, false);
                     self.bc.store(item_slot);
+                    self.bc.load(item_slot);
+                    self.emit_jz(&end_label);
 
                     self.bc.load(item_slot);
                     self.emit_const(Constant::Integer(0));
@@ -1713,10 +1715,14 @@ impl<'a> CodeGen<'a> {
 
                 self.emit_label(&loop_label);
                 self.bc.load(it_slot);
-                self.bc.iter_next(); // returns [[value, ]bool] on the stack
+                
+                self.emit_const(Constant::String("$next".to_string())); //iterator.$next()
+                self.bc.get_attr();
+                self.bc.call(0, false);
+                self.bc.store(item_slot);
+                self.bc.load(item_slot);
                 self.emit_jz(&end_label);
 
-                self.bc.store(item_slot);
                 self.bc.load(item_slot);
                 self.emit_const(Constant::Integer(0));
                 self.bc.get_attr();
@@ -1786,10 +1792,13 @@ impl<'a> CodeGen<'a> {
 
                 self.emit_label(&loop_label);
                 self.bc.load(it_slot);
-                self.bc.iter_next(); // returns [[value, ]bool] on the stack
+                self.emit_const(Constant::String("$next".to_string())); //iterator.$next()
+                self.bc.get_attr();
+                self.bc.call(0, false);
+                self.bc.store(item_slot);
+                self.bc.load(item_slot);
                 self.emit_jz(&end_label);
 
-                self.bc.store(item_slot);
                 self.bc.load(item_slot);
                 self.emit_const(Constant::Integer(0));
                 self.bc.get_attr();

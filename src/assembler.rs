@@ -58,7 +58,7 @@ impl ByteCodeBuilder {
         self.last_op = OpCode::try_from(b).ok();
 
         self.code.push(b);
-    }
+   } 
 
     fn emit_u32(&mut self, v: u32) {
         self.code.extend_from_slice(&v.to_le_bytes());
@@ -237,9 +237,9 @@ impl ByteCodeBuilder {
     /// Emit ITER_NEW — pops an iterable, pushes a fresh iterator over it.
     pub fn iter_new(&mut self) { self.emit_op_code(OpCode::ITER_NEW as u8); }
 
-    /// Emit ITER_NEXT — pops an iterator, pushes next value + Bool(true),
-    /// or just Bool(false) when exhausted.
-    pub fn iter_next(&mut self) { self.emit_op_code(OpCode::ITER_NEXT as u8); }
+    // /// Emit ITER_NEXT — pops an iterator, pushes next value + Bool(true),
+    // /// or just Bool(false) when exhausted.
+    // pub fn iter_next(&mut self) { self.emit_op_code(OpCode::ITER_NEXT as u8); }
 }
 
 
@@ -868,7 +868,7 @@ fn assemble_instruction(
         // "range_inc" => bytecode.push(OpCode::RANGE_INC as u8),
         // "reverse" => bytecode.push(OpCode::REVERSE as u8),
         "iter_new" => bytecode.push(OpCode::ITER_NEW as u8),
-        "iter_next" => bytecode.push(OpCode::ITER_NEXT as u8),
+        // "iter_next" => bytecode.push(OpCode::ITER_NEXT as u8),
         "const_0" => bytecode.push(OpCode::CONST_0 as u8),
         "const_1" => bytecode.push(OpCode::CONST_1 as u8),
         "const_2" => bytecode.push(OpCode::CONST_2 as u8),

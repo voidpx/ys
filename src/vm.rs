@@ -829,13 +829,13 @@ impl YsVM {
 
     fn pop_frame(&self, call_stack: &mut CallStack, stack: &mut Stack, fn_return: bool) {
         let mut frame = call_stack.frames.pop().unwrap();
-        frame.done();
         // keep the return value in case of normal return, which is at bp + 1, for the calling frame
         let start = if fn_return { frame.stack_bp + 1 } else { frame.stack_bp };
         for _ in start .. stack.len() { 
             let r = &mut stack.pop().unwrap();
             r.put();
         }
+        frame.done();
     }
 
     fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> YsResult<u32> {
@@ -902,6 +902,28 @@ impl YsVM {
         let frame_idx = call_stack.get_current_frame_index().unwrap();
         let call_frame = call_stack.frames.last_mut().unwrap();
         let frame: &mut YsCallFrame;
+        
+        let rh = |cs: &mut CallStack, s: &mut Stack, r: CallResult| -> YsResult<StepResult> {
+            match r {
+                CallResult::Return(val) => {
+                    s.push(val.unwrap_or(Value::null()));
+                    return Ok(StepResult::Return);
+                }
+                CallResult::Yield => {
+                    // function call returned but this yr is probably waiting on something else, so it's put to sleep
+                    // and will be woken up later to continue with next instruciton,
+                    // difference to Restart: Restart indicates the function has to be called again next time it's ready
+                    // Yield indicates it should continue with next instruction instead of re-executing this function
+                    s.push(Value::null());
+                    self.pop_frame(cs, s, true);
+                    return Ok(StepResult::Yield);
+                }
+                CallResult::Restart => {
+                    // frame stays the same as it has to be restarted next time
+                    return Ok(StepResult::Yield);
+                }
+            }
+        };
         match &mut call_frame.frame {
             Frame::NativeMethodFrame(f) => {
                 let args: &[Value] = &call_frame
@@ -910,25 +932,7 @@ impl YsVM {
                     .map(|e| e.0)
                     .collect::<Vec<Value>>();
                 let r = (f.method)(f.this, args)?;
-                match r {
-                    CallResult::Return(val) => {
-                        stack.push(val.unwrap_or(Value::null()));
-                        return Ok(StepResult::Return);
-                    }
-                    CallResult::Yield => {
-                        // function call returned but this yr is probably waiting on something else, so it's put to sleep
-                        // and will be woken up later to continue with next instruciton,
-                        // difference to Restart: Restart indicates the function has to be called again next time it's ready
-                        // Yield indicates it should continue with next instruction instead of re-executing this function
-                        stack.push(Value::null());
-                        self.pop_frame(call_stack, stack, true);
-                        return Ok(StepResult::Yield);
-                    }
-                    CallResult::Restart => {
-                        // has to be restarted next time
-                        return Ok(StepResult::Yield);
-                    }
-                }
+                return rh(call_stack, stack, r);
             }
             Frame::YsCallFrame(f) => {
                 frame = f;
@@ -944,25 +948,7 @@ impl YsVM {
             let mut args = Vec::new();
             args.extend(call_frame.local_variables.iter().map(|(v, _)| *v));
             let r = m.interpreter.call(self.clone(), module, func, &args)?;
-            match r {
-                CallResult::Return(val) => {
-                    stack.push(val.unwrap_or(Value::null()));
-                    return Ok(StepResult::Return);
-                }
-                CallResult::Yield => {
-                    // function call returned but this yr is probably waiting on something else, so it's put to sleep
-                    // and will be woken up later to continue with next instruciton,
-                    // difference to Restart: Restart indicates the function has to be called again next time it's ready
-                    // Yield indicates it should continue with next instruction instead of re-executing this function
-                    stack.push(Value::null());
-                    self.pop_frame(call_stack, stack, true);
-                    return Ok(StepResult::Yield);
-                }
-                CallResult::Restart => {
-                    // has to be restarted next time
-                    return Ok(StepResult::Yield);
-                }
-            }
+            return rh(call_stack, stack, r);
         }
 
         if frame.ip >= func.instructions.len() {
@@ -1119,7 +1105,6 @@ impl YsVM {
                 }
                 if let CallResult::Return(Some(r)) = ret {
                     stack.push(r);
-                    // TODO: handle other types of result
                 } else {
                     stack.push(Value::null());
                 }
@@ -1338,33 +1323,33 @@ impl YsVM {
                 obj.put();
                 stack.push(it);
             }
-            OpCode::ITER_NEXT => {
-                let it = stack.pop()?;
-                let tp = Self::do_on_err(
-                    || it.get_obj_type(),
-                    || {
-                        it.put();
-                    },
-                )?;
-                let r = Self::do_on_err(
-                    || tp.iter_next.unwrap()(it),
-                    || {
-                        it.put();
-                    },
-                )?;
-                match r {
-                    CallResult::Return(val) => {
-                        if let Some(ret) = val {
-                            stack.push(ret);
-                            stack.push(Value::bool(true));
-                        } else {
-                            stack.push(Value::bool(false));
-                        }
-                    }
-                    _ => unimplemented!(),
-                };
-                it.put();
-            }
+            // OpCode::ITER_NEXT => {
+            //     let it = stack.pop()?;
+            //     let tp = Self::do_on_err(
+            //         || it.get_obj_type(),
+            //         || {
+            //             it.put();
+            //         },
+            //     )?;
+            //     let r = Self::do_on_err(
+            //         || tp.iter_next.unwrap()(it),
+            //         || {
+            //             it.put();
+            //         },
+            //     )?;
+            //     match r {
+            //         CallResult::Return(val) => {
+            //             if let Some(ret) = val {
+            //                 stack.push(ret);
+            //                 stack.push(Value::bool(true));
+            //             } else {
+            //                 stack.push(Value::bool(false));
+            //             }
+            //         }
+            //         _ => unimplemented!(),
+            //     };
+            //     it.put();
+            // }
             OpCode::THROW => {
                 let err = stack.pop()?;
                 if err.is(VT_ERROR) {
