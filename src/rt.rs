@@ -15,7 +15,15 @@ use std::{
 use ys_macros::ys_type;
 
 use crate::{
-    argument_error, endofiter_error, error::YsError, heap::Node, index_out_of_bounds_error, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, utility::{do_after, do_on_err}, vm::{YsVM, cur_vm, cur_yr}, vm_error,
+    argument_error, endofiter_error,
+    error::YsError,
+    heap::Node,
+    index_out_of_bounds_error,
+    module::{Function, Module},
+    runtime_error, stack_underflow_error, type_error,
+    utility::{do_after, do_on_err},
+    vm::{YsVM, cur_vm, cur_yr},
+    vm_error,
 };
 
 pub enum CallResult {
@@ -950,12 +958,6 @@ impl Operators {
     }
 }
 
-// pub struct Iter {
-//     pub iter: Option<fn(Value) -> YsResult<Value>>,
-//     pub iter_next: Option<fn(Value) -> YsResult<CallResult>>,
-//     pub __iter_next: Option<NativeMethod>,
-// }
-
 pub struct YsObjectType<T: Sized + 'static> {
     obj: YsObject<()>,
     pub vt: u8, // VT_XXX
@@ -1071,9 +1073,22 @@ impl<T: Sized + 'static> YsObjectType<T> {
         }
     }
 
-    pub fn to_string(v: Value, _args: &[Value]) -> YsResult<CallResult> {
+    fn to_string(v: Value, _args: &[Value]) -> YsResult<CallResult> {
         let s = v.format()?;
         Ok(CallResult::Return(Some(Value::string(s))))
+    }
+
+    fn map(v: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        args[0].get_callable()?;
+        let a = vec![v.get()];
+        let ret = cur_vm().call_func(args[0].get(), a)?;
+        match ret {
+            CallResult::Return(mr) => {
+                return Ok(CallResult::Return(mr));
+            }
+            _ => unreachable!(), // call_func doesn't return other values
+        }
     }
 
     pub fn new(
@@ -1084,6 +1099,9 @@ impl<T: Sized + 'static> YsObjectType<T> {
         let mut t = Self::new0(name);
         let has_to_string = methods.contains_key("toString");
         let mut copy = methods.clone();
+        if !copy.contains_key("map") {
+            copy.insert("map", Self::map);
+        }
         if !has_to_string {
             copy.insert("toString", Self::to_string);
         }
@@ -2210,7 +2228,6 @@ impl ClosureType {
 type Array = Vec<Value>;
 #[ys_type(Array, "Array", VT_ARRAY)]
 impl ArrayType {
-
     #[method]
     pub fn push(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -2220,12 +2237,25 @@ impl ArrayType {
     }
 
     #[method]
+    pub fn append(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let a = this.get_array()?;
+        let b = args[0].get_array()?;
+        a.append(&mut b.iter().map(|v| v.get()).collect());
+        Ok(CallResult::Return(Some(this.get())))
+    }
+
+    #[method]
     pub fn insert(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 2)?;
         let i = args[0].get_int()?;
         let a = this.get_array()?;
         if i < 0 || i as usize > a.len() {
-            return Err(index_out_of_bounds_error!("Index {} out of bounds, len: {}", i, a.len()));
+            return Err(index_out_of_bounds_error!(
+                "Index {} out of bounds, len: {}",
+                i,
+                a.len()
+            ));
         }
         a.insert(i as usize, args[1].get());
         Ok(CallResult::Return(None))
@@ -2234,7 +2264,9 @@ impl ArrayType {
     #[method]
     pub fn pop(this: Value, _args: &[Value]) -> YsResult<CallResult> {
         let a = this.get_array()?;
-        let v = a.pop().ok_or_else(|| runtime_error!("pop() from empty Array"))?;
+        let v = a
+            .pop()
+            .ok_or_else(|| runtime_error!("pop() from empty Array"))?;
         Ok(CallResult::Return(Some(v)))
     }
 
@@ -2340,12 +2372,31 @@ impl ByteArrayType {
     }
 
     #[method]
-    pub fn pop(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+    pub fn append(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
         let a = this.get_byte_array()?;
-        let v = a.pop().ok_or_else(|| runtime_error!("pop() from empty ByteArray"))?;
-        Ok(CallResult::Return(Some(Value::int(v as i64))))
+        if args[0].is(VT_BYTEARRAY) {
+            let b = args[0].get_byte_array()?;
+            a.append(&mut b.clone());
+        } else if args[0].is(VT_ARRAY) {
+            let arr = args[0].get_array()?;
+            let mut vec = Vec::with_capacity(arr.len());
+            for v in args[0].get_array()? {
+                vec.push(v.get_int()? as u8);
+            }
+            a.append(&mut vec);
+        }
+        Ok(CallResult::Return(Some(this.get())))
     }
 
+    #[method]
+    pub fn pop(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let a = this.get_byte_array()?;
+        let v = a
+            .pop()
+            .ok_or_else(|| runtime_error!("pop() from empty ByteArray"))?;
+        Ok(CallResult::Return(Some(Value::int(v as i64))))
+    }
 
     #[method]
     pub fn insert(this: Value, args: &[Value]) -> YsResult<CallResult> {
@@ -2354,12 +2405,15 @@ impl ByteArrayType {
         let b = args[0].get_int()? as u8;
         let a = this.get_byte_array()?;
         if i < 0 || i as usize > a.len() {
-            return Err(index_out_of_bounds_error!("Index {} out of bounds, len: {}", i, a.len()));
+            return Err(index_out_of_bounds_error!(
+                "Index {} out of bounds, len: {}",
+                i,
+                a.len()
+            ));
         }
         a.insert(i as usize, b);
         Ok(CallResult::Return(None))
     }
-
 
     #[method]
     pub fn len(this: Value, _: &[Value]) -> YsResult<CallResult> {
@@ -2453,7 +2507,11 @@ impl IteratorType {
             .ok_or_else(|| vm_error!("{} is not an itarable!", this))?;
         let vm = &cur_vm();
         loop {
-            let v = n(if i.source.is(VT_ITERATOR) {i.source} else {this})?;
+            let v = n(if i.source.is(VT_ITERATOR) {
+                i.source
+            } else {
+                this
+            })?;
             if let Some(f) = &i.func {
                 match v {
                     CallResult::Return(r) => {
@@ -2461,29 +2519,41 @@ impl IteratorType {
                             let args;
                             if val.is(VT_ARRAY) {
                                 args = val.get_array()?.clone();
-                                args.iter().for_each(|v| {v.get();});
+                                args.iter().for_each(|v| {
+                                    v.get();
+                                });
                             } else {
                                 args = vec![val.get()];
                             }
                             match f {
                                 IterFunc::map(m) => {
-                                    let ret = do_after(|| vm.call_func(m.get(), args), || {val.put();})?;
+                                    let ret = do_after(
+                                        || vm.call_func(m.get(), args),
+                                        || {
+                                            val.put();
+                                        },
+                                    )?;
                                     match ret {
                                         CallResult::Return(mr) => {
                                             return Ok(CallResult::Return(mr));
                                         }
-                                        _ => unreachable!() // call_func doesn't return other values
+                                        _ => unreachable!(), // call_func doesn't return other values
                                     }
                                 }
                                 IterFunc::filter(m) => {
-                                    let ret = do_after(|| vm.call_func(m.get(), args), || {val.put();})?;
+                                    let ret = do_after(
+                                        || vm.call_func(m.get(), args),
+                                        || {
+                                            val.put();
+                                        },
+                                    )?;
                                     match ret {
                                         CallResult::Return(fv) => {
                                             if fv.is_none() || !fv.unwrap().get_bool()? {
                                                 continue;
                                             }
                                         }
-                                        _ => unreachable!() // call_func doesn't return other values
+                                        _ => unreachable!(), // call_func doesn't return other values
                                     }
                                 }
                             }
@@ -2492,7 +2562,7 @@ impl IteratorType {
                     _ => {}
                 }
             }
-    
+
             return Ok(v);
         }
     }
@@ -2536,7 +2606,7 @@ impl IteratorType {
             loop {
                 let n = Self::iter_next(this)?;
                 match n {
-                    CallResult::Return(r) =>  {
+                    CallResult::Return(r) => {
                         if let Some(ret) = r {
                             vec.push(ret);
                         } else {
@@ -2544,7 +2614,7 @@ impl IteratorType {
                             return Ok(CallResult::Return(Some(ret)));
                         }
                     }
-                    _ => unreachable!()
+                    _ => unreachable!(),
                 }
             }
         } else {
@@ -2558,17 +2628,19 @@ impl IteratorType {
                     if let Some(o) = c {
                         o
                     } else {
-                        return Err(argument_error!("First argument for the collect() method must be a callable returning the initial context"));
+                        return Err(argument_error!(
+                            "First argument for the collect() method must be a callable returning the initial context"
+                        ));
                     }
                 }
-                _ => unreachable!()
+                _ => unreachable!(),
             };
 
             let mut c = init_ctx;
             loop {
                 let n = Self::iter_next(this)?;
                 match n {
-                    CallResult::Return(r) =>  {
+                    CallResult::Return(r) => {
                         if let Some(val) = r {
                             let mut a = vec![c];
                             if val.is(VT_ARRAY) {
@@ -2576,25 +2648,31 @@ impl IteratorType {
                             } else {
                                 a.push(val.get());
                             }
-                            let ret = do_after(move|| vm.call_func(args[1].get(), a), || {val.put();})?;
+                            let ret = do_after(
+                                move || vm.call_func(args[1].get(), a),
+                                || {
+                                    val.put();
+                                },
+                            )?;
                             c = match ret {
                                 CallResult::Return(ret_val) => {
                                     if let Some(o) = ret_val {
                                         o
                                     } else {
-                                        return Err(argument_error!("Accumulator didn't return a result"));
+                                        return Err(argument_error!(
+                                            "Accumulator didn't return a result"
+                                        ));
                                     }
                                 }
-                                _ => unreachable!()
+                                _ => unreachable!(),
                             };
                         } else {
                             return Ok(CallResult::Return(Some(c)));
                         }
                     }
-                    _ => unreachable!()
+                    _ => unreachable!(),
                 }
             }
-
         }
     }
 

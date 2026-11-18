@@ -276,7 +276,18 @@ impl Lexer {
             let val = u64::from_str_radix(&num, 16)
                 .map_err(|e| format!("Invalid hex '0x{}': {}", num, e))?;
             return Ok(Token::Integer(val as i64));
+        } else if self.peek() == Some('0') && self.pos + 1 < self.chars.len()
+            && (self.chars[self.pos + 1] == 'b' || self.chars[self.pos + 1] == 'B')
+        {
+            self.advance(); self.advance(); // consume 0x
+            while let Some(c) = self.peek() {
+                if c == '0' || c == '1' { num.push(self.advance()); } else { break; }
+            }
+            let val = u64::from_str_radix(&num, 2)
+                .map_err(|e| format!("Invalid binary '0x{}': {}", num, e))?;
+            return Ok(Token::Integer(val as i64));
         }
+
         let mut is_float = false;
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() { num.push(self.advance()); }
