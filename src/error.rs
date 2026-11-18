@@ -1,8 +1,8 @@
 use std::{cell::Cell, ops::Deref};
 
 use crate::{
-    rt::{CallStack, StackFrame, StackTrace, Value, YsResult},
-    vm::{cur_vm, cur_yr},
+    rt::{StackTrace, Value},
+    vm::cur_yr,
 };
 
 #[macro_export]
@@ -151,12 +151,9 @@ impl ToString for YsErrorKind {
 #[derive(Debug, Clone)]
 pub struct YsError {
     pub kind: String,
-    pub kind_value: Cell<Option<Value>>,
     pub message: Option<String>,
-    pub message_value: Cell<Option<Value>>,
     pub cause: Value, // cause
     pub stack_trace: StackTrace,
-    pub stack_trace_value: Cell<Option<Value>>,
 }
 
 impl YsError {
@@ -168,9 +165,6 @@ impl YsError {
             stack_trace: cur_yr()
                 .map(|r| r.stack_trace().unwrap_or_else(|_| StackTrace::new(vec![])))
                 .unwrap_or_else(|| StackTrace::new(vec![])),
-            kind_value: Cell::new(None),
-            message_value: Cell::new(None),
-            stack_trace_value: Cell::new(None),
         }
     }
 
@@ -182,9 +176,6 @@ impl YsError {
             stack_trace: cur_yr()
                 .map(|r| r.stack_trace().unwrap_or_else(|_| StackTrace::new(vec![])))
                 .unwrap_or_else(|| StackTrace::new(vec![])),
-            kind_value: Cell::new(None),
-            message_value: Cell::new(None),
-            stack_trace_value: Cell::new(None),
         }
     }
 
@@ -196,28 +187,17 @@ impl YsError {
             stack_trace: cur_yr()
                 .map(|r| r.stack_trace().unwrap_or_else(|_| StackTrace::new(vec![])))
                 .unwrap_or_else(|| StackTrace::new(vec![])),
-            kind_value: Cell::new(None),
-            message_value: Cell::new(None),
-            stack_trace_value: Cell::new(None),
         }
     }
 
     pub fn get_kind(&self) -> Value {
-        if self.kind_value.get().is_none() {
-            self.kind_value.set(Some(Value::string(self.kind.clone())));
-        }
-        self.kind_value.get().unwrap()
+        Value::string(self.kind.clone())
     }
 
     pub fn get_message(&self) -> Value {
-        if self.message_value.get().is_none() {
-            self.message_value.set(Some(
-                self.message
+        self.message
                     .clone()
-                    .map_or(Value::null(), |msg| Value::string(msg)),
-            ));
-        }
-        self.message_value.get().unwrap()
+                    .map_or_else(|| Value::null(), |msg| Value::string(msg))
     }
 
     pub fn get_cause(&self) -> Value {
@@ -225,11 +205,7 @@ impl YsError {
     }
 
     pub fn get_stack_trace(&self) -> Value {
-        if self.stack_trace_value.get().is_none() {
-            self.stack_trace_value
-                .set(Some(Value::string(self.stack_trace.format())));
-        }
-        self.stack_trace_value.get().unwrap()
+        Value::string(self.stack_trace.format())
     }
 }
 

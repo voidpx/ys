@@ -8,10 +8,7 @@ use std::{
 use ys_macros::{native_module, ys_type};
 
 use crate::{
-    argument_error, error::{
-        YsError,
-        YsErrorKind::{IllegalArgument, RuntimeError},
-    }, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_OPAQUE, Value, YsObjectType, YsResult}, runtime_error, vm::YsVM,
+    argument_error, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_OPAQUE, Value, YsObjectType, YsResult}, runtime_error, vm::YsVM,
 };
 
 #[derive(Debug)]
@@ -22,10 +19,6 @@ struct YsFile {
 impl YsFile {
     pub fn new(file: File) -> Self {
         YsFile { file: Some(file) }
-    }
-
-    pub fn close(&mut self) {
-        self.file = None;
     }
 }
 
@@ -61,6 +54,11 @@ impl FileType {
         Ok(CallResult::Return(Some(ret)))
 
     }
+
+    #[destructor]
+    fn drop(file: &mut YsFile) {
+        file.file.take();
+    }
 }
 
 struct Fs;
@@ -68,13 +66,13 @@ struct Fs;
 #[native_module(fs)]
 impl Fs {
     #[native]
-    fn open(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+    fn open(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         let f = *args.iter().next().ok_or_else(|| argument_error!(
             "open() requires a file path",
         ))?;
         let path = f.get_str()?;
         let file = File::open(path)
-            .map_err(|e| YsError::with_kind_message(RuntimeError, e.to_string()))?;
+            .map_err(|e| runtime_error!("{}", e.to_string()))?;
         let ys_file = YsFile::new(file);
         let v = Value::new_heap_obj(ys_file, *FILETYPE);
         Ok(CallResult::Return(Some(v)))

@@ -14,7 +14,7 @@ use crate::{
         YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
     }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, Iterator, IteratorType, PendingFinally, Range, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult, check_args,
-    }, runtime_error, type_error, utility::{Monitored, Notify}, vm_error, yr::{
+    }, runtime_error, type_error, utility::{Monitored, Notify, do_after, do_on_err}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
         YsRoutine,
@@ -247,17 +247,18 @@ impl YsVM {
 
     pub fn new_yr(
         self: &Arc<Self>,
-        callable: Callable,
+        callable: Value,
         args: Vec<Value>,
         add_to_runq: bool,
     ) -> YsResult<Arc<YsRoutine>> {
-        let mut r = Arc::new(YsRoutine::new(callable.clone(), args.clone()));
+        let mut r = Arc::new(YsRoutine::new(callable.get(),
+            args.clone().iter().map(|v| v.get()).collect()));
 
         // id is the address
         let id = r.as_ref() as *const YsRoutine as u64;
         Arc::get_mut(&mut r).unwrap().id = id;
-
-        match callable {
+        let c = callable.get_callable()?;
+        match c {
             Callable::Closure(c) => {
                 let closure = c.get_closure()?;
                 let cyr = cur_yr();
@@ -273,7 +274,7 @@ impl YsVM {
         r.state()
             .call_stack
             .frames
-            .push(CallFrame::new(self, args, callable.clone(), 0)?);
+            .push(CallFrame::new(self, args, c, 0)?);
         self.ys_routines.do_mut(
             |yl| {
                 yl.insert(id, r.clone());
@@ -297,11 +298,11 @@ impl YsVM {
             let f = module.load_function("__init__@0").ok_or_else(|| {
                 runtime_error!("Module init function not found: {}", &module.name)
             })?;
-            let r = self.call_func(
+            let r = self.call_func(Value::callable(
                 Callable::Func(Func {
                     module_idx: module_idx as u32,
                     func_idx: f.0 as u32,
-                }),
+                }))?,
                 Vec::new(),
             )?;
             match r {
@@ -566,7 +567,7 @@ impl YsVM {
             let v = cur_vm();
             loop {
                 let y = v.runq.next_yr();
-                _ = v.run_yroutine(y, false);
+                _ = v.run_yr(y, false);
             }
         });
         let mut l = self.workers.write().unwrap();
@@ -575,7 +576,7 @@ impl YsVM {
 
     pub fn call_func(
         self: &Arc<Self>,
-        callable: Callable,
+        callable: Value,
         args: Vec<Value>,
     ) -> YsResult<CallResult> {
         let mut yr = self.new_yr(callable, args, false)?;
@@ -592,29 +593,38 @@ impl YsVM {
         }
 
         loop {
-            self.run_yroutine(yr.clone(), id == yr.id)?;
+            self.run_yr(yr.clone(), id == yr.id)?;
             if yr.id == id {
                 let _r = yr.lock();
                 let s = yr.state();
                 if s.state == STOPPED {
-                    self.ys_routines.do_mut(
-                        |m| {
-                            m.remove(&id);
-                        },
-                        Notify::All,
-                    );
+                    let ret;
                     if let Some(ref e) = s.error {
-                        return Err(e.clone());
+                        ret = Err(e.clone());
                     } else {
-                        return Ok(CallResult::Return(s.ret_value));
+                        ret = Ok(CallResult::Return(s.ret_value));
                     }
+                    self.remove_yr(&yr);
+                    return ret;
                 }
             }
             yr = self.runq.next_yr();
         }
     }
 
-    fn exit_yroutine(&self, r: &Arc<YsRoutine>, s: &mut YrExecState, error: Option<YsError>) {
+    fn remove_yr(&self, r: &Arc<YsRoutine>) {
+        self.ys_routines.do_mut(
+            |m| {
+                m.remove(&r.id);
+            },
+            Notify::All,
+        );
+        let s = r.state();
+        r.callable.put();
+        r.args.iter().for_each(|v| {v.put();});
+    }
+
+    fn exit_yr(&self, r: &Arc<YsRoutine>, s: &mut YrExecState, error: Option<YsError>) {
         if let Some(e) = error {
             s.error = Some(e);
         } else {
@@ -636,12 +646,12 @@ impl YsVM {
     }
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
-    pub fn run_yroutine(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
+    pub fn run_yr(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
         // save current yr (if any)
         let cyr = cur_yr();
         // set current yr to the one about to be executed
         set_cur_yr(Some(yr.clone()));
-        let ret = self.run_yroutine0(yr, no_yield);
+        let ret = self.run_yr0(yr, no_yield);
         // restore previous yr (if any)
         set_cur_yr(cyr);
         ret
@@ -677,7 +687,7 @@ impl YsVM {
     }
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
-    fn run_yroutine0(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
+    fn run_yr0(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
         let _lock = yr.lock();
         let r = yr.state();
 
@@ -696,7 +706,7 @@ impl YsVM {
                             }
                             self.pop_frame(&mut r.call_stack, &mut r.stack, true);
                             if r.call_stack.frames.is_empty() {
-                                self.exit_yroutine(&yr, r, None);
+                                self.exit_yr(&yr, r, None);
                                 return Ok(()); // routine completed
                             }
                         }
@@ -716,7 +726,7 @@ impl YsVM {
                         ) {
                             continue;
                         }
-                        self.exit_yroutine(&yr, r, Some(e.clone()));
+                        self.exit_yr(&yr, r, Some(e.clone()));
                         return Err(e);
                     }
                 }
@@ -857,34 +867,6 @@ impl YsVM {
         Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
-    /// call A, if it returns an error, call F and return the error
-    fn do_on_err<A, R, F>(a: A, f: F) -> YsResult<R>
-    where
-        A: Fn() -> YsResult<R>,
-        F: Fn(),
-    {
-        a().or_else(|e| {
-            f();
-            Err(e)
-        })
-    }
-
-    /// call A, and then call F irrespective of whether A returns an error or not, returns the result of A
-    fn do_after<A, R, F>(a: A, f: F) -> YsResult<R>
-    where
-        A: Fn() -> YsResult<R>,
-        F: Fn(),
-    {
-        a().and_then(|r| {
-            f();
-            Ok(r)
-        })
-        .or_else(|e| {
-            f();
-            Err(e)
-        })
-    }
-
     /// pop the value from the stack, call A on it, put() the value in case A returns error
     #[inline]
     fn pop_value<R, A>(stack: &mut Stack, a: A) -> YsResult<R>
@@ -892,7 +874,7 @@ impl YsVM {
         A: Fn(Value) -> YsResult<R>,
     {
         let v = stack.pop()?;
-        Self::do_on_err(
+        do_on_err(
             || a(v),
             || {
                 v.put();
@@ -1146,20 +1128,19 @@ impl YsVM {
             }
             OpCode::CALL | OpCode::YR => {
                 let is_yr = opcode == OpCode::YR;
-                let callable = Self::pop_value(stack, |v| v.get_callable())?;
+                let callable = stack.pop()?;
                 let num_args = Self::fetch_next_u32(frame, func)? as usize;
                 let mut args = Vec::with_capacity(num_args);
                 for _ in 0..num_args {
                     args.push(stack.pop()?);
                 }
-
                 args.reverse();
                 if is_yr {
                     // start another Y routine
                     let r = self.new_yr(callable, args, true)?;
                     stack.push(Value::yr(r.id));
                 } else {
-                    let f = CallFrame::new(self, args, callable, stack.len())?;
+                    let f = CallFrame::new(self, args, callable.get_callable()?, stack.len())?;
                     call_stack.frames.push(f);
                 }
             }
@@ -1186,13 +1167,13 @@ impl YsVM {
                         let _lock = y.lock();
                         let state = y.state();
                         if state.state == STOPPED {
-                            stack.push(state.ret_value.unwrap_or_else(|| Value::null()));
-                            self.ys_routines.do_mut(
-                                |reg| {
-                                    reg.remove(&y.id);
-                                },
-                                Notify::All,
-                            );
+                            if let Some(e) = state.error.take() {
+                                self.remove_yr(&y);
+                                return Err(e);
+                            } else {
+                                stack.push(state.ret_value.take().unwrap_or_else(|| Value::null()));
+                                self.remove_yr(&y);
+                            }
                         } else {
                             let me = cur.clone();
                             let my_state = me.state();
@@ -1225,7 +1206,7 @@ impl YsVM {
             OpCode::GET_ATTR => {
                 let key = stack.pop()?;
                 let obj = stack.pop()?;
-                let a = Self::do_after(
+                let a = do_after(
                     || obj.get_obj_type()?.load_attr(obj, key),
                     || {
                         key.put();
@@ -1247,14 +1228,14 @@ impl YsVM {
                     key.put();
                     obj.put();
                 };
-                let tp = Self::do_on_err(
+                let tp = do_on_err(
                     || obj.get_obj_type(),
                     || {
                         out();
                     },
                 )?;
                 if let Some(setter) = tp.set_attr {
-                    Self::do_on_err(
+                    do_on_err(
                         || setter(obj, key, val),
                         || {
                             out();
@@ -1294,7 +1275,7 @@ impl YsVM {
             }
             OpCode::NOT => {
                 let a = stack.pop()?;
-                stack.push(Value::int(!Self::do_on_err(
+                stack.push(Value::int(!do_on_err(
                     || a.get_int(),
                     || {
                         a.put();
@@ -1310,7 +1291,7 @@ impl YsVM {
             }
             OpCode::ITER_NEW => {
                 let obj = stack.pop()?;
-                let tp = Self::do_on_err(
+                let tp = do_on_err(
                     || obj.get_obj_type(),
                     || {
                         obj.put();
@@ -1321,7 +1302,7 @@ impl YsVM {
                     obj.put();
                     return Err(e);
                 }
-                let it = Self::do_on_err(
+                let it = do_on_err(
                     || tp.iter.unwrap()(obj),
                     || {
                         obj.put();
@@ -1332,13 +1313,13 @@ impl YsVM {
             }
             // OpCode::ITER_NEXT => {
             //     let it = stack.pop()?;
-            //     let tp = Self::do_on_err(
+            //     let tp = do_on_err(
             //         || it.get_obj_type(),
             //         || {
             //             it.put();
             //         },
             //     )?;
-            //     let r = Self::do_on_err(
+            //     let r = do_on_err(
             //         || tp.iter_next.unwrap()(it),
             //         || {
             //             it.put();
@@ -1418,20 +1399,21 @@ impl YsVM {
                         // reuse it so two closures capturing the same slot share a
                         // single UpValue object (and it gets closed exactly once).
                         let uv = {
-                            if index >= call_frame.local_variables.len() {
+                            if index >= call_frame.local_variables.len(){ 
                                 call_frame
                                     .local_variables
                                     .resize(index + 1, (Value::null(), Value::null()));
                             }
                             if !call_frame.local_variables[index].1.is_null() {
-                                call_frame.local_variables[index].1
+                                call_frame.local_variables[index].1.get()
                             } else {
+                                // new upvalue, onwer is the new closure
                                 let v = Value::upvalue(UpValue::new(frame_idx, index));
                                 call_frame.local_variables[index].1 = v;
                                 v
                             }
                         };
-                        upvalues.push(uv.get());
+                        upvalues.push(uv);
                     } else {
                         // Capture an upvalue already held by the current frame's closure.
                         let uv = frame.upvalues[index];

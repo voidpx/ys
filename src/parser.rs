@@ -1318,7 +1318,7 @@ impl Parser {
                 let name = self.next_lambda_name();
                 Ok(Expr::Lambda { name, params, body })
             }
-            Token::Pipe | Token::Or => {
+            Token::Pipe | Token::Or => { // lambda
                 let t = self.peek().clone();
                 let mut params = Vec::new();
                 let err = |t: &Token| Err(format!(

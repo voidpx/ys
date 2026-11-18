@@ -136,7 +136,7 @@ impl Builtin {
         Ok(CallResult::Return(None))
     }
 
-    #[native(ByteArray)]
+    #[native("ByteArray")]
     fn new_byte_array(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let b: Vec<u8>;
         if args.len() < 1 {

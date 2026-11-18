@@ -41,7 +41,7 @@ impl YrExecState {
 #[derive(Debug)]
 pub struct YsRoutine {
     pub id: u64,
-    pub callable: Callable,
+    pub callable: Value,
     pub args: Vec<Value>,
 
     lock: Mutex<()>, // protect exec_state
@@ -52,7 +52,7 @@ unsafe impl Sync for YsRoutine {}
 unsafe impl Send for YsRoutine {}
 
 impl YsRoutine {
-    pub fn new(callable: Callable, args: Vec<Value>) -> Self {
+    pub fn new(callable: Value, args: Vec<Value>) -> Self {
         Self {
             id: 0,
             callable,
