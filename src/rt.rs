@@ -2414,9 +2414,9 @@ impl IteratorType {
                                 IterFunc::map(m) => {
                                     let c = m.get_callable()?;
                                     let ret = cur_vm().call_func(c, args)?;
+                                    val.put();
                                     match ret {
                                         CallResult::Return(mr) => {
-                                            val.put();
                                             return Ok(CallResult::Return(mr));
                                         }
                                         _ => unreachable!() // call_func doesn't return other values
@@ -2425,10 +2425,10 @@ impl IteratorType {
                                 IterFunc::filter(m) => {
                                     let filter = m.get_callable()?;
                                     let ret = cur_vm().call_func(filter, args)?;
+                                    val.put(); // discard
                                     match ret {
                                         CallResult::Return(fv) => {
                                             if fv.is_none() || !fv.unwrap().get_bool()? {
-                                                val.put(); // discard
                                                 continue;
                                             }
                                         }
@@ -2467,7 +2467,6 @@ impl IteratorType {
     #[method]
     fn filter(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
-        let i = this.get_iterator()?;
         args[0].get_callable()?;
         let ret = Iterator {
             source: this.get(),
@@ -2476,6 +2475,15 @@ impl IteratorType {
         };
         let v = Value::iterator(ret);
         return Ok(CallResult::Return(Some(v)));
+    }
+
+    #[method]
+    fn collect(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        if args.len() == 0 {
+            // collect as a list
+        }
+        let i = this.get_iterator()?;
+        todo!()
     }
 
     #[method]
@@ -2506,6 +2514,13 @@ impl IteratorType {
 
     #[destructor]
     fn destructor(v: &mut Iterator) {
+        if let Some(f) = &v.func {
+            match f {
+                IterFunc::map(f) | IterFunc::filter(f) => {
+                    f.put();
+                }
+            }
+        }
         v.source.put();
     }
 }
