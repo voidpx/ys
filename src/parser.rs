@@ -1354,9 +1354,10 @@ impl Parser {
                     }
                 }
                 if t == Token::Or || *self.peek() == Token::Pipe {
-                    self.advance(); // consume params
+                    self.advance();
                     let body = self.parse_fn_body(|p| {
-                        if *p.peek() == Token::LBrace {
+                        // ||{} means a closure returning a new object, instead of a function with empty body
+                        if *p.peek() == Token::LBrace && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].0 != Token::RBrace {
                             p.parse_block()
                         } else {
                             let expr = p.parse_expr()?;

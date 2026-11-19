@@ -19,17 +19,6 @@ impl Builtin {
         Ok(CallResult::Return(Some(Value::int(r as i64))))
     }
 
-    // #[native("addressOf")]
-    // fn address_of(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
-    //     check_args(args, 1)?;
-    //     let v = args[0];
-    //     if v.get_type() >= VT_HEAP_OBJ {
-    //         Ok(CallResult::Return(Some(Value::int(v.obj as i64))))
-    //     } else {
-    //         Ok(CallResult::Return(Some(Value::int(0))))
-    //     }
-    // }
-
     #[native("type")]
     fn get_type(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -91,47 +80,7 @@ impl Builtin {
 
         });
 
-        // let heap = &vm.heap;
-        // let objects = unsafe {&*heap.objects.get()};
-        // let free_list = unsafe {&*heap.free_list.get()};
-
-        // println!("\n[Heap Objects] (active={}):", objects.len() - free_list.len());
-        // let mut active_count = 0;
-        // for (idx, obj) in objects.iter().enumerate() {
-        //     match obj {
-        //         HeapObject::Free => {}
-        //         // HeapObject::String(s) => {
-        //         //     println!("  Heap[{}] String: \"{}\"", idx, s);
-        //         //     active_count += 1;
-        //         // }
-        //         HeapObject::Object(o) => {
-        //             let  t = o.get_type();
-        //             // let mut parts = Vec::new();
-        //             // for (k, v) in o {
-        //             //     parts.push(format!("\"{}\": {}", k, v.format(&vm.heap)));
-        //             // }
-        //             // parts.sort();
-        //             println!("  Heap[{}] Object: {}", idx, t.name());
-        //             active_count += 1;
-        //         }
-        //         // HeapObject::ByteArray(bytes) => {
-        //         //     println!("  Heap[{}] ByteArray: <{} bytes>", idx, bytes.len());
-        //         //     active_count += 1;
-        //         // }
-        //         // HeapObject::Closure(closure) => {
-        //         //     println!("  Heap[{}] Closure: captures={}", idx, closure.upvalues.len());
-        //         //     active_count += 1;
-        //         // }
-        //         _ => {
-        //             println!("  Heap[{}] Other: {:?}", idx, obj);
-        //             active_count += 1;
-        //         }
-        //     }
-        // }
-        // if active_count == 0 {
-        //     println!("  (none)");
-        // }
-        println!("================================================\n");
+        println!("==========================================\n");
 
         Ok(CallResult::Return(None))
     }

@@ -73,12 +73,7 @@ where
     A: FnOnce() -> YsResult<R>,
     F: Fn(),
 {
-    a().and_then(|r| {
-        f();
-        Ok(r)
-    })
-    .or_else(|e| {
-        f();
-        Err(e)
-    })
+    let r = a();
+    f();
+    r
 }

@@ -882,14 +882,15 @@ impl UpValue {
         *self = UpValue::Closed(value.get());
     }
 
-    pub fn close_on_stack(&mut self, stack: &CallStack) {
+    pub fn close_on_call_stack(&mut self, stack: &mut CallStack) {
         if let UpValue::Open {
             frame_index,
             slot_index,
         } = self
         {
-            let v = &stack.frames[*frame_index].local_variables[*slot_index];
+            let v = &mut stack.frames[*frame_index].local_variables[*slot_index];
             self.close(v.0.get());
+            v.1 = Value::null(); // already closed, clear the reference
         }
     }
 }
@@ -1487,21 +1488,20 @@ impl CallFrame {
             let u = u.get_upvalue().unwrap();
             if matches!(u, UpValue::Open { .. }) {
                 u.close(v.get());
+
             }
         }
-        // drop refs
         // println!("dropping {}({}),", v.get_obj_type().unwrap().name, v);
-        // u.put();
         v.put();
-        // *u = Value::null();
+        *u = Value::null();
         *v = Value::null();
     }
 
     /// close all still referenced upvalues and drop local variables
     pub fn done(&mut self) {
         let l = &mut self.local_variables;
-        l.iter_mut().for_each(|l| {
-            Self::drop_local(l);
+        l.iter_mut().for_each(|v| {
+            Self::drop_local(v);
         });
 
         match &self.frame {
@@ -2518,10 +2518,7 @@ impl IteratorType {
                         if let Some(val) = r {
                             let args;
                             if val.is(VT_ARRAY) {
-                                args = val.get_array()?.clone();
-                                args.iter().for_each(|v| {
-                                    v.get();
-                                });
+                                args = val.get_array()?.clone().iter().map(|v| v.get()).collect();
                             } else {
                                 args = vec![val.get()];
                             }
@@ -2541,15 +2538,11 @@ impl IteratorType {
                                     }
                                 }
                                 IterFunc::filter(m) => {
-                                    let ret = do_after(
-                                        || vm.call_func(m.get(), args),
-                                        || {
-                                            val.put();
-                                        },
-                                    )?;
+                                    let ret = vm.call_func(m.get(), args)?;
                                     match ret {
                                         CallResult::Return(fv) => {
                                             if fv.is_none() || !fv.unwrap().get_bool()? {
+                                                val.put(); // discard filtered out value
                                                 continue;
                                             }
                                         }
@@ -2642,19 +2635,19 @@ impl IteratorType {
                 match n {
                     CallResult::Return(r) => {
                         if let Some(val) = r {
-                            let mut a = vec![c];
+                            let mut a = vec![c.get()];
                             if val.is(VT_ARRAY) {
                                 val.get_array()?.iter().for_each(|v| a.push(v.get()));
                             } else {
                                 a.push(val.get());
                             }
                             let ret = do_after(
-                                move || vm.call_func(args[1].get(), a),
+                                || vm.call_func(args[1].get(), a),
                                 || {
                                     val.put();
                                 },
                             )?;
-                            c = match ret {
+                            let out = match ret {
                                 CallResult::Return(ret_val) => {
                                     if let Some(o) = ret_val {
                                         o
@@ -2666,6 +2659,10 @@ impl IteratorType {
                                 }
                                 _ => unreachable!(),
                             };
+                            if !out.is_null() {
+                                c.put();
+                                c = out;
+                            }
                         } else {
                             return Ok(CallResult::Return(Some(c)));
                         }

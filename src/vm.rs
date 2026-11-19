@@ -14,7 +14,7 @@ use crate::{
         YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
     }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, Iterator, IteratorType, PendingFinally, Range, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult, check_args,
-    }, runtime_error, type_error, utility::{Monitored, Notify, do_after, do_on_err}, vm_error, yr::{
+    }, runtime_error, type_error, utility::{self, Monitored, Notify::{self, All}, do_after, do_on_err}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
         YsRoutine,
@@ -102,6 +102,8 @@ pub struct YsVM {
     pub config: YsVMConfig,
 
     pub main_yr_id: AtomicU64,
+
+    pub gc_requested: Monitored<u32>,
 }
 
 unsafe impl Send for YsVM {}
@@ -237,6 +239,7 @@ impl YsVM {
             ys_routines: Monitored::new(HashMap::new()),
             config,
             main_yr_id: AtomicU64::new(0),
+            gc_requested: Monitored::new(0),
         });
         vm
     }
@@ -264,7 +267,7 @@ impl YsVM {
                 let cyr = cur_yr();
                 for u in &closure.upvalues {
                     let uv = u.get_upvalue()?;
-                    uv.close_on_stack(&cyr.as_ref().unwrap().state().call_stack);
+                    uv.close_on_call_stack(&mut cyr.as_ref().unwrap().state().call_stack);
                 }
             }
             _ => {}
@@ -434,13 +437,20 @@ impl YsVM {
     }
 
     fn start_gc(self: &Arc<Self>) {
-        // TODO: start GC thread
+        // self.gc_requested.do_mut(|g| {
+        //     *g = true;
+        // }, All);
     }
 
     /// first thing to do when a vm starts running
     fn init(self: &Arc<Self>) {
         // set the thread for the vm
-        CUR_THREAD.set(Some(Arc::new(Mutex::new(YsThread::new(self.clone())))));
+        let t = Arc::new(Mutex::new(YsThread::new(self.clone())));
+        CUR_THREAD.set(Some(t.clone()));
+        {
+            let mut l = self.workers.write().unwrap();
+            l.insert(t.lock().unwrap().id, t.clone());
+        }
         start_event_poller(|f| {
             self.new_thread(f);
         });
@@ -566,6 +576,7 @@ impl YsVM {
         let t = self.new_thread(|| {
             let v = cur_vm();
             loop {
+                v.gc_requested.wait_until(|c| *c == 0);
                 let y = v.runq.next_yr();
                 _ = v.run_yr(y, false);
             }
@@ -695,6 +706,9 @@ impl YsVM {
         let mut steps: u32 = 0;
         loop {
             {
+                if self.gc_requested.do_read(|g| *g) > 0 {
+                    return Ok(()); 
+                }
                 let ret = self.step(&mut r.stack, &mut r.call_stack);
                 steps += 1;
 
