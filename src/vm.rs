@@ -254,19 +254,25 @@ impl YsVM {
         args: Vec<Value>,
         add_to_runq: bool,
     ) -> YsResult<Arc<YsRoutine>> {
+        // check
+        let c = do_on_err(|| callable.get_callable(), || {
+            callable.put();
+            args.iter().for_each(|v| {v.put();});
+
+        })?;
+
         let mut r = Arc::new(YsRoutine::new(callable.get(),
             args.clone().iter().map(|v| v.get()).collect()));
 
         // id is the address
         let id = r.as_ref() as *const YsRoutine as u64;
         Arc::get_mut(&mut r).unwrap().id = id;
-        let c = callable.get_callable()?;
         match c {
             Callable::Closure(c) => {
-                let closure = c.get_closure()?;
+                let closure = c.get_closure().unwrap();
                 let cyr = cur_yr();
                 for u in &closure.upvalues {
-                    let uv = u.get_upvalue()?;
+                    let uv = u.get_upvalue().unwrap();
                     uv.close_on_call_stack(&mut cyr.as_ref().unwrap().state().call_stack);
                 }
             }
@@ -604,8 +610,9 @@ impl YsVM {
         }
 
         loop {
-            self.run_yr(yr.clone(), id == yr.id)?;
-            if yr.id == id {
+            let is_this = yr.id == id;
+            self.run_yr(yr.clone(), is_this)?;
+            if is_this {
                 let _r = yr.lock();
                 let s = yr.state();
                 if s.state == STOPPED {
@@ -697,6 +704,8 @@ impl YsVM {
         }
     }
 
+    // fn park_on_gc()
+
     // advances the ys routine until either it returns/yields or it's time to reschedule
     fn run_yr0(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
         let _lock = yr.lock();
@@ -707,6 +716,7 @@ impl YsVM {
         loop {
             {
                 if self.gc_requested.do_read(|g| *g) > 0 {
+
                     return Ok(()); 
                 }
                 let ret = self.step(&mut r.stack, &mut r.call_stack);
@@ -1249,14 +1259,15 @@ impl YsVM {
                     },
                 )?;
                 if let Some(setter) = tp.set_attr {
-                    do_on_err(
+                    do_after(
                         || setter(obj, key, val),
                         || {
                             out();
                         },
                     )?;
-                };
-                out();
+                } else {
+                    out();
+                }
             }
 
             OpCode::AND | OpCode::OR | OpCode::XOR | OpCode::SHL | OpCode::SHR | OpCode::LSHR => {
@@ -1325,33 +1336,6 @@ impl YsVM {
                 obj.put();
                 stack.push(it);
             }
-            // OpCode::ITER_NEXT => {
-            //     let it = stack.pop()?;
-            //     let tp = do_on_err(
-            //         || it.get_obj_type(),
-            //         || {
-            //             it.put();
-            //         },
-            //     )?;
-            //     let r = do_on_err(
-            //         || tp.iter_next.unwrap()(it),
-            //         || {
-            //             it.put();
-            //         },
-            //     )?;
-            //     match r {
-            //         CallResult::Return(val) => {
-            //             if let Some(ret) = val {
-            //                 stack.push(ret);
-            //                 stack.push(Value::bool(true));
-            //             } else {
-            //                 stack.push(Value::bool(false));
-            //             }
-            //         }
-            //         _ => unimplemented!(),
-            //     };
-            //     it.put();
-            // }
             OpCode::THROW => {
                 let err = stack.pop()?;
                 if err.is(VT_ERROR) {

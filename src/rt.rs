@@ -853,12 +853,14 @@ pub struct Iterator {
     pub source: Value,
     pub state: *const (),
     pub func: Option<IterFunc>,
+    pub collect_ctx: Option<Value>, // hold the temporary context
+    pub filter_ctx: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
 pub enum IterFunc {
-    map(Value),
-    filter(Value),
+    Map(Value),
+    Filter(Value),
 }
 
 #[derive(Debug, Clone)]
@@ -1165,7 +1167,7 @@ impl<T: Sized> YsObject<T> {
         let c = self.rc.fetch_sub(1, Release);
         assert!(c > 0);
         if c == 1 {
-            // rc 1->0: release, should be only called once.
+            // rc 1->0: release, must be only called once.
             cur_vm().heap.free(self);
         }
         c - 1 // return the current ref count, 0 means the object is released.
@@ -1405,7 +1407,7 @@ impl CallFrame {
                         let fname = *t
                             .methods_ref
                             .iter()
-                            .find(|(n, i)| **i == m)
+                            .find(|(_, i)| **i == m)
                             .ok_or_else(|| {
                                 vm_error!("Method not found, index: {}, type: {}", m, t.name)
                             })?
@@ -2023,6 +2025,8 @@ impl StrType {
             source: this.get(),
             state: 0 as *const (),
             func: None,
+            collect_ctx: None,
+            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2168,6 +2172,8 @@ impl ObjectType {
             source: this.get(),
             state: a as *const (),
             func: None,
+            collect_ctx: None,
+            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2308,7 +2314,7 @@ impl ArrayType {
             .get_int()
             .map_err(|_| argument_error!("Array index was not an integer: {:?}", key))?;
         if i < 0 || i >= a.len() as i64 {
-            return Err(argument_error!(
+            return Err(index_out_of_bounds_error!(
                 "Index out of bounds, index: {}, length: {}",
                 i,
                 a.len()
@@ -2333,6 +2339,8 @@ impl ArrayType {
             source: this.get(),
             state: 0 as *const (),
             func: None,
+            collect_ctx: None,
+            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2446,7 +2454,7 @@ impl ByteArrayType {
             .get_int()
             .map_err(|_| argument_error!("ByteArray index was not an integer: {:?}", key))?;
         if i < 0 || i >= a.len() as i64 {
-            return Err(argument_error!(
+            return Err(index_out_of_bounds_error!(
                 "Index out of bounds, index: {}, length: {}",
                 i,
                 a.len()
@@ -2462,6 +2470,8 @@ impl ByteArrayType {
             source: this.get(),
             state: 0 as *const (),
             func: None,
+            collect_ctx: None,
+            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2523,13 +2533,9 @@ impl IteratorType {
                                 args = vec![val.get()];
                             }
                             match f {
-                                IterFunc::map(m) => {
-                                    let ret = do_after(
-                                        || vm.call_func(m.get(), args),
-                                        || {
-                                            val.put();
-                                        },
-                                    )?;
+                                IterFunc::Map(m) => {
+                                    val.put(); // release
+                                    let ret = vm.call_func(m.get(), args)?;
                                     match ret {
                                         CallResult::Return(mr) => {
                                             return Ok(CallResult::Return(mr));
@@ -2537,14 +2543,17 @@ impl IteratorType {
                                         _ => unreachable!(), // call_func doesn't return other values
                                     }
                                 }
-                                IterFunc::filter(m) => {
+                                IterFunc::Filter(m) => {
+                                    i.filter_ctx = Some(val); // hold temporarily for gc
                                     let ret = vm.call_func(m.get(), args)?;
                                     match ret {
                                         CallResult::Return(fv) => {
-                                            if fv.is_none() || !fv.unwrap().get_bool()? {
-                                                val.put(); // discard filtered out value
+                                            if fv.is_none() || !fv.unwrap().is_bool() || !fv.unwrap().get_bool().unwrap() {
+                                                i.filter_ctx.take().unwrap().put(); // discard filtered out value
                                                 continue;
                                             }
+                                            i.filter_ctx = None;
+
                                         }
                                         _ => unreachable!(), // call_func doesn't return other values
                                     }
@@ -2572,7 +2581,9 @@ impl IteratorType {
         let ret = Iterator {
             source: this.get(),
             state: std::ptr::null(),
-            func: Some(IterFunc::map(args[0].get())),
+            func: Some(IterFunc::Map(args[0].get())),
+            collect_ctx: None,
+            filter_ctx: None,
         };
         let v = Value::iterator(ret);
         return Ok(CallResult::Return(Some(v)));
@@ -2585,7 +2596,9 @@ impl IteratorType {
         let ret = Iterator {
             source: this.get(),
             state: std::ptr::null(),
-            func: Some(IterFunc::filter(args[0].get())),
+            func: Some(IterFunc::Filter(args[0].get())),
+            collect_ctx: None,
+            filter_ctx: None,
         };
         let v = Value::iterator(ret);
         return Ok(CallResult::Return(Some(v)));
@@ -2616,10 +2629,11 @@ impl IteratorType {
             args[1].get_callable()?;
             let vm = &cur_vm();
             let ctx = vm.call_func(args[0].get(), vec![])?;
-            let init_ctx = match ctx {
+            let i = this.get_iterator()?;
+            i.collect_ctx = match ctx {
                 CallResult::Return(c) => {
-                    if let Some(o) = c {
-                        o
+                    if c.is_some() {
+                        c
                     } else {
                         return Err(argument_error!(
                             "First argument for the collect() method must be a callable returning the initial context"
@@ -2629,24 +2643,19 @@ impl IteratorType {
                 _ => unreachable!(),
             };
 
-            let mut c = init_ctx;
             loop {
                 let n = Self::iter_next(this)?;
                 match n {
                     CallResult::Return(r) => {
                         if let Some(val) = r {
-                            let mut a = vec![c.get()];
+                            let mut a = vec![i.collect_ctx.unwrap().get()];
                             if val.is(VT_ARRAY) {
                                 val.get_array()?.iter().for_each(|v| a.push(v.get()));
                             } else {
                                 a.push(val.get());
                             }
-                            let ret = do_after(
-                                || vm.call_func(args[1].get(), a),
-                                || {
-                                    val.put();
-                                },
-                            )?;
+                            val.put(); // release
+                            let ret = vm.call_func(args[1].get(), a)?;
                             let out = match ret {
                                 CallResult::Return(ret_val) => {
                                     if let Some(o) = ret_val {
@@ -2660,11 +2669,11 @@ impl IteratorType {
                                 _ => unreachable!(),
                             };
                             if !out.is_null() {
-                                c.put();
-                                c = out;
+                                i.collect_ctx.unwrap().put();
+                                i.collect_ctx.replace(out);
                             }
                         } else {
-                            return Ok(CallResult::Return(Some(c)));
+                            return Ok(CallResult::Return(Some(i.collect_ctx.take().unwrap())));
                         }
                     }
                     _ => unreachable!(),
@@ -2703,10 +2712,16 @@ impl IteratorType {
     fn destructor(v: &mut Iterator) {
         if let Some(f) = &v.func {
             match f {
-                IterFunc::map(f) | IterFunc::filter(f) => {
+                IterFunc::Map(f) | IterFunc::Filter(f) => {
                     f.put();
                 }
             }
+        }
+        if let Some(t) = &v.collect_ctx {
+            t.put();
+        }
+        if let Some(t) = &v.filter_ctx {
+            t.put();
         }
         v.source.put();
     }
@@ -2728,6 +2743,8 @@ impl RangeType {
             source: this.get(),
             state: r.start as *const (),
             func: None,
+            collect_ctx: None,
+            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }

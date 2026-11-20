@@ -71,7 +71,7 @@ where
 pub fn do_after<A, R, F>(a: A, f: F) -> YsResult<R>
 where
     A: FnOnce() -> YsResult<R>,
-    F: Fn(),
+    F: FnOnce(),
 {
     let r = a();
     f();
