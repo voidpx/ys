@@ -35,7 +35,8 @@ impl Builtin {
     }
 
     #[native]
-    fn gc(_: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+    fn gc(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+        vm.gc();
         Ok(CallResult::Return(None))
     }
 
@@ -76,7 +77,7 @@ impl Builtin {
         println!("Number of heap objects: {}", vm.heap.len());
         vm.heap.visit(|o| {
             let t = o.get_type();
-            println!("  Heap Object: {}, RC: {}", t.name(), o.rc.load(Relaxed));
+            println!("  Heap Object: {}, RC: {}, marked: {}", t.name(), o.rc.load(Relaxed), o.gc_marked);
 
         });
 

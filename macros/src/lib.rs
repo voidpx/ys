@@ -120,6 +120,8 @@ pub fn ys_type(
     let mut iter = quote! {None};
     let mut iter_next = quote! {None};
     let mut destructor = quote! {None};
+    let mut gc_mark = quote! {None};
+
     let mut entries = Vec::new();
     for item in &mut input_tok.items {
         let ImplItem::Fn(method) = item else {
@@ -160,6 +162,9 @@ pub fn ys_type(
             } else if attr.path().is_ident("destructor") {
                 destructor = quote! {Some(#self_ty::#method_name)};
                 return false;
+            } else if attr.path().is_ident("gc_mark") {
+                gc_mark = quote! {Some(#self_ty::#method_name)};
+                return false;
             }
             true
 
@@ -195,6 +200,7 @@ pub fn ys_type(
             t.iter = #iter;
             t.iter_next = #iter_next;
             t.destructor = #destructor;
+            t.gc_mark = #gc_mark;
             t
         });
     };

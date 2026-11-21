@@ -81,6 +81,24 @@ pub struct Heap {
 
 impl Heap {
 
+    pub fn swipe(&self) {
+        let _lock = self.lock.write().unwrap();
+        let l = unsafe {
+            &*(self.objects.get() as *const LinkedList)
+        };
+        let mut p = unsafe {
+            &*l.head
+        }.next;
+        while !p.is_null() {
+            let o = unsafe { p.cast::<u8>().sub(offset_of!(YsObject<()>, node)).cast::<YsObject<()>>() };
+            let r = unsafe { &*o };
+            if !r.gc_marked {
+                
+            }
+            p = unsafe { &*p }.next;
+        }
+    }
+
     pub fn visit(&self, f: impl Fn(&YsObject<()>)) {
         let _lock = self.lock.read().unwrap();
         let l = unsafe {

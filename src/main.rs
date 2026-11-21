@@ -18,6 +18,7 @@ mod rt;
 mod utility;
 mod vm;
 mod yr;
+mod gc;
 
 use std::collections::HashMap;
 use std::{fs, io::Read};

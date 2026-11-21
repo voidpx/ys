@@ -1,5 +1,5 @@
 use std::{
-    backtrace::BacktraceStatus::Captured, cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, sync::{
+    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, sync::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{
             AtomicU32, AtomicU64,
@@ -9,12 +9,12 @@ use std::{
 };
 
 use crate::{
-    argument_error, builtin, error::{
+    builtin, error::{
         YsError,
-        YsErrorKind::{CustomError, IllegalArgument, RuntimeError, TypeError, VMError},
-    }, event::start_event_poller, file, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
-        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, Iterator, IteratorType, PendingFinally, Range, Stack, TYPE_SHIFT, UpValue, VT_ARRAY, VT_ERROR, VT_OBJECT, VT_RANGE, VT_STRING, VT_UPVALUE, VT_YR, Value, YsCallFrame, YsResult, check_args,
-    }, runtime_error, type_error, utility::{self, Monitored, Notify::{self, All}, do_after, do_on_err}, vm_error, yr::{
+        YsErrorKind::{CustomError, RuntimeError, VMError},
+    }, event::start_event_poller, file, gc, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
+        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range, Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
+    }, runtime_error, type_error, utility::{Monitored, Notify::{self}, do_after, do_on_err}, vm_error, yr::{
         YrExecState,
         YrState::{self, RUNNABLE, STOPPED, WAITING},
         YsRoutine,
@@ -442,10 +442,10 @@ impl YsVM {
         self.register_mloader(&NATIVE_MODULE_LOADER);
     }
 
-    fn start_gc(self: &Arc<Self>) {
-        // self.gc_requested.do_mut(|g| {
-        //     *g = true;
-        // }, All);
+    pub fn gc(self: &Arc<Self>) {
+        self.ys_routines.do_mut(|m| {
+            m.iter().for_each(|(_, r)| gc::scan_yr(r));
+        }, Notify::None);
     }
 
     /// first thing to do when a vm starts running
@@ -468,7 +468,7 @@ impl YsVM {
             // TODO: register other native modules
         });
         if self.config.enable_gc {
-            self.start_gc();
+            // self.start_gc();
         }
     }
 

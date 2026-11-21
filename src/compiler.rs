@@ -798,6 +798,18 @@ use super::*;
     }
 
     #[test]
+    fn test_iterators() {
+        let code = "
+            let a = 2
+            let arr=[1,2,3]
+            let it = arr.iter().map(|i, p|[i*a, p]).filter(|i|i4=0).collect()
+            
+
+        ";
+         assert_eq!(run_script(code).unwrap(), 24);
+    }
+
+    #[test]
     fn test_closure_captures_through_non_capturing_intermediate() {
         // middle doesn't reference `x` directly, but inner does — so middle
         // must pass `x` through as an upvalue to inner.  outer() returns the
