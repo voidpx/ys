@@ -773,6 +773,31 @@ use super::*;
     }
 
     #[test]
+    fn test_deep_nested_closures() {
+        let code = "
+            fn f() {
+                let x = 3
+                fn f2() {
+                    let y = 4
+                    fn f3() {
+                        let z = 5
+                        fn f4() {
+                            return x+y+z
+                        }
+
+                        return || f4() + (||x*y)()
+                    }
+
+                    return f3
+                }
+                return f2
+            }
+            return f()()()()
+        ";
+         assert_eq!(run_script(code).unwrap(), 24);
+    }
+
+    #[test]
     fn test_closure_captures_through_non_capturing_intermediate() {
         // middle doesn't reference `x` directly, but inner does — so middle
         // must pass `x` through as an upvalue to inner.  outer() returns the

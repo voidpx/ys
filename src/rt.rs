@@ -1482,15 +1482,12 @@ impl CallFrame {
 
     pub fn drop_local(local: &mut (Value, Value)) {
         let (v, u) = local;
-        if v.is_null() && u.is_null() {
-            return;
-        }
-        if u.get_ref_count() > 1 {
+        if !u.is_null() { // local (v, u) doens't own the UpValue, it's the closure that owns it
             // someone else is referencing the upvalue
             let u = u.get_upvalue().unwrap();
             if matches!(u, UpValue::Open { .. }) {
                 u.close(v.get());
-
+                
             }
         }
         // println!("dropping {}({}),", v.get_obj_type().unwrap().name, v);

@@ -869,7 +869,7 @@ impl YsVM {
     }
 
     fn pop_frame(&self, call_stack: &mut CallStack, stack: &mut Stack, fn_return: bool) {
-        let mut frame = call_stack.frames.pop().unwrap();
+        let frame = call_stack.frames.last_mut().unwrap();
         // keep the return value in case of normal return, which is at bp + 1, for the calling frame
         let start = if fn_return { frame.stack_bp + 1 } else { frame.stack_bp };
         for _ in start .. stack.len() { 
@@ -877,6 +877,9 @@ impl YsVM {
             r.put();
         }
         frame.done();
+
+        // pop the frame at the end
+        call_stack.frames.pop();
     }
 
     fn fetch_next_u32(frame: &mut YsCallFrame, func: &Function) -> YsResult<u32> {
