@@ -25,7 +25,7 @@ pub fn scan_yr(yr: &Arc<YsRoutine>) {
 }
 
 pub fn swipe(heap: &Heap) {
-    
+    heap.swipe();
 }
 
 pub fn mark_value(v: Value) {

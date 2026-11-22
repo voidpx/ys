@@ -68,7 +68,7 @@ impl ModuleList {
 }
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-#[derive(Debug)]
+// #[derive(Debug)]
 pub struct YsThread {
     id: u64,
     vm: Arc<YsVM>,
@@ -87,7 +87,7 @@ impl YsThread {
     }
 }
 
-#[derive(Debug)]
+// #[derive(Debug)]
 pub struct YsVM {
     pub heap: Heap,
 
@@ -446,6 +446,7 @@ impl YsVM {
         self.ys_routines.do_mut(|m| {
             m.iter().for_each(|(_, r)| gc::scan_yr(r));
         }, Notify::None);
+        gc::swipe(&self.heap);
     }
 
     /// first thing to do when a vm starts running

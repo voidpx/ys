@@ -802,11 +802,9 @@ use super::*;
         let code = "
             let a = 2
             let arr=[1,2,3]
-            let it = arr.iter().map(|i, p|[i*a, p]).filter(|i|i4=0).collect()
-            
-
+            return arr.iter().map(|i, p|[i*a, p]).filter(|i|i%4!=0).collect(||0, |c, i| c+i)
         ";
-         assert_eq!(run_script(code).unwrap(), 24);
+         assert_eq!(run_script(code).unwrap(), 8);
     }
 
     #[test]

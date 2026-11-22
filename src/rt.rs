@@ -1143,8 +1143,9 @@ impl<T: Sized + 'static> YsObjectType<T> {
 pub struct YsObject<T: Sized + 'static> {
     pub node: Node,
     pub __type: *const YsObjectType<T>,
-    pub rc: AtomicU64,
     pub gc_marked: bool,
+    pub rc: AtomicU64,
+    // ensure proper alignment for any T
     pub obj: UnsafeCell<T>,
 }
 
@@ -1160,21 +1161,25 @@ impl<T: Sized> YsObject<T> {
     }
 
     pub fn get(&self) -> &Self {
+        cur_vm().heap.get(self)
         // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
-        let c = self.rc.fetch_add(1, Acquire);
-        assert!(c > 0);
-        self
+        // let c = self.rc.fetch_add(1, Acquire);
+        // assert!(c > 0);
+        // self
     }
 
     pub fn put(&mut self) -> u64 {
-        // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
-        let c = self.rc.fetch_sub(1, Release);
-        assert!(c > 0);
-        if c == 1 {
-            // rc 1->0: release, must be only called once.
-            cur_vm().heap.free(self);
-        }
-        c - 1 // return the current ref count, 0 means the object is released.
+        cur_vm().heap.put(self)
+        // let h = &cur_vm().heap;
+
+        // // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
+        // let c = self.rc.fetch_sub(1, Release);
+        // assert!(c > 0);
+        // if c == 1 {
+        //     // rc 1->0: release, must be only called once.
+        //     h.free(self);
+        // }
+        // c - 1 // return the current ref count, 0 means the object is released.
         // loop {
         //     let c = self.rc.load(Relaxed);
         //     if c == 0 { // already released

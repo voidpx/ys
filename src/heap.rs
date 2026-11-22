@@ -1,5 +1,5 @@
 use std::{
-    cell::UnsafeCell, mem::offset_of, sync::RwLock,
+    cell::{Cell, UnsafeCell}, collections::HashSet, mem::offset_of, sync::{RwLock, atomic::Ordering::{Acquire, Release}}, vec,
 };
 
 use crate::
@@ -73,29 +73,63 @@ impl Drop for LinkedList {
         let _b = unsafe { Box::from_raw(self.head as *mut Node) };
     }
 }
-#[derive(Debug)]
+// #[derive(Debug)]
 pub struct Heap {
     lock: RwLock<()>,
     objects: UnsafeCell<LinkedList>,
+    swiping: Cell<bool>,
+    swiped: UnsafeCell<HashSet<usize>>
 }
 
 impl Heap {
 
     pub fn swipe(&self) {
-        let _lock = self.lock.write().unwrap();
+        // run in a single thread with all other threads waiting.
+        // let _lock = self.lock.write().unwrap();
+        self.swiping.set(true);
         let l = unsafe {
             &*(self.objects.get() as *const LinkedList)
         };
+        let mut collect = vec![];
+        let mut p = unsafe {
+            &*l.head
+        }.next;
+        while !p.is_null() {
+            let off = offset_of!(YsObject<()>, node);
+            let o = unsafe { p.cast::<u8>().sub(off).cast::<YsObject<()>>() };
+            let r = unsafe { &mut *(o as *mut YsObject<()>) };
+            if !r.gc_marked {
+                collect.push(r);
+            }
+            p = unsafe { &*p }.next;
+        }
+        while !collect.is_empty() {
+            let r = collect.pop().unwrap();
+
+            let s = unsafe {
+                &mut *self.swiped.get()   
+            };
+            if !s.contains(&(r as *const YsObject<()> as usize)) {
+                s.insert(r as *const YsObject<()> as usize);
+                self.free(r);
+            }
+        }
+        unsafe {
+            &mut *self.swiped.get()   
+        }.clear();
+
+        self.swiping.set(false);
+
+        // clear the mark flag
         let mut p = unsafe {
             &*l.head
         }.next;
         while !p.is_null() {
             let o = unsafe { p.cast::<u8>().sub(offset_of!(YsObject<()>, node)).cast::<YsObject<()>>() };
-            let r = unsafe { &*o };
-            if !r.gc_marked {
-                
-            }
+            let r = unsafe { &mut *(o as *mut YsObject<()>) };
+            r.gc_marked = false;
             p = unsafe { &*p }.next;
+            
         }
     }
 
@@ -119,6 +153,8 @@ impl Heap {
         Self {
             lock: RwLock::new(()),
             objects: UnsafeCell::new(LinkedList::new()),
+            swiping: Cell::new(false),
+            swiped: UnsafeCell::new(HashSet::new())
         }
     }
 
@@ -150,6 +186,33 @@ impl Heap {
         let tp = o.get_type();
         tp.free_object(o);
     }
+
+    pub fn get<'a, T>(&self, o: &'a YsObject<T>) -> &'a YsObject<T> {
+        let c = o.rc.fetch_add(1, Acquire);
+        assert!(c > 0);
+        o
+    }
+
+    pub fn put<T>(&self, o: &mut YsObject<T>) -> u64 {
+        let s = unsafe {
+            &mut *self.swiped.get()   
+        };
+        if self.swiping.get() && s.contains(&(o as *const YsObject<T> as usize)){
+            // already swiped
+            return 0;
+        }
+        // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
+        let c = o.rc.fetch_sub(1, Release);
+        assert!(c > 0);
+        if c == 1 {
+            if self.swiping.get() {
+                s.insert(o as *const YsObject<T> as usize);
+            }
+            // rc 1->0: release, must be only called once.
+            self.free(o);
+        }
+        c - 1 // return the current ref count, 0 means the object is released.
+    }
    
 }
 
@@ -169,9 +232,6 @@ mod tests {
         // let b = h.alloc_string("test".to_string());
         // assert_eq!(h.len(), 2);
         
-        // assert_eq!(run_script("return 42;").unwrap(), 42);
-        // assert_eq!(run_script("return 0;").unwrap(), 0);
-        // assert_eq!(run_script("return;").unwrap(), 0);
     }
 
 }
