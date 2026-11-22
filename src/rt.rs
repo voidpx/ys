@@ -2245,7 +2245,7 @@ impl UpValueType {
         let u = this.get_upvalue()?;
         match u {
             UpValue::Closed(v) => {
-                v.put();
+                gc::mark_value(*v);
             }
             _ => {}
         }
