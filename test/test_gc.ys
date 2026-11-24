@@ -1,6 +1,55 @@
-let a = 1
-let o = {a:1, b:2}
-o = null
-print_vm_dump()
-gc()
-print_vm_dump
+yr (||{
+	let o = {a:"in yr1"}
+	for {
+		let x = {x:1}
+		x.y = x
+		print(o)
+		sleep(1000)
+	}
+})()
+
+yr (||{
+	let o = {a:"in yr2"}
+	for {
+		let x = {x:1}
+		x.y = x
+		print(o);
+		sleep(1000)
+	}
+})()
+
+yr (||{
+	let o = {a:"in yr3"}
+	for {
+		let x = {x:1}
+		x.y = x
+		print(o);
+		sleep(1000)
+	}
+})()
+
+yr (|| {
+
+	for {
+		sleep(3000)
+		print("running gc..., heap objects: ", getHeapObjectCount())
+		gc()
+		print("gc done, heap objects: ", getHeapObjectCount())
+	}
+})()
+
+//let a = 1
+//let o = {a:1, b:2}
+
+//for {
+//	//print("heap object count:", getHeapObjectCount())
+//	//printHeapDump()
+//	sleep(3000)
+//	//let temp = {temp: "temp"}
+//	//printVmDump()
+//	//temp = null
+//}
+
+
+
+

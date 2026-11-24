@@ -1,0 +1,8 @@
+import "fs" as fs
+
+let f = fs.open("test/fs.ys")
+print(f.readAsString())
+f.close()
+
+f.readAsString()
+

@@ -1,0 +1,10 @@
+let a = (fn(a) {
+	let x = a*a
+	print(x)
+
+
+	let lambda = () => 4;
+
+	return x})(4)
+
+return a

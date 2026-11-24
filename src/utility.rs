@@ -25,10 +25,10 @@ impl<T> Monitored<T> {
 
     pub fn wait_until<F>(&self, cond: F)
     where
-        F: Fn(&T) -> bool,
+        F: Fn(&mut T) -> bool,
     {
         let mut l = self.mutex.lock().unwrap();
-        while !cond(&*l) {
+        while !cond(&mut *l) {
             l = self.queue.wait(l).unwrap();
         }
     }

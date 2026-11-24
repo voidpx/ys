@@ -40,6 +40,25 @@ impl Builtin {
         Ok(CallResult::Return(None))
     }
 
+    #[native("getHeapObjectCount")]
+    fn get_heap_objects(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+        let c = vm.heap.len();
+        Ok(CallResult::Return(Some(Value::int(c as i64))))
+    
+    }
+
+    #[native("printHeapDump")]
+    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+        let c = vm.heap.len();
+        println!("Number of heap objects: {}", vm.heap.len());
+        vm.heap.visit(|o| {
+            let t = o.get_type();
+            println!("  Heap Object: {}, RC: {}, marked: {}", t.name(), o.rc.load(Relaxed), o.gc_marked);
+
+        });
+        Ok(CallResult::Return(Some(Value::int(c as i64))))
+    }
+
     #[native("printVmDump")]
     fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
         println!("\n================ VM STATE ================");

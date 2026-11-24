@@ -138,7 +138,7 @@ use super::*;
     ) -> Result<i64, String> {
         let bytecode = compile("main", source)?;
 
-        let mut vm = YsVM::new(YsVMConfig::new(false));
+        let mut vm = YsVM::new(YsVMConfig::new(false, true));
         if !modules.is_empty() {
             let loader: &'static TestModuleLoader =
                 Box::leak(Box::new(TestModuleLoader::new(modules)));

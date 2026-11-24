@@ -377,7 +377,7 @@ pub fn assemble_to_module(source: &str) -> Result<Module, String> {
         let idx = module.functions.len();
         func_name_to_idx.insert(name.clone(), idx);
         let uv = upvalue_counts.get(name).copied().unwrap_or(0);
-        module.functions.push(Function::new(
+        module.add_function(Function::new(
             name.clone(), 0, uv, vec![], ExceptionTable::new(),
         ));
     }
@@ -1427,7 +1427,7 @@ mod tests {
         assert!(text.contains("; = 42"), "`await` mis-sized, disassembly misaligned:\n{}", text);
 
         // The routine returns 42, so the awaited value equals 42 -> exit code 1.
-        let vm = crate::vm::YsVM::new(crate::vm::YsVMConfig::new(false));
+        let vm = crate::vm::YsVM::new(crate::vm::YsVMConfig::new(false, true));
         assert_eq!(vm.try_run_bc(&bc).unwrap(), 1);
     }
 

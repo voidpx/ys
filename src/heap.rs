@@ -2,10 +2,9 @@ use std::{
     cell::{Cell, UnsafeCell}, collections::HashSet, mem::offset_of, sync::{RwLock, atomic::Ordering::{Acquire, Release}}, vec,
 };
 
-use crate::
-    rt::{
+use crate::{rt::{
         YsObject, YsObjectType,
-    }
+    }, vm::{YsVMConfig, cur_vm}}
 ;
 
 #[derive(Debug)]
@@ -48,7 +47,8 @@ impl LinkedList {
     pub fn remove(&mut self, n: &mut Node) {
         if !n.prev.is_null() {
             let p = unsafe {
-                &mut *(n.prev as *mut Node)
+                &mut *(
+                    n.prev as *mut Node)
             };
             p.next = n.next;
             if !p.next.is_null() {
@@ -78,7 +78,8 @@ pub struct Heap {
     lock: RwLock<()>,
     objects: UnsafeCell<LinkedList>,
     swiping: Cell<bool>,
-    swiped: UnsafeCell<HashSet<usize>>
+    swiped: UnsafeCell<HashSet<usize>>,
+    gc_threshold: u32,
 }
 
 impl Heap {
@@ -149,12 +150,13 @@ impl Heap {
         }
     }
 
-    pub fn new() -> Self {
+    pub fn new(config: &YsVMConfig) -> Self {
         Self {
             lock: RwLock::new(()),
             objects: UnsafeCell::new(LinkedList::new()),
             swiping: Cell::new(false),
-            swiped: UnsafeCell::new(HashSet::new())
+            swiped: UnsafeCell::new(HashSet::new()),
+            gc_threshold: config.gc_threshold
         }
     }
 
@@ -166,13 +168,20 @@ impl Heap {
     }
 
     pub fn alloc<T>(&self, v :T, tp: &'static YsObjectType<T>) -> &'static mut YsObject<T> {
-        let _lock = self.lock.write().unwrap();
-        let r = tp.alloc_object(v);
-        let l = unsafe {
-          &mut *self.objects.get()  
+        let ret = {
+            let _lock = self.lock.write().unwrap();
+            let r = tp.alloc_object(v);
+            let l = unsafe {
+              &mut *self.objects.get()  
+            };
+            // println!("allocated heap object: {:?}, type: {}", r as *const YsObject<T> as usize, tp.name());
+            l.add(&mut r.node);
+            r
         };
-        l.add(&mut r.node);
-        r
+        if self.len() > self.gc_threshold as usize {
+            cur_vm().gc.kick_gc();
+        }
+        ret
     }
 
     pub fn free<T>(&self, o: &mut YsObject<T>) {
@@ -200,7 +209,7 @@ impl Heap {
         if self.swiping.get() && s.contains(&(o as *const YsObject<T> as usize)){
             // already swiped
             return 0;
-        }
+}
         // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
         let c = o.rc.fetch_sub(1, Release);
         assert!(c > 0);

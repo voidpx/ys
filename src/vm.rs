@@ -1,11 +1,9 @@
 use std::{
     cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, sync::{
-        Arc, Condvar, Mutex, RwLock,
-        atomic::{
-            AtomicU32, AtomicU64,
-            Ordering::{Acquire, Relaxed, Release},
+        Arc, Condvar, Mutex, RwLock, atomic::{
+            AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-    }, thread::{self, JoinHandle},
+    }, thread::{self, JoinHandle, sleep}, time::Duration,
 };
 
 use crate::{
@@ -14,15 +12,15 @@ use crate::{
         YsErrorKind::{CustomError, RuntimeError, VMError},
     }, event::start_event_poller, file, gc, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range, Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    }, runtime_error, type_error, utility::{Monitored, Notify::{self}, do_after, do_on_err}, vm_error, yr::{
+    }, runtime_error, type_error, utility::{Monitored, Notify::{self}, do_after, do_on_err}, vm::YsThreadState::{Blocked, Parked, Running}, vm_error, yr::{
         YrExecState,
-        YrState::{self, RUNNABLE, STOPPED, WAITING},
+        YrState::{self, Runnable, Stopped, Waiting},
         YsRoutine,
     },
 };
 
 pub trait InteractiveModule: Send + Sync + std::fmt::Debug {
-    fn done_eval(&self, error: Option<YsError>);
+    fn done_eval(&self, error: Option<YsError>) -> usize;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,12 +66,21 @@ impl ModuleList {
 }
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(PartialEq, Eq)]
+pub enum YsThreadState {
+    Running,
+    Blocked,
+    Parked
+}
+
 // #[derive(Debug)]
 pub struct YsThread {
     id: u64,
     vm: Arc<YsVM>,
     handle: Option<JoinHandle<()>>,
     cur_yr: Option<Arc<YsRoutine>>,
+    state: YsThreadState,
 }
 
 impl YsThread {
@@ -83,6 +90,7 @@ impl YsThread {
             cur_yr: None,
             id: THREAD_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             vm,
+            state: YsThreadState::Running
         }
     }
 }
@@ -103,7 +111,25 @@ pub struct YsVM {
 
     pub main_yr_id: AtomicU64,
 
-    pub gc_requested: Monitored<u32>,
+    pub gc: GC,
+}
+
+pub struct GC {
+    gc_requested: AtomicBool,
+    gc_cond: Monitored<u32>,
+    gc_done: Monitored<bool>,
+
+    gc_needed: Monitored<bool>,
+}
+
+impl GC {
+    pub fn new() -> Self {
+        Self {gc_requested: AtomicBool::new(false), gc_cond: Monitored::new(0), gc_done: Monitored::new(true), gc_needed: Monitored::new(false)}
+    }
+
+    pub fn kick_gc(&self) {
+        self.gc_needed.do_mut(|n| *n = true, Notify::One);
+    }
 }
 
 unsafe impl Send for YsVM {}
@@ -156,10 +182,27 @@ impl RunQueue {
         }
     }
 
-    pub fn next_yr(&self) -> Arc<YsRoutine> {
+    pub fn next_yr_timeout(&self, d: Option<Duration>) -> Option<Arc<YsRoutine>> {
         let ctid = cur_thread_id();
+        let vm = cur_vm();
         let mut l = self.q.lock().unwrap();
         loop {
+            if vm.gc.gc_requested.load(Relaxed) {
+                vm.gc.gc_cond.do_mut(|_|{
+                    do_with_cur_thread(|t| {
+                        t.state = Parked;
+                    });
+                }, Notify::One);
+
+                // wait until gc is off
+                vm.gc.gc_done.wait_until(|d| {
+                    *d
+                });
+                
+                do_with_cur_thread(|t| {
+                    t.state = Running;
+                });
+            }
             let found: Option<usize> = l.iter().position(|r| {
                 Some(r.state().exec_thread_id)
                     .filter(|&tid| tid < 0 || tid as u64 == ctid)
@@ -169,24 +212,52 @@ impl RunQueue {
                 let yr = l.remove(i).unwrap();
                 self.yrs.fetch_sub(1, Relaxed);
                 // println!("thread: {} picked yr: {}", ctid, yr.id);
-                return yr;
+                return Some(yr);
             } else if !l.is_empty() {
                 // there are tasks in the queue, but they all belong to other threads, wake up one
                 self.cond.notify_one();
             }
+
             self.waiters.fetch_add(1, Acquire);
-            l = self.cond.wait(l).unwrap();
+            vm.gc.gc_cond.do_mut(|_|{
+                do_with_cur_thread(|t| {
+                    t.state = Blocked;
+                });
+            }, Notify::One);
+            if let Some(to) = d {
+                let ret = self.cond.wait_timeout(l, to).unwrap();
+                let r = ret.1;
+                if r.timed_out() {
+                    return None;
+                }
+                l = ret.0;
+            } else {
+                l = self.cond.wait(l).unwrap();
+            }
+            do_with_cur_thread(|t| {
+                t.state = Running;
+            });
             self.waiters.fetch_sub(1, Release);
+            
         }
     }
 
-    pub fn enqueue(&self, r: Arc<YsRoutine>) {
-        r.state().state = RUNNABLE;
+
+    pub fn next_yr(&self) -> Arc<YsRoutine> {
+        self.next_yr_timeout(None).unwrap()
+    }
+
+    pub fn enqueue_kick_worker(&self, r: Arc<YsRoutine>) {
+        self.enqueue(r, true);
+    }
+
+    pub fn enqueue(&self, r: Arc<YsRoutine>, kick_worker: bool) {
+        r.state().state = Runnable;
         let mut l = self.q.lock().unwrap();
         // println!("enqueueing yr: {}", r.id);
         l.push_back(r);
         self.yrs.fetch_add(1, Relaxed);
-        if self.waiters.load(Acquire) == 0
+        if kick_worker && self.waiters.load(Acquire) == 0
             && cur_vm().workers.read().unwrap().len()
                 < thread::available_parallelism().unwrap().get()
         {
@@ -206,16 +277,18 @@ thread_local! {
 pub struct YsVMConfig {
     pub debug: bool,
     pub sched_quota: u32,
-    pub enable_gc: bool,
+    pub auto_gc: bool,
+    pub gc_threshold: u32,
     pub interactive: Option<&'static dyn InteractiveModule>,
 }
 
 impl YsVMConfig {
-    pub fn new(debug: bool) -> Self {
+    pub fn new(debug: bool, auto_gc: bool) -> Self {
         Self {
             debug,
             sched_quota: 50,
-            enable_gc: false,
+            auto_gc,
+            gc_threshold: 100,
             interactive: None,
         }
     }
@@ -231,7 +304,7 @@ enum StepResult {
 impl YsVM {
     pub fn new(config: YsVMConfig) -> Arc<YsVM> {
         let vm = Arc::new(YsVM {
-            heap: Heap::new(),
+            heap: Heap::new(&config),
             modules: RwLock::new(ModuleList::new()),
             mloaders: UnsafeCell::new(Vec::new()),
             workers: RwLock::new(HashMap::new()),
@@ -239,7 +312,7 @@ impl YsVM {
             ys_routines: Monitored::new(HashMap::new()),
             config,
             main_yr_id: AtomicU64::new(0),
-            gc_requested: Monitored::new(0),
+            gc: GC::new(),
         });
         vm
     }
@@ -292,7 +365,7 @@ impl YsVM {
         );
 
         if add_to_runq {
-            self.runq.enqueue(r.clone());
+            self.runq.enqueue_kick_worker(r.clone());
         }
         Ok(r.clone())
     }
@@ -443,10 +516,46 @@ impl YsVM {
     }
 
     pub fn gc(self: &Arc<Self>) {
+        // stop the world
+        let cur_tid = cur_thread_id();
+        {
+            self.gc.gc_done.do_mut(|d| *d = false, Notify::None);
+            self.gc.gc_requested.store(true, Release);
+            self.gc.gc_cond.wait_until(|_| {
+                let all_stopped = !{
+                    let l = self.workers.read().unwrap();
+                    l.iter().any(|(id, t)| {
+                        *id != cur_tid && t.lock().unwrap().state == YsThreadState::Running
+                    })
+                };
+                all_stopped
+            });
+        }
+
+        // scan & mark & swipe
         self.ys_routines.do_mut(|m| {
             m.iter().for_each(|(_, r)| gc::scan_yr(r));
         }, Notify::None);
         gc::swipe(&self.heap);
+
+        // resume
+        self.gc.gc_requested.store(false, Release);
+        self.gc.gc_done.do_mut(|d| *d = true, Notify::All);
+        
+    }
+
+    fn start_gc_thread(self: &Arc<Self>) {
+        self.new_thread(||{
+            let vm = cur_vm();
+            loop {
+                // println!("gc thread: waiting");
+                vm.gc.gc_needed.wait_until(|n| *n);
+                // println!("gc thread: starting");
+                vm.gc();
+                // println!("gc thread: done");
+                vm.gc.gc_needed.do_mut(|n| *n = false, Notify::None);
+            }
+        });
     }
 
     /// first thing to do when a vm starts running
@@ -468,8 +577,8 @@ impl YsVM {
             file::register(m);
             // TODO: register other native modules
         });
-        if self.config.enable_gc {
-            // self.start_gc();
+        if self.config.auto_gc {
+            self.start_gc_thread();
         }
     }
 
@@ -487,29 +596,35 @@ impl YsVM {
         self.init();
         // load executes the module
         let r = self.load_module(mod_path);
+        self.handle_mod_load_result(r)
+    }
+
+    fn handle_mod_load_result(self: &Arc<Self>, r: YsResult<(LoadedModule, usize, Option<Value>)>) -> u8 {
         let m = if let Err(e) = r {
             self.handle_mod_err(e);
             return 1;
         } else {
             r.unwrap()
         };
-
-        self.wait_for_routines();
+        // the main thread is also a woker thread
+        loop {
+            let all_stopped = self.ys_routines
+                .do_read(|rs| rs.values().all(|r| r.state().state == Stopped));
+            if all_stopped {
+                break;
+            }
+            let ret = self.runq.next_yr_timeout(Some(Duration::from_millis(10)));
+            if let Some(y) = ret {
+                _ = self.run_yr(y, false);
+            }
+        }
         self.return_value(m.2)
     }
 
     pub fn run_module(self: Arc<Self>, module: &'static Module) -> u8 {
         self.init();
         let r = self.init_add_module(module, None);
-        if r.is_err() {
-            println!(
-                "Error running module: {}: {}",
-                module.name.as_str(),
-                r.unwrap_err().message.unwrap_or_else(|| "".to_string())
-            );
-            return 1;
-        }
-        0
+        self.handle_mod_load_result(r)
     }
 
     fn return_value(&self, ret: Option<Value>) -> u8 {
@@ -552,7 +667,7 @@ impl YsVM {
     /// no Y routine was ever spawned.
     fn wait_for_routines(&self) {
         self.ys_routines
-            .wait_until(|rs| rs.values().all(|r| r.state().state == STOPPED));
+            .wait_until(|rs| rs.values().all(|r| r.state().state == Stopped));
     }
 
     fn new_thread<F>(self: &Arc<Self>, f: F) -> Arc<Mutex<YsThread>>
@@ -578,12 +693,11 @@ impl YsVM {
         }
         t
     }
-
+    
     pub fn new_worker(self: &Arc<Self>) {
         let t = self.new_thread(|| {
             let v = cur_vm();
             loop {
-                v.gc_requested.wait_until(|c| *c == 0);
                 let y = v.runq.next_yr();
                 _ = v.run_yr(y, false);
             }
@@ -616,7 +730,7 @@ impl YsVM {
             if is_this {
                 let _r = yr.lock();
                 let s = yr.state();
-                if s.state == STOPPED {
+                if s.state == Stopped {
                     let ret;
                     if let Some(ref e) = s.error {
                         ret = Err(e.clone());
@@ -654,7 +768,7 @@ impl YsVM {
                 }
             }
         }
-        s.state = STOPPED;
+        s.state = Stopped;
         r.exit();
         self.ys_routines.do_mut(
             |yl| {
@@ -689,12 +803,13 @@ impl YsVM {
         {
             stack.clear();
             let im = self.config.interactive.unwrap();
-            im.done_eval(error);
+            let nfidx = im.done_eval(error);
             // resume: reset ip, module & function
             let frame = cs.frames.last_mut().unwrap();
             match &mut frame.frame {
                 Frame::YsCallFrame(f) => {
                     f.ip = 0;
+                    f.func_index = nfidx;
                     f.func = f.module.get_function(f.func_index).unwrap();
                 }
                 _ => unreachable!(),
@@ -705,20 +820,19 @@ impl YsVM {
         }
     }
 
-    // fn park_on_gc()
-
     // advances the ys routine until either it returns/yields or it's time to reschedule
     fn run_yr0(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
         let _lock = yr.lock();
         let r = yr.state();
 
-        r.state = YrState::RUNNING;
+        r.state = YrState::Running;
         let mut steps: u32 = 0;
         loop {
             {
-                if self.gc_requested.do_read(|g| *g) > 0 {
-
-                    return Ok(()); 
+                if self.gc.gc_requested.load(Relaxed) {
+                    // put it back into the runq, resume after gc completes
+                    self.runq.enqueue(yr.clone(), false);
+                    return Ok(());
                 }
                 let ret = self.step(&mut r.stack, &mut r.call_stack);
                 steps += 1;
@@ -757,7 +871,7 @@ impl YsVM {
                 }
                 if !no_yield && steps >= self.config.sched_quota && self.runq.yrs.load(Relaxed) > 0
                 {
-                    self.runq.enqueue(yr.clone());
+                    self.runq.enqueue(yr.clone(), false);
                     return Ok(()); // yield to next routine
                 }
             }
@@ -1194,7 +1308,7 @@ impl YsVM {
                         let y = r.unwrap();
                         let _lock = y.lock();
                         let state = y.state();
-                        if state.state == STOPPED {
+                        if state.state == Stopped {
                             if let Some(e) = state.error.take() {
                                 self.remove_yr(&y);
                                 return Err(e);
@@ -1205,7 +1319,7 @@ impl YsVM {
                         } else {
                             let me = cur.clone();
                             let my_state = me.state();
-                            my_state.state = WAITING;
+                            my_state.state = Waiting;
                             y.add_watcher(me);
 
                             stack.push(yr); // push back, this instruction will be restarted when ready

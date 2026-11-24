@@ -28,7 +28,7 @@ impl<S: ReplControl> std::fmt::Debug for Repl<S> {
 }
 
 impl<S: ReplControl> InteractiveModule for Repl<S> {
-    fn done_eval(&self, error: Option<YsError>) {
+    fn done_eval(&self, error: Option<YsError>) -> usize {
         let mut err = error.map_or(None, |e| Some(e.to_string()));
         loop {
             let stmts = self.get_ss().read_stmts(err);
@@ -38,13 +38,14 @@ impl<S: ReplControl> InteractiveModule for Repl<S> {
             
             let mut c = self.ctx.take();
             c.cleaup();
-            let ctx = codegen.extend_module(&stmts, c.clone());
+            let mut new_fidx: usize = 0;
+            let ctx = codegen.extend_module(&stmts, c.clone(), &mut new_fidx);
             if ctx.is_err() {
                 err = Some(ctx.unwrap_err());
                 self.ctx.set(c); // restore in case of error
             } else {
                 self.ctx.set(ctx.unwrap());
-                return;
+                return new_fidx;
             }
         }
     }
@@ -61,7 +62,7 @@ impl<S: ReplControl> Repl<S> {
     }
 
     pub fn run(&'static self) -> Result<(), String> {
-        let mut config = YsVMConfig::new(false);
+        let mut config = YsVMConfig::new(false, true);
         config.interactive = Some(self);
 
         let vm = YsVM::new(config);

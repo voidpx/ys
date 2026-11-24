@@ -100,14 +100,14 @@ enum Command {
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
 fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
-    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
+    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, true));
     let code = vm.run_bc(&bytecode);
     std::process::exit(code as i32);
 }
 
 /// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
-    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug));
+    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, true));
     let code = vm.run(path);
     std::process::exit(code as i32);
 }

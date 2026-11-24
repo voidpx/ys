@@ -1,14 +1,14 @@
 use std::{cell::UnsafeCell, sync::{Arc, Mutex, MutexGuard}};
 
-use crate::{error::YsError, rt::{CallStack, Callable, Stack, StackFrame, StackTrace, Value, YsResult}, vm::cur_vm, yr::YrState::{RUNNABLE, WAITING}};
+use crate::{error::YsError, rt::{CallStack, Callable, Stack, StackFrame, StackTrace, Value, YsResult}, vm::cur_vm, yr::YrState::{Runnable, Waiting}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum YrState {
-    RUNNABLE,
-    RUNNING,
-    WAITING,
-    STOPPED,
+    Runnable, // on runq
+    Running, // executing, not on runq
+    Waiting, // waiting, not on runq
+    Stopped, // stopped, not on runq
 }
 
 #[derive(Debug, Clone)]
@@ -26,7 +26,7 @@ pub struct YrExecState {
 impl YrExecState {
     pub fn new() -> Self {
         Self {
-            state: RUNNABLE,
+            state: Runnable,
             stack: Stack::new(),
             call_stack: CallStack::new(),
             ret_value: None,
@@ -44,6 +44,9 @@ pub struct YsRoutine {
     pub callable: Value,
     pub args: Vec<Value>,
 
+    // debug
+    pub name: String,
+
     lock: Mutex<()>, // protect exec_state
     exec_state: UnsafeCell<YrExecState>,
 }
@@ -57,6 +60,8 @@ impl YsRoutine {
             id: 0,
             callable,
             args,
+            name: cur_vm().ys_routines.do_read(|m|format!("yr{}", m.len())),
+
             lock: Mutex::new(()),
             exec_state: UnsafeCell::new(YrExecState::new()),
         }
@@ -80,11 +85,13 @@ impl YsRoutine {
     }
 
     pub fn wake_up(self: &Arc<Self>) {
+        let kick_gc;
         {
             let _lock = self.lock();
-            assert!(self.state().state == WAITING);
+            assert!(self.state().state == Waiting);
+            kick_gc = self.state().exec_thread_id == -1;
         }
-        cur_vm().runq.enqueue(self.clone());
+        cur_vm().runq.enqueue(self.clone(), kick_gc);
     }
 
     /// lock() was held when entering
@@ -95,7 +102,7 @@ impl YsRoutine {
     }
 
     pub fn wait(self: &Arc<Self>) -> YrWait {
-        self.state().state = WAITING;
+        self.state().state = Waiting;
         YrWait{yr: self.clone()}
     }
 
@@ -150,6 +157,6 @@ pub struct YrWait {
 
 impl YrWait {
     pub fn wakeup(self) {
-        cur_vm().runq.enqueue(self.yr);
+        cur_vm().runq.enqueue_kick_worker(self.yr);
     }
 }

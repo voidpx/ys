@@ -229,7 +229,7 @@ pub struct Module {
     pub version: u16,
     pub flags: u8,
     pub constants: ConstantPool,
-    pub functions: Vec<Function>,
+    pub functions: Vec<Box::<Function>>,
     pub exports: Vec<u32>, // point to constant pool Strings that specify the identifiers to exports
     pub ex_module: Option<ExModule>,
 
@@ -261,7 +261,7 @@ impl Module {
             exports: self.exports.clone(),
             ex_module: self.ex_module,
 
-            initialized: Monitored::new(false)
+            initialized: Monitored::new(self.initialized.do_read(|i| *i))
         }
     }
 
@@ -274,7 +274,7 @@ impl Module {
     }
 
     pub fn load_function(&self, name: &str) -> Option<(usize, &Function)> {
-        self.functions.iter().enumerate().find(|(_, f)| f.name == name)
+        self.functions.iter().enumerate().find(|(_, f)| f.name == name).map(|(i, f)| (i, f.as_ref()))
     }
 
     pub fn add_constant(&mut self, constant: Constant) -> usize {
@@ -282,7 +282,7 @@ impl Module {
     }
 
     pub fn add_function(&mut self, function: Function) -> usize {
-        self.functions.push(function);
+        self.functions.push(Box::new(function));
         self.functions.len() - 1
     }
 
@@ -291,7 +291,7 @@ impl Module {
     }
 
     pub fn get_function(&self, idx: usize) -> Option<&Function> {
-        self.functions.get(idx)
+        self.functions.get(idx).map(|f| f.as_ref())
     }
 
     /// Serialize module to binary bytecode format
@@ -528,7 +528,7 @@ impl Module {
                 line_table.push(LineEntry { offset, line });
             }
 
-            functions.push(Function {
+            functions.push(Box::new(Function {
                 name: func_name,
                 num_args,
                 num_upvalues,
@@ -536,7 +536,7 @@ impl Module {
                 instructions,
                 exception_table,
                 line_table,
-            });
+            }));
         }
 
         Ok(Module {

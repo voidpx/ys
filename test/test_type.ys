@@ -1,0 +1,6 @@
+let a = 1
+let t = type(a)
+let s = t.name()
+let ts = type(s)
+print(ts)
+

@@ -691,7 +691,7 @@ impl<'a> CodeGen<'a> {
         self.label_counter = 0;
     }
 
-    pub fn extend_module(&mut self, stmts: &[Stmt], mut scope: Scope) -> Result<Scope, String> {
+    pub fn extend_module(&mut self, stmts: &[Stmt], mut scope: Scope, new_idx: &mut usize) -> Result<Scope, String> {
         let mut ca = CaptureAnalyzer {
             program: stmts,
             captures: HashMap::new(),
@@ -717,22 +717,27 @@ impl<'a> CodeGen<'a> {
                 let idx = self.mb.func_name_to_idx.get(full_name).unwrap();
                 self.compile_fn_def(full_name, *idx, f.params, f.body, &f.caps)?;
             }
-
-            let (idx, f) = self
-                .mb
-                .module
-                .load_function(MODULE_INIT)
-                .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
-
+            
             self.reset_for_function();
             self.gen_stmts(stmts, &mut scope)?;
             self.emit_implicit_return();
-
+            
             self.resolve_patches()?;
-
+            
             let exn_table = ExceptionTable {
                 entries: std::mem::take(&mut self.exn_entries),
             };
+
+            // let (idx, _) = self
+            //     .mb
+            //     .module
+            //     .load_function(MODULE_INIT)
+            //     .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
+
+            
+            let idx = self.mb.add_function(format!("<REPL>{}", self.mb.module.functions.len()).as_str(), 0);
+            *new_idx = idx;
+
             self.mb.finish_function_with_lines(
                 idx,
                 std::mem::take(&mut self.bc.code),

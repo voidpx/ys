@@ -1,0 +1,11 @@
+fn f1() {
+   //print("in f1()")
+   fn f2() {
+      //print("in f2()")
+      return f1
+    }
+   return f2
+}
+print(f1())
+
+
