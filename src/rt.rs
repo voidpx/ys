@@ -930,7 +930,7 @@ pub struct Closure {
     pub upvalues: Vec<Value>,
 }
 
-pub type Destructor<T> = fn(&mut T);
+pub type Destructor<T> = fn(&mut T) -> usize;
 
 /// native method borrows this and args, but moves the return value to the caller
 pub type NativeMethod = fn(Value, &[Value]) -> YsResult<CallResult>;
@@ -963,7 +963,7 @@ pub struct YsObjectType<T: Sized + 'static> {
     obj: YsObject<()>,
     pub vt: u8, // VT_XXX
     pub name: &'static str,
-    pub destructor: Option<Destructor<T>>,
+    pub destructor: Option<Destructor<YsObject<T>>>,
     pub methods_ref: HashMap<&'static str, u32>,
     pub methods: Vec<NativeMethod>,
     pub get_attr: Option<fn(Value, Value) -> YsResult<Option<Value>>>,
@@ -1040,16 +1040,17 @@ impl<T: Sized + 'static> YsObjectType<T> {
     pub fn alloc_object(&self, v: T) -> &mut YsObject<T> {
         let p = Box::new(YsObject::new(v, self));
         let r = Box::leak(p);
+        println!("allocated({} @ {:#x}), size: {}", self.name(), r as *const YsObject<T> as usize, size_of_val(&*r));
         r
     }
 
     pub fn free_object(&self, o: &mut YsObject<T>) {
-        if let Some(d) = self.destructor {
-            let v = unsafe { &mut *o.obj.get() };
-            d(v);
-        }
-        // drop
-        let _ = unsafe { Box::from_raw(o as *mut YsObject<T>) };
+        // heap object must have a destructor that takes care of freeing the memory
+        // because only the type instance knows the concrete type to free
+        let tp = o.get_type().name().to_string();
+        let addr = o as *const YsObject<T> as usize;
+        let freed = self.destructor.unwrap()(o);
+        println!("freed ({} @ {:#x}, size: {}", tp, addr, freed);
     }
 
     pub fn load_method(&self, obj: Value, key: Value) -> YsResult<Option<Value>> {
@@ -2115,6 +2116,12 @@ impl StringType {
     fn iter_next(this: Value) -> YsResult<CallResult> {
         StrType::iter_next(this)
     }
+
+    #[destructor]
+    fn destructor(o: &mut YsObject<String>) -> usize {
+        let b= unsafe {Box::from_raw(o as *mut YsObject<String>)};
+        size_of_val(&*b)
+    }
 }
 
 // for the macro to work
@@ -2163,17 +2170,21 @@ impl ObjectType {
     }
 
     #[destructor]
-    fn destructor(m: &mut Obj) {
+    fn destructor(o: &mut YsObject<Obj>) -> usize {
+        let m = o.get_object();
         m.iter().for_each(|(_, v)| {
             v.put();
         });
+        // drop
+        let b = unsafe {Box::from_raw(o as *mut YsObject<Obj>)};
+        size_of_val(&*b)
     }
 
     #[gc_mark]
     fn gc_mark(this: Value) -> YsResult<()>{
         let m = this.get_object()?;
         m.iter().for_each(|(_, v)| {
-            
+            gc::mark_value(*v);
         });
         Ok(())
     }
@@ -2222,7 +2233,8 @@ impl ObjectType {
 #[ys_type(UpValue, "UpValue", VT_UPVALUE)]
 impl UpValueType {
     #[destructor]
-    fn destructor(v: &mut UpValue) {
+    fn destructor(o: &mut YsObject<UpValue>) -> usize {
+        let v = o.get_object();
         match v {
             UpValue::Closed(v) => {
                 v.put();
@@ -2238,6 +2250,8 @@ impl UpValueType {
                 *uv = Value::null();
             }
         }
+        let b = unsafe {Box::from_raw(o as *mut YsObject<UpValue>)};
+        size_of_val(&*b)
     }
 
     #[gc_mark]
@@ -2256,10 +2270,13 @@ impl UpValueType {
 #[ys_type(Closure, "Closure", VT_CLOSURE)]
 impl ClosureType {
     #[destructor]
-    fn destructor(v: &mut Closure) {
+    fn destructor(o: &mut YsObject<Closure>) -> usize {
+        let v = o.get_object();
         v.upvalues.iter_mut().for_each(|v| {
             v.put();
         });
+        let b = unsafe {Box::from_raw(o as *mut YsObject<Closure>)};
+        size_of_val(&*b)
     }
 
     #[gc_mark]
@@ -2366,10 +2383,13 @@ impl ArrayType {
     }
 
     #[destructor]
-    fn destructor(v: &mut Array) {
+    fn destructor(o: &mut YsObject<Array>) -> usize {
+        let v = o.get_object();
         v.iter().for_each(|v| {
             v.put();
         });
+        let b = unsafe {Box::from_raw(o as *mut YsObject<Array>)};
+        size_of_val(&*b)
     }
 
     #[gc_mark]
@@ -2548,6 +2568,12 @@ impl ByteArrayType {
         let b = this.get_byte_array()?;
         let s = String::from_utf8(b.clone()).map_err(|e| argument_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(Some(Value::string(s))))
+    }
+
+    #[destructor]
+    fn destructor(o: &mut YsObject<ByteArray>) -> usize {
+        let b = unsafe {Box::from_raw(o as *mut YsObject<ByteArray>)};
+        size_of_val(&*b)
     }
 }
 
@@ -2790,7 +2816,8 @@ impl IteratorType {
     }
 
     #[destructor]
-    fn destructor(v: &mut Iterator) {
+    fn destructor(o: &mut YsObject<Iterator>) -> usize {
+        let v = o.get_object();
         if let Some(f) = &v.func {
             match f {
                 IterFunc::Map(f) | IterFunc::Filter(f) => {
@@ -2808,6 +2835,8 @@ impl IteratorType {
             d(&v.state);
         }
         v.source.put();
+        let b = unsafe {Box::from_raw(o as *mut YsObject<Iterator>)};
+        size_of_val(&*b)
     }
 
     #[gc_mark]
@@ -2872,10 +2901,23 @@ impl RangeType {
         it.state.state = (cur + r.step) as *const ();
         Ok(CallResult::Return(Some(Value::array(ret))))
     }
+
+    #[destructor]
+    fn destructor(o: &mut YsObject<Range>) -> usize {
+        let b = unsafe {Box::from_raw(o as *mut YsObject<Range>)};
+        size_of_val(&*b)
+    }
 }
 
 #[ys_type(YsError, "Error", VT_ERROR)]
-impl YsErrorType {}
+impl YsErrorType {
+
+    #[destructor]
+    fn destructor(o: &mut YsObject<YsError>) -> usize {
+        let b = unsafe {Box::from_raw(o as *mut YsObject<YsError>)};
+        size_of_val(&*b)
+    }
+}
 
 #[inline]
 pub fn check_args(args: &[Value], expected: usize) -> YsResult<()> {

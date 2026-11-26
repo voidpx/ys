@@ -1,7 +1,7 @@
 use std::{
     cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, sync::{
-        Arc, Condvar, Mutex, RwLock, atomic::{
-            AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release, SeqCst},
+        Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::{
+            AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     }, thread::{self, JoinHandle, sleep}, time::Duration,
 };
@@ -81,6 +81,7 @@ pub struct YsThread {
     handle: Option<JoinHandle<()>>,
     cur_yr: Option<Arc<YsRoutine>>,
     state: YsThreadState,
+    worker: bool, // true if it executes yr, false otherwise
 }
 
 impl YsThread {
@@ -90,7 +91,8 @@ impl YsThread {
             cur_yr: None,
             id: THREAD_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             vm,
-            state: YsThreadState::Running
+            state: YsThreadState::Running,
+            worker: false
         }
     }
 }
@@ -120,14 +122,23 @@ pub struct GC {
     gc_done: Monitored<bool>,
 
     gc_needed: Monitored<bool>,
+    rounds: AtomicU64,
+    running_workers: AtomicU32,
 }
 
 impl GC {
     pub fn new() -> Self {
-        Self {gc_requested: AtomicBool::new(false), gc_cond: Monitored::new(0), gc_done: Monitored::new(true), gc_needed: Monitored::new(false)}
+        Self {
+            gc_requested: AtomicBool::new(false), 
+            gc_cond: Monitored::new(0), 
+            gc_done: Monitored::new(true), 
+            gc_needed: Monitored::new(false),
+            rounds: AtomicU64::new(0),
+            running_workers: AtomicU32::new(0),
+        }
     }
 
-    pub fn kick_gc(&self) {
+    fn kick_gc(&self) {
         self.gc_needed.do_mut(|n| *n = true, Notify::One);
     }
 }
@@ -185,24 +196,14 @@ impl RunQueue {
     pub fn next_yr_timeout(&self, d: Option<Duration>) -> Option<Arc<YsRoutine>> {
         let ctid = cur_thread_id();
         let vm = cur_vm();
-        let mut l = self.q.lock().unwrap();
+        let mut l: MutexGuard<'_, VecDeque<Arc<YsRoutine>>> = self.q.lock().unwrap();
         loop {
-            if vm.gc.gc_requested.load(Relaxed) {
-                vm.gc.gc_cond.do_mut(|_|{
-                    do_with_cur_thread(|t| {
-                        t.state = Parked;
-                    });
-                }, Notify::One);
-
-                // wait until gc is off
-                vm.gc.gc_done.wait_until(|d| {
-                    *d
-                });
-                
-                do_with_cur_thread(|t| {
-                    t.state = Running;
-                });
-            }
+            l = vm.gc_check(|lock|{
+                drop(lock);
+            },
+             || {
+                self.q.lock().unwrap()
+             }, l);
             let found: Option<usize> = l.iter().position(|r| {
                 Some(r.state().exec_thread_id)
                     .filter(|&tid| tid < 0 || tid as u64 == ctid)
@@ -218,26 +219,20 @@ impl RunQueue {
                 self.cond.notify_one();
             }
 
-            self.waiters.fetch_add(1, Acquire);
-            vm.gc.gc_cond.do_mut(|_|{
-                do_with_cur_thread(|t| {
-                    t.state = Blocked;
-                });
-            }, Notify::One);
-            if let Some(to) = d {
-                let ret = self.cond.wait_timeout(l, to).unwrap();
-                let r = ret.1;
-                if r.timed_out() {
-                    return None;
+            let wr = vm.worker_wait(|lock| -> (MutexGuard<'_, VecDeque<Arc<YsRoutine>>>, bool) {
+                if let Some(to) = d {
+                    let ret = self.cond.wait_timeout(lock, to).unwrap();
+                    let r = ret.1;
+                    (ret.0, r.timed_out())
+                } else {
+                    (self.cond.wait(lock).unwrap(), false)
                 }
-                l = ret.0;
-            } else {
-                l = self.cond.wait(l).unwrap();
+            }, l);
+
+            if wr.1 {
+                return None;
             }
-            do_with_cur_thread(|t| {
-                t.state = Running;
-            });
-            self.waiters.fetch_sub(1, Release);
+            l = wr.0;
             
         }
     }
@@ -247,18 +242,15 @@ impl RunQueue {
         self.next_yr_timeout(None).unwrap()
     }
 
-    pub fn enqueue_kick_worker(&self, r: Arc<YsRoutine>) {
-        self.enqueue(r, true);
-    }
-
-    pub fn enqueue(&self, r: Arc<YsRoutine>, kick_worker: bool) {
+    pub fn enqueue(&self, r: Arc<YsRoutine>) {
         r.state().state = Runnable;
         let mut l = self.q.lock().unwrap();
         // println!("enqueueing yr: {}", r.id);
         l.push_back(r);
         self.yrs.fetch_add(1, Relaxed);
-        if kick_worker && self.waiters.load(Acquire) == 0
-            && cur_vm().workers.read().unwrap().len()
+        let vm = cur_vm();
+        if !vm.gc_requested() && self.waiters.load(Acquire) == 0
+            && vm.workers.read().unwrap().len()
                 < thread::available_parallelism().unwrap().get()
         {
             // no one is waiting
@@ -365,7 +357,7 @@ impl YsVM {
         );
 
         if add_to_runq {
-            self.runq.enqueue_kick_worker(r.clone());
+            self.runq.enqueue(r.clone());
         }
         Ok(r.clone())
     }
@@ -515,36 +507,132 @@ impl YsVM {
         self.register_mloader(&NATIVE_MODULE_LOADER);
     }
 
-    pub fn gc(self: &Arc<Self>) {
-        // stop the world
-        let cur_tid = cur_thread_id();
-        {
-            self.gc.gc_done.do_mut(|d| *d = false, Notify::None);
-            self.gc.gc_requested.store(true, Release);
-            self.gc.gc_cond.wait_until(|_| {
-                let all_stopped = !{
-                    let l = self.workers.read().unwrap();
-                    l.iter().any(|(id, t)| {
-                        *id != cur_tid && t.lock().unwrap().state == YsThreadState::Running
-                    })
-                };
-                all_stopped
+    #[inline]
+    pub fn gc_requested(self: &Arc<Self>) -> bool {
+        self.gc.gc_requested.load(SeqCst)
+    }
+
+    #[inline]
+    pub fn gc_rounds(self: &Arc<Self>) -> u64 {
+        self.gc.rounds.load(Relaxed)
+    }
+
+    #[inline]
+    pub fn kick_gc(self: &Arc<Self>) {
+        self.gc.kick_gc();
+    }
+
+    /// if gc was requested, then calls b(l) and wait until gc is done, and then return a(), otherwise return l directly
+    fn gc_check<B, A, L>(self: &Arc<Self>, b: B, a: A, l: L) -> L
+    where
+        B: Fn(L),
+        A: Fn() -> L
+    {
+        let mut r= l;
+        while self.gc_requested() {
+            b(r);
+            do_with_cur_thread(|t| {
+                t.state = Parked;
             });
+
+            self.workers_stopped();
+
+            // notify gc
+            self.gc.gc_cond.do_mut(|c|{}, Notify::One);
+            
+            // wait until gc is done
+            self.gc.gc_done.wait_until(|c|  *c);
+
+            do_with_cur_thread(|t| {
+                t.state = Running;
+            });
+            self.workers_resume();
+            r = a();
         }
 
+        r
+
+    }
+
+    fn worker_wait<F, A, R>(self: &Arc<Self>, wait_fn: F, a: A) -> R
+    where F: FnOnce(A) -> R
+    {
+
+        self.runq.waiters.fetch_add(1, Acquire);
+        // entering blocked state
+        self.enter_blocked();
+        
+        let r = wait_fn(a);
+
+        self.leave_blocked();
+        self.runq.waiters.fetch_sub(1, Release);
+        r
+    }
+
+    /// current thread is about to be blocked, i.e waiting for something to wake it up
+    fn enter_blocked(self: &Arc<Self>)
+    {
+        do_with_cur_thread(|t| {
+            t.state = YsThreadState::Blocked;
+        });
+        self.workers_stopped();
+        if self.gc_requested() {
+            self.gc.gc_cond.notify(Notify::One);
+        }
+    }
+
+    /// current thread is leaving blocked state, i.e become running again
+    fn leave_blocked(self: &Arc<Self>)
+    {
+        do_with_cur_thread(|t| {
+            t.state = YsThreadState::Running;
+        });
+        self.workers_resume();
+    }
+
+    #[inline]
+    fn workers_resume(self: &Arc<Self>) {
+        self.gc.running_workers.fetch_add(1, Relaxed);
+    }
+
+    #[inline]
+    fn workers_stopped(self: &Arc<Self>) {
+        self.gc.running_workers.fetch_sub(1, Relaxed);
+    }
+
+    pub fn gc(self: &Arc<Self>) {
+        // stop the world
+        let is_worker = do_with_cur_thread(|t| t.worker);
+        self.gc.gc_done.do_mut(|d| *d = false, Notify::None);
+        // set flag, no new worker will be created until gc is done
+        self.gc.gc_requested.store(true, SeqCst);
+        let rw: u32 = if is_worker {1} else {0};
+
+        // wait until all other workers are stopped
+        self.gc.gc_cond.wait_until(|_| {
+            self.gc.running_workers.load(Relaxed) == rw
+        });
+
         // scan & mark & swipe
-        self.ys_routines.do_mut(|m| {
+        self.ys_routines.do_read(|m| {
             m.iter().for_each(|(_, r)| gc::scan_yr(r));
-        }, Notify::None);
+        });
         gc::swipe(&self.heap);
 
-        // resume
+        self.gc.rounds.fetch_add(1, Relaxed);
+
         self.gc.gc_requested.store(false, Release);
-        self.gc.gc_done.do_mut(|d| *d = true, Notify::All);
+        // resume
+        self.gc.gc_done.do_mut(
+            |d|
+            {
+                *d = true;
+            }, 
+            Notify::All);
         
     }
 
-    fn start_gc_thread(self: &Arc<Self>) {
+    fn gc_thread(self: &Arc<Self>) {
         self.new_thread(||{
             let vm = cur_vm();
             loop {
@@ -560,8 +648,12 @@ impl YsVM {
 
     /// first thing to do when a vm starts running
     fn init(self: &Arc<Self>) {
-        // set the thread for the vm
-        let t = Arc::new(Mutex::new(YsThread::new(self.clone())));
+        // special handling for main thread
+        let mut th = YsThread::new(self.clone());
+        th.worker = true; // main thread is also a worker
+        self.workers_resume();
+        let t = Arc::new(Mutex::new(th));
+        // thread local ref
         CUR_THREAD.set(Some(t.clone()));
         {
             let mut l = self.workers.write().unwrap();
@@ -578,7 +670,7 @@ impl YsVM {
             // TODO: register other native modules
         });
         if self.config.auto_gc {
-            self.start_gc_thread();
+            // self.gc_thread();
         }
     }
 
@@ -596,10 +688,10 @@ impl YsVM {
         self.init();
         // load executes the module
         let r = self.load_module(mod_path);
-        self.handle_mod_load_result(r)
+        self.handle_main_mod_result(r)
     }
 
-    fn handle_mod_load_result(self: &Arc<Self>, r: YsResult<(LoadedModule, usize, Option<Value>)>) -> u8 {
+    fn handle_main_mod_result(self: &Arc<Self>, r: YsResult<(LoadedModule, usize, Option<Value>)>) -> u8 {
         let m = if let Err(e) = r {
             self.handle_mod_err(e);
             return 1;
@@ -624,7 +716,7 @@ impl YsVM {
     pub fn run_module(self: Arc<Self>, module: &'static Module) -> u8 {
         self.init();
         let r = self.init_add_module(module, None);
-        self.handle_mod_load_result(r)
+        self.handle_main_mod_result(r)
     }
 
     fn return_value(&self, ret: Option<Value>) -> u8 {
@@ -697,6 +789,8 @@ impl YsVM {
     pub fn new_worker(self: &Arc<Self>) {
         let t = self.new_thread(|| {
             let v = cur_vm();
+            do_with_cur_thread(|t| t.worker = true);
+            v.workers_resume(); // one running worker
             loop {
                 let y = v.runq.next_yr();
                 _ = v.run_yr(y, false);
@@ -831,7 +925,7 @@ impl YsVM {
             {
                 if self.gc.gc_requested.load(Relaxed) {
                     // put it back into the runq, resume after gc completes
-                    self.runq.enqueue(yr.clone(), false);
+                    self.runq.enqueue(yr.clone());
                     return Ok(());
                 }
                 let ret = self.step(&mut r.stack, &mut r.call_stack);
@@ -871,7 +965,7 @@ impl YsVM {
                 }
                 if !no_yield && steps >= self.config.sched_quota && self.runq.yrs.load(Relaxed) > 0
                 {
-                    self.runq.enqueue(yr.clone(), false);
+                    self.runq.enqueue(yr.clone());
                     return Ok(()); // yield to next routine
                 }
             }

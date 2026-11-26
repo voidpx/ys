@@ -85,13 +85,11 @@ impl YsRoutine {
     }
 
     pub fn wake_up(self: &Arc<Self>) {
-        let kick_gc;
         {
             let _lock = self.lock();
             assert!(self.state().state == Waiting);
-            kick_gc = self.state().exec_thread_id == -1;
         }
-        cur_vm().runq.enqueue(self.clone(), kick_gc);
+        cur_vm().runq.enqueue(self.clone());
     }
 
     /// lock() was held when entering
@@ -157,6 +155,6 @@ pub struct YrWait {
 
 impl YrWait {
     pub fn wakeup(self) {
-        cur_vm().runq.enqueue_kick_worker(self.yr);
+        cur_vm().runq.enqueue(self.yr);
     }
 }

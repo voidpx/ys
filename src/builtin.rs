@@ -40,11 +40,16 @@ impl Builtin {
         Ok(CallResult::Return(None))
     }
 
+    #[native("getGCRounds")]
+    fn get_gc_rounds(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+        let r = vm.gc_rounds();
+        Ok(CallResult::Return(Some(Value::int(r as i64))))
+    }
+
     #[native("getHeapObjectCount")]
     fn get_heap_objects(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
         let c = vm.heap.len();
         Ok(CallResult::Return(Some(Value::int(c as i64))))
-    
     }
 
     #[native("printHeapDump")]

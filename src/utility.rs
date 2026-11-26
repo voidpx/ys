@@ -1,4 +1,4 @@
-use std::sync::{Condvar, Mutex};
+use std::{sync::{Condvar, Mutex}, time::Duration};
 
 use crate::rt::YsResult;
 
@@ -23,14 +23,67 @@ impl<T> Monitored<T> {
         }
     }
 
-    pub fn wait_until<F>(&self, cond: F)
+    pub fn do_once_notify_and_wait_until<A, F>(&self, a: A, notify: Notify, cond: F)
+    where
+        A: FnOnce(),
+        F: Fn(&mut T) -> bool,
+    {
+        let mut l = self.mutex.lock().unwrap();
+        a();
+        match notify {
+            Notify::All => self.queue.notify_all(),
+            Notify::One => self.queue.notify_one(),
+            Notify::None => {}
+        }
+        while !cond(&mut *l) {
+            l = self.queue.wait(l).unwrap();
+        }
+    }
+
+    pub fn wait_until_after_do<F, A>(&self, cond: F, a: A)
     where
         F: Fn(&mut T) -> bool,
+        A: FnOnce(&mut T)
     {
         let mut l = self.mutex.lock().unwrap();
         while !cond(&mut *l) {
             l = self.queue.wait(l).unwrap();
         }
+        a(&mut *l);
+    }
+
+    pub fn do_and_wait_until<A, F>(&self, a: A, cond: F)
+    where
+        A: FnOnce(&mut T),
+        F: Fn(&mut T) -> bool,
+    {
+        let mut l = self.mutex.lock().unwrap();
+        a(&mut *l);
+        while !cond(&mut *l) {
+            l = self.queue.wait(l).unwrap();
+        }
+    }
+
+    pub fn wait_until_poll<F>(&self, cond: F, poll_interval: Option<Duration>)
+    where
+        F: Fn(&mut T) -> bool,
+    {
+        let mut l = self.mutex.lock().unwrap();
+        while !cond(&mut *l) {
+            if let Some(t) = poll_interval {
+                l = self.queue.wait_timeout(l, t).unwrap().0;
+            } else {
+                l = self.queue.wait(l).unwrap();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn wait_until<F>(&self, cond: F)
+    where
+        F: Fn(&mut T) -> bool,
+    {
+        self.wait_until_poll(cond, None);
     }
 
     pub fn do_mut<F>(&self, f: F, notify: Notify)
@@ -43,6 +96,45 @@ impl<T> Monitored<T> {
             Notify::All => self.queue.notify_all(),
             Notify::One => self.queue.notify_one(),
             Notify::None => {}
+        }
+    }
+
+    /// notify without holding the mutex
+    pub fn notify(&self, n: Notify) {
+        match n {
+            Notify::All => self.queue.notify_all(),
+            Notify::One => self.queue.notify_one(),
+            _ => {}
+        }
+    }
+
+    pub fn notify_and_wait_until<F>(&self, n: Notify, cond: F) 
+    where
+        F: Fn(&mut T) -> bool,
+    {
+        let mut l = self.mutex.lock().unwrap();
+        match n {
+            Notify::All => self.queue.notify_all(),
+            Notify::One => self.queue.notify_one(),
+            _ => {}
+        }
+        while !cond(&mut *l) {
+            l = self.queue.wait(l).unwrap();
+        }
+    }
+
+    pub fn do_notify_if<F>(&self, f: F, notify: Notify)
+    where
+        F: FnOnce(&mut T) -> bool,
+    {
+        let mut l = self.mutex.lock().unwrap();
+        let r = f(&mut *l);
+        if r {
+            match notify {
+                Notify::All => self.queue.notify_all(),
+                Notify::One => self.queue.notify_one(),
+                Notify::None => {}
+            }
         }
     }
 

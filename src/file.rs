@@ -8,7 +8,7 @@ use std::{
 use ys_macros::{native_module, ys_type};
 
 use crate::{
-    argument_error, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_OPAQUE, Value, YsObjectType, YsResult}, runtime_error, vm::YsVM,
+    argument_error, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_OPAQUE, Value, YsObject, YsObjectType, YsResult}, runtime_error, vm::YsVM,
 };
 
 #[derive(Debug)]
@@ -56,8 +56,11 @@ impl FileType {
     }
 
     #[destructor]
-    fn drop(file: &mut YsFile) {
+    fn drop(o: &mut YsObject<YsFile>) -> usize {
+        let file = o.get_object();
         file.file.take();
+        let b = unsafe {Box::from_raw(o as *mut YsObject<YsFile>)};
+        size_of_val(&*b)
     }
 }
 

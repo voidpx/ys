@@ -168,6 +168,9 @@ impl Heap {
     }
 
     pub fn alloc<T>(&self, v :T, tp: &'static YsObjectType<T>) -> &'static mut YsObject<T> {
+        if self.len() > self.gc_threshold as usize {
+            cur_vm().kick_gc();
+        }
         let ret = {
             let _lock = self.lock.write().unwrap();
             let r = tp.alloc_object(v);
@@ -178,9 +181,6 @@ impl Heap {
             l.add(&mut r.node);
             r
         };
-        if self.len() > self.gc_threshold as usize {
-            cur_vm().gc.kick_gc();
-        }
         ret
     }
 
