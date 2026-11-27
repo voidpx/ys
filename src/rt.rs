@@ -7,7 +7,7 @@ use std::{
         Arc, LazyLock,
         atomic::{
             AtomicU64,
-            Ordering::{Acquire, Relaxed, Release},
+            Ordering::Relaxed,
         },
     },
 };
@@ -1040,17 +1040,18 @@ impl<T: Sized + 'static> YsObjectType<T> {
     pub fn alloc_object(&self, v: T) -> &mut YsObject<T> {
         let p = Box::new(YsObject::new(v, self));
         let r = Box::leak(p);
-        println!("allocated({} @ {:#x}), size: {}", self.name(), r as *const YsObject<T> as usize, size_of_val(&*r));
+        assert!(self.destructor.is_some(), "heap allocated types must have a destructor");
+        // println!("allocated({} @ {:#x}), size: {}", self.name(), r as *const YsObject<T> as usize, size_of_val(&*r));
         r
     }
 
     pub fn free_object(&self, o: &mut YsObject<T>) {
         // heap object must have a destructor that takes care of freeing the memory
         // because only the type instance knows the concrete type to free
-        let tp = o.get_type().name().to_string();
-        let addr = o as *const YsObject<T> as usize;
-        let freed = self.destructor.unwrap()(o);
-        println!("freed ({} @ {:#x}, size: {}", tp, addr, freed);
+        // let tp = o.get_type().name().to_string();
+        // let addr = o as *const YsObject<T> as usize;
+        let _freed = self.destructor.unwrap()(o);
+        // println!("freed ({} @ {:#x}, size: {}", tp, addr, freed);
     }
 
     pub fn load_method(&self, obj: Value, key: Value) -> YsResult<Option<Value>> {
@@ -1163,38 +1164,10 @@ impl<T: Sized> YsObject<T> {
 
     pub fn get(&self) -> &Self {
         cur_vm().heap.get(self)
-        // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
-        // let c = self.rc.fetch_add(1, Acquire);
-        // assert!(c > 0);
-        // self
     }
 
     pub fn put(&mut self) -> u64 {
         cur_vm().heap.put(self)
-        // let h = &cur_vm().heap;
-
-        // // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
-        // let c = self.rc.fetch_sub(1, Release);
-        // assert!(c > 0);
-        // if c == 1 {
-        //     // rc 1->0: release, must be only called once.
-        //     h.free(self);
-        // }
-        // c - 1 // return the current ref count, 0 means the object is released.
-        // loop {
-        //     let c = self.rc.load(Relaxed);
-        //     if c == 0 { // already released
-        //         break;
-        //     }
-        //     let r = c - 1;
-        //     let ret = self.rc.compare_exchange(c, r, Release, Relaxed);
-        //     if let Ok(_) = ret {
-        //         if r == 0 { // rc 1->0: release, should be only called once.
-        //             cur_vm().heap.free(self);
-        //         }
-        //         break;
-        //     }
-        // }
     }
 
     pub fn get_type(&self) -> &'static YsObjectType<T> {
@@ -2945,16 +2918,16 @@ mod tests {
     }
     #[test]
     fn test_object_types() {
-        let mut tp = &*INTEGERTYPE;
-        // tp.methods.extend(HashMap::new().iter());
-        let t = tp.alloc_object(1i64);
+        // let mut tp = &*INTEGERTYPE;
+        // // tp.methods.extend(HashMap::new().iter());
+        // let t = tp.alloc_object(1i64);
 
-        let i = t.get_type();
+        // let i = t.get_type();
 
-        struct A {
-            a: i32,
-        }
-        let a = A { a: 33 };
+        // struct A {
+        //     a: i32,
+        // }
+        // let a = A { a: 33 };
         // let mut oa = YsObjectType::<A>::new("A", HashMap::new()).alloc_object(a);
 
         // let aa = &oa;

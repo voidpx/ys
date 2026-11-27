@@ -115,12 +115,12 @@ impl Heap {
                 self.free(r);
             }
         }
+       
         unsafe {
             &mut *self.swiped.get()   
         }.clear();
-
         self.swiping.set(false);
-
+        
         // clear the mark flag
         let mut p = unsafe {
             &*l.head

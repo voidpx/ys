@@ -1,38 +1,55 @@
 yr (||{
 	let o = {a:"in yr1"}
-	for {
+	for i in 0..100 {
 		let x = {x:1}
 		x.y = x
-		print(o)
-		sleep(1000)
+		x.o = o
+		let a = [1, 1];
+		a[0] = a;
+		//print(o)
+		sleep(100)
 	}
 })()
 
 yr (||{
 	let o = {a:"in yr2"}
-	for {
+	for  i in 0..100 {
 		let x = {x:1}
 		x.y = x
-		print(o);
-		sleep(1000)
+		x.o = o
+		let a = [1, x];
+		a[0] = a;
+		//print(o);
+		sleep(100)
 	}
 })()
 
 yr (||{
 	let o = {a:"in yr3"}
-	for {
+	for  i in 0..100 {
 		let x = {x:1}
 		x.y = x
-		print(o);
-		sleep(1000)
+		x.o = o
+
+		let a = [1, x];
+		a[0] = a;
+		//print(o);
+		sleep(100)
 	}
 })()
 
 yr (|| {
 
 	for {
+		//{
+		//	let o = {}
+		//	o.o = o
+		//	let a = [o]
+		//	a.push(a)
+		//}
 		sleep(3000)
-		print("running gc..., heap objects: ", getHeapObjectCount())
+		print("running gc..., rounds: ", getGCRounds(), ", heap objects: ", getHeapObjectCount())
+		//printHeapDump()
 		gc()
 		print("gc done, heap objects: ", getHeapObjectCount())
 	}

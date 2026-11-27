@@ -1,9 +1,9 @@
 use std::{
-    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, ops::DerefMut, sync::{
+    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::{
-            AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst},
+            AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-    }, thread::{self, JoinHandle, sleep}, time::Duration,
+    }, thread::{self, JoinHandle}, time::Duration,
 };
 
 use crate::{
@@ -67,7 +67,7 @@ impl ModuleList {
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum YsThreadState {
     Running,
     Blocked,
@@ -76,6 +76,13 @@ pub enum YsThreadState {
 
 // #[derive(Debug)]
 pub struct YsThread {
+    inner: UnsafeCell<YsThreadInner>
+}
+
+unsafe impl Send for YsThread {}
+unsafe impl Sync for YsThread {}
+
+pub struct YsThreadInner {
     id: u64,
     vm: Arc<YsVM>,
     handle: Option<JoinHandle<()>>,
@@ -85,23 +92,55 @@ pub struct YsThread {
 }
 
 impl YsThread {
-    pub fn new(vm: Arc<YsVM>) -> Self {
-        Self {
+
+    /// worker = true if it executes yrs
+    pub fn new(vm: Arc<YsVM>, worker: bool) -> Self {
+        Self {inner: UnsafeCell::new(YsThreadInner {
             handle: None,
             cur_yr: None,
             id: THREAD_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             vm,
             state: YsThreadState::Running,
-            worker: false
-        }
+            worker
+        })}
     }
+
+    fn get_ref(&self) -> &mut YsThreadInner {
+        unsafe {&mut *self.inner.get()}   
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.get_ref().id
+    }
+
+    #[inline]
+    pub fn handle(&self) -> &mut Option<JoinHandle<()>> {
+        &mut self.get_ref().handle
+    }
+
+    #[inline]
+    pub fn cur_yr(&self) -> &Option<Arc<YsRoutine>> {
+        &self.get_ref().cur_yr
+    }
+
+    #[inline]
+    pub fn state(&self) -> YsThreadState {
+        self.get_ref().state
+    }
+
+    #[inline]
+    pub fn is_worker(&self) -> bool {
+        self.get_ref().worker
+    }
+
 }
 
 // #[derive(Debug)]
 pub struct YsVM {
     pub heap: Heap,
 
-    pub workers: RwLock<HashMap<u64, Arc<Mutex<YsThread>>>>,
+    pub workers: RwLock<HashMap<u64, Arc<YsThread>>>,
     pub modules: RwLock<ModuleList>,
 
     // mutate only before any new threads are started
@@ -148,14 +187,17 @@ unsafe impl Sync for YsVM {}
 
 pub fn do_with_cur_thread<F, R>(f: F) -> R
 where
-    F: FnOnce(&mut YsThread) -> R,
+    F: FnOnce(&mut YsThreadInner) -> R,
 {
     let mut result: Option<R> = None;
     CUR_THREAD.with_borrow(|t| {
         let a = t.as_ref().unwrap();
-        let mut l = a.lock().unwrap();
-        result = Some(f(l.deref_mut()));
+        let r = unsafe {
+            &mut *a.inner.get()   
+        };
+        result = Some(f(r));
     });
+
     result.unwrap()
 }
 
@@ -261,7 +303,7 @@ impl RunQueue {
 }
 
 thread_local! {
-    static CUR_THREAD: RefCell<Option<Arc<Mutex<YsThread>>>> = RefCell::new(None);
+    static CUR_THREAD: RefCell<Option<Arc<YsThread>>> = RefCell::new(None);
 
 }
 
@@ -643,24 +685,24 @@ impl YsVM {
                 // println!("gc thread: done");
                 vm.gc.gc_needed.do_mut(|n| *n = false, Notify::None);
             }
-        });
+        }, false);
     }
 
     /// first thing to do when a vm starts running
     fn init(self: &Arc<Self>) {
-        // special handling for main thread
-        let mut th = YsThread::new(self.clone());
-        th.worker = true; // main thread is also a worker
-        self.workers_resume();
-        let t = Arc::new(Mutex::new(th));
+        // special handling for main thread which is also a worker
+        let th = YsThread::new(self.clone(), true);
+        // count myself in
+        self.gc.running_workers.fetch_add(1, Relaxed);
+        let t = Arc::new(th);
         // thread local ref
         CUR_THREAD.set(Some(t.clone()));
         {
             let mut l = self.workers.write().unwrap();
-            l.insert(t.lock().unwrap().id, t.clone());
+            l.insert(t.id(), t);
         }
         start_event_poller(|f| {
-            self.new_thread(f);
+            self.new_thread(f, false);
         });
         self.register_std();
 
@@ -762,26 +804,26 @@ impl YsVM {
             .wait_until(|rs| rs.values().all(|r| r.state().state == Stopped));
     }
 
-    fn new_thread<F>(self: &Arc<Self>, f: F) -> Arc<Mutex<YsThread>>
+    fn new_thread<F>(self: &Arc<Self>, f: F, worker: bool) -> Arc<YsThread>
     where
         F: FnOnce() -> () + Send + 'static,
     {
-        let t = Arc::new(Mutex::new(YsThread::new(self.clone())));
+        let t = Arc::new(YsThread::new(self.clone(), worker));
         {
             let t2 = t.clone();
-            let mut locked = t.lock().unwrap();
-            let th = &mut *locked;
+            // let mut locked = t.lock().unwrap();
+            let th = t.handle();
             let jh = thread::spawn(move || {
                 CUR_THREAD.set(Some(t2.clone()));
                 {
                     // wait until the parent returns to continue so that
                     // YsThread is fully initialized (by the parent) when any of the code
                     // run in this thread gets to see it
-                    let _wait = t2.lock().unwrap();
+                    // let _wait = t2.lock().unwrap();
                 }
                 f();
             });
-            th.handle = Some(jh);
+            th.replace(jh);
         }
         t
     }
@@ -790,14 +832,14 @@ impl YsVM {
         let t = self.new_thread(|| {
             let v = cur_vm();
             do_with_cur_thread(|t| t.worker = true);
-            v.workers_resume(); // one running worker
+            v.gc.running_workers.fetch_add(1, Relaxed); // one running worker
             loop {
                 let y = v.runq.next_yr();
                 _ = v.run_yr(y, false);
             }
-        });
+        }, true);
         let mut l = self.workers.write().unwrap();
-        l.insert(t.lock().unwrap().id, t.clone());
+        l.insert(t.id(), t.clone());
     }
 
     pub fn call_func(

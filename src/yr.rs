@@ -1,6 +1,6 @@
 use std::{cell::UnsafeCell, sync::{Arc, Mutex, MutexGuard}};
 
-use crate::{error::YsError, rt::{CallStack, Callable, Stack, StackFrame, StackTrace, Value, YsResult}, vm::cur_vm, yr::YrState::{Runnable, Waiting}};
+use crate::{error::YsError, rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult}, vm::cur_vm, yr::YrState::{Runnable, Waiting}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
