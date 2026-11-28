@@ -5,7 +5,7 @@ use std::{
 use ys_macros::native_module;
 
 use crate::{
-    argument_error, error::YsError, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_HEAP_OBJ, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::YrWait,
+    argument_error, error::YsError, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::YrWait,
 };
 
 struct Builtin;

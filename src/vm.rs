@@ -1,18 +1,43 @@
 use std::{
-    cell::{RefCell, UnsafeCell}, collections::{HashMap, VecDeque}, sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock, atomic::{
-            AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release, SeqCst},
+    cell::{RefCell, UnsafeCell},
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, RwLock,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-    }, thread::{self, JoinHandle}, time::Duration,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use crate::{
-    builtin, error::{
+    builtin,
+    error::{
         YsError,
         YsErrorKind::{CustomError, RuntimeError, VMError},
-    }, event::start_event_poller, file, gc, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, opcodes::OpCode, rt::{
-        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range, Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    }, runtime_error, type_error, utility::{Monitored, Notify::{self}, do_after, do_on_err}, vm::YsThreadState::{Blocked, Parked, Running}, vm_error, yr::{
+    },
+    event::start_event_poller,
+    file, gc,
+    heap::Heap,
+    mloader::{ModuleLoader, YS_MLOADER},
+    module::{Constant, ExceptionEntry, Function, Module},
+    native::{self, NATIVE_MODULE_LOADER},
+    opcodes::OpCode,
+    rt::{
+        CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range,
+        Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
+    },
+    runtime_error, type_error,
+    utility::{
+        Monitored,
+        Notify::{self},
+        do_after, do_on_err,
+    },
+    vm::YsThreadState::{Parked, Running},
+    vm_error,
+    yr::{
         YrExecState,
         YrState::{self, Runnable, Stopped, Waiting},
         YsRoutine,
@@ -71,12 +96,12 @@ static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum YsThreadState {
     Running,
     Blocked,
-    Parked
+    Parked,
 }
 
 // #[derive(Debug)]
 pub struct YsThread {
-    inner: UnsafeCell<YsThreadInner>
+    inner: UnsafeCell<YsThreadInner>,
 }
 
 unsafe impl Send for YsThread {}
@@ -92,21 +117,22 @@ pub struct YsThreadInner {
 }
 
 impl YsThread {
-
     /// worker = true if it executes yrs
     pub fn new(vm: Arc<YsVM>, worker: bool) -> Self {
-        Self {inner: UnsafeCell::new(YsThreadInner {
-            handle: None,
-            cur_yr: None,
-            id: THREAD_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            vm,
-            state: YsThreadState::Running,
-            worker
-        })}
+        Self {
+            inner: UnsafeCell::new(YsThreadInner {
+                handle: None,
+                cur_yr: None,
+                id: THREAD_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                vm,
+                state: YsThreadState::Running,
+                worker,
+            }),
+        }
     }
 
     fn get_ref(&self) -> &mut YsThreadInner {
-        unsafe {&mut *self.inner.get()}   
+        unsafe { &mut *self.inner.get() }
     }
 
     #[inline]
@@ -133,7 +159,6 @@ impl YsThread {
     pub fn is_worker(&self) -> bool {
         self.get_ref().worker
     }
-
 }
 
 // #[derive(Debug)]
@@ -168,9 +193,9 @@ pub struct GC {
 impl GC {
     pub fn new() -> Self {
         Self {
-            gc_requested: AtomicBool::new(false), 
-            gc_cond: Monitored::new(0), 
-            gc_done: Monitored::new(true), 
+            gc_requested: AtomicBool::new(false),
+            gc_cond: Monitored::new(0),
+            gc_done: Monitored::new(true),
             gc_needed: Monitored::new(false),
             rounds: AtomicU64::new(0),
             running_workers: AtomicU32::new(0),
@@ -192,9 +217,7 @@ where
     let mut result: Option<R> = None;
     CUR_THREAD.with_borrow(|t| {
         let a = t.as_ref().unwrap();
-        let r = unsafe {
-            &mut *a.inner.get()   
-        };
+        let r = unsafe { &mut *a.inner.get() };
         result = Some(f(r));
     });
 
@@ -240,12 +263,13 @@ impl RunQueue {
         let vm = cur_vm();
         let mut l: MutexGuard<'_, VecDeque<Arc<YsRoutine>>> = self.q.lock().unwrap();
         loop {
-            l = vm.gc_check(|lock|{
-                drop(lock);
-            },
-             || {
-                self.q.lock().unwrap()
-             }, l);
+            l = vm.gc_check(
+                |lock| {
+                    drop(lock);
+                },
+                || self.q.lock().unwrap(),
+                l,
+            );
             let found: Option<usize> = l.iter().position(|r| {
                 Some(r.state().exec_thread_id)
                     .filter(|&tid| tid < 0 || tid as u64 == ctid)
@@ -261,24 +285,25 @@ impl RunQueue {
                 self.cond.notify_one();
             }
 
-            let wr = vm.worker_wait(|lock| -> (MutexGuard<'_, VecDeque<Arc<YsRoutine>>>, bool) {
-                if let Some(to) = d {
-                    let ret = self.cond.wait_timeout(lock, to).unwrap();
-                    let r = ret.1;
-                    (ret.0, r.timed_out())
-                } else {
-                    (self.cond.wait(lock).unwrap(), false)
-                }
-            }, l);
+            let wr = vm.worker_wait(
+                |lock| -> (MutexGuard<'_, VecDeque<Arc<YsRoutine>>>, bool) {
+                    if let Some(to) = d {
+                        let ret = self.cond.wait_timeout(lock, to).unwrap();
+                        let r = ret.1;
+                        (ret.0, r.timed_out())
+                    } else {
+                        (self.cond.wait(lock).unwrap(), false)
+                    }
+                },
+                l,
+            );
 
             if wr.1 {
                 return None;
             }
             l = wr.0;
-            
         }
     }
-
 
     pub fn next_yr(&self) -> Arc<YsRoutine> {
         self.next_yr_timeout(None).unwrap()
@@ -291,9 +316,9 @@ impl RunQueue {
         l.push_back(r);
         self.yrs.fetch_add(1, Relaxed);
         let vm = cur_vm();
-        if !vm.gc_requested() && self.waiters.load(Acquire) == 0
-            && vm.workers.read().unwrap().len()
-                < thread::available_parallelism().unwrap().get()
+        if !vm.gc_requested()
+            && self.waiters.load(Acquire) == 0
+            && vm.workers.read().unwrap().len() < thread::available_parallelism().unwrap().get()
         {
             // no one is waiting
             cur_vm().new_worker();
@@ -362,14 +387,20 @@ impl YsVM {
         add_to_runq: bool,
     ) -> YsResult<Arc<YsRoutine>> {
         // check
-        let c = do_on_err(|| callable.get_callable(), || {
-            callable.put();
-            args.iter().for_each(|v| {v.put();});
+        let c = do_on_err(
+            || callable.get_callable(),
+            || {
+                callable.put();
+                args.iter().for_each(|v| {
+                    v.put();
+                });
+            },
+        )?;
 
-        })?;
-
-        let mut r = Arc::new(YsRoutine::new(callable.get(),
-            args.clone().iter().map(|v| v.get()).collect()));
+        let mut r = Arc::new(YsRoutine::new(
+            callable.get(),
+            args.clone().iter().map(|v| v.get()).collect(),
+        ));
 
         // id is the address
         let id = r.as_ref() as *const YsRoutine as u64;
@@ -414,8 +445,8 @@ impl YsVM {
             let f = module.load_function("__init__@0").ok_or_else(|| {
                 runtime_error!("Module init function not found: {}", &module.name)
             })?;
-            let r = self.call_func(Value::callable(
-                Callable::Func(Func {
+            let r = self.call_func(
+                Value::callable(Callable::Func(Func {
                     module_idx: module_idx as u32,
                     func_idx: f.0 as u32,
                 }))?,
@@ -568,9 +599,9 @@ impl YsVM {
     fn gc_check<B, A, L>(self: &Arc<Self>, b: B, a: A, l: L) -> L
     where
         B: Fn(L),
-        A: Fn() -> L
+        A: Fn() -> L,
     {
-        let mut r= l;
+        let mut r = l;
         while self.gc_requested() {
             b(r);
             do_with_cur_thread(|t| {
@@ -580,10 +611,10 @@ impl YsVM {
             self.workers_stopped();
 
             // notify gc
-            self.gc.gc_cond.do_mut(|c|{}, Notify::One);
-            
+            self.gc.gc_cond.do_mut(|c| {}, Notify::One);
+
             // wait until gc is done
-            self.gc.gc_done.wait_until(|c|  *c);
+            self.gc.gc_done.wait_until(|c| *c);
 
             do_with_cur_thread(|t| {
                 t.state = Running;
@@ -593,17 +624,16 @@ impl YsVM {
         }
 
         r
-
     }
 
     fn worker_wait<F, A, R>(self: &Arc<Self>, wait_fn: F, a: A) -> R
-    where F: FnOnce(A) -> R
+    where
+        F: FnOnce(A) -> R,
     {
-
         self.runq.waiters.fetch_add(1, Acquire);
         // entering blocked state
         self.enter_blocked();
-        
+
         let r = wait_fn(a);
 
         self.leave_blocked();
@@ -612,8 +642,7 @@ impl YsVM {
     }
 
     /// current thread is about to be blocked, i.e waiting for something to wake it up
-    fn enter_blocked(self: &Arc<Self>)
-    {
+    fn enter_blocked(self: &Arc<Self>) {
         do_with_cur_thread(|t| {
             t.state = YsThreadState::Blocked;
         });
@@ -624,8 +653,7 @@ impl YsVM {
     }
 
     /// current thread is leaving blocked state, i.e become running again
-    fn leave_blocked(self: &Arc<Self>)
-    {
+    fn leave_blocked(self: &Arc<Self>) {
         do_with_cur_thread(|t| {
             t.state = YsThreadState::Running;
         });
@@ -648,12 +676,12 @@ impl YsVM {
         self.gc.gc_done.do_mut(|d| *d = false, Notify::None);
         // set flag, no new worker will be created until gc is done
         self.gc.gc_requested.store(true, SeqCst);
-        let rw: u32 = if is_worker {1} else {0};
+        let rw: u32 = if is_worker { 1 } else { 0 };
 
         // wait until all other workers are stopped
-        self.gc.gc_cond.wait_until(|_| {
-            self.gc.running_workers.load(Relaxed) == rw
-        });
+        self.gc
+            .gc_cond
+            .wait_until(|_| self.gc.running_workers.load(Relaxed) == rw);
 
         // scan & mark & swipe
         self.ys_routines.do_read(|m| {
@@ -666,26 +694,28 @@ impl YsVM {
         self.gc.gc_requested.store(false, Release);
         // resume
         self.gc.gc_done.do_mut(
-            |d|
-            {
+            |d| {
                 *d = true;
-            }, 
-            Notify::All);
-        
+            },
+            Notify::All,
+        );
     }
 
     fn gc_thread(self: &Arc<Self>) {
-        self.new_thread(||{
-            let vm = cur_vm();
-            loop {
-                // println!("gc thread: waiting");
-                vm.gc.gc_needed.wait_until(|n| *n);
-                // println!("gc thread: starting");
-                vm.gc();
-                // println!("gc thread: done");
-                vm.gc.gc_needed.do_mut(|n| *n = false, Notify::None);
-            }
-        }, false);
+        self.new_thread(
+            || {
+                let vm = cur_vm();
+                loop {
+                    // println!("gc thread: waiting");
+                    vm.gc.gc_needed.wait_until(|n| *n);
+                    // println!("gc thread: starting");
+                    vm.gc();
+                    // println!("gc thread: done");
+                    vm.gc.gc_needed.do_mut(|n| *n = false, Notify::None);
+                }
+            },
+            false,
+        );
     }
 
     /// first thing to do when a vm starts running
@@ -733,7 +763,10 @@ impl YsVM {
         self.handle_main_mod_result(r)
     }
 
-    fn handle_main_mod_result(self: &Arc<Self>, r: YsResult<(LoadedModule, usize, Option<Value>)>) -> u8 {
+    fn handle_main_mod_result(
+        self: &Arc<Self>,
+        r: YsResult<(LoadedModule, usize, Option<Value>)>,
+    ) -> u8 {
         let m = if let Err(e) = r {
             self.handle_mod_err(e);
             return 1;
@@ -742,7 +775,8 @@ impl YsVM {
         };
         // the main thread is also a woker thread
         loop {
-            let all_stopped = self.ys_routines
+            let all_stopped = self
+                .ys_routines
                 .do_read(|rs| rs.values().all(|r| r.state().state == Stopped));
             if all_stopped {
                 break;
@@ -827,26 +861,25 @@ impl YsVM {
         }
         t
     }
-    
+
     pub fn new_worker(self: &Arc<Self>) {
-        let t = self.new_thread(|| {
-            let v = cur_vm();
-            do_with_cur_thread(|t| t.worker = true);
-            v.gc.running_workers.fetch_add(1, Relaxed); // one running worker
-            loop {
-                let y = v.runq.next_yr();
-                _ = v.run_yr(y, false);
-            }
-        }, true);
+        let t = self.new_thread(
+            || {
+                let v = cur_vm();
+                do_with_cur_thread(|t| t.worker = true);
+                v.gc.running_workers.fetch_add(1, Relaxed); // one running worker
+                loop {
+                    let y = v.runq.next_yr();
+                    _ = v.run_yr(y, false);
+                }
+            },
+            true,
+        );
         let mut l = self.workers.write().unwrap();
         l.insert(t.id(), t.clone());
     }
 
-    pub fn call_func(
-        self: &Arc<Self>,
-        callable: Value,
-        args: Vec<Value>,
-    ) -> YsResult<CallResult> {
+    pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let mut yr = self.new_yr(callable, args, false)?;
         let id = yr.id;
 
@@ -890,7 +923,9 @@ impl YsVM {
         );
         let s = r.state();
         r.callable.put();
-        r.args.iter().for_each(|v| {v.put();});
+        r.args.iter().for_each(|v| {
+            v.put();
+        });
     }
 
     fn exit_yr(&self, r: &Arc<YsRoutine>, s: &mut YrExecState, error: Option<YsError>) {
@@ -1032,7 +1067,6 @@ impl YsVM {
                 // handler outside the finally block, rendering pending finally stale
                 f.pending_finally.pop();
             }
-
         }
     }
 
@@ -1047,7 +1081,11 @@ impl YsVM {
         entry
     }
 
-    fn get_ex_entry_by_finally_ip<'a>(&self, func: &'a Function, fip: u32) -> Option<&'a ExceptionEntry> {
+    fn get_ex_entry_by_finally_ip<'a>(
+        &self,
+        func: &'a Function,
+        fip: u32,
+    ) -> Option<&'a ExceptionEntry> {
         // Find the innermost matching entry (highest depth)
         let entry = func
             .exception_table
@@ -1077,7 +1115,6 @@ impl YsVM {
                     let entry = self.get_ex_entry(f.func, f.ip as u32);
 
                     if let Some(entry) = entry {
-
                         if let Some(catch_ip) = entry.catch_ip {
                             Self::cleanup_pending_finally(f, catch_ip);
                             // Catch handles the exception; finally (if any) runs via
@@ -1088,7 +1125,11 @@ impl YsVM {
                         }
                         if let Some(finally_ip) = entry.finally_ip {
                             Self::cleanup_pending_finally(f, finally_ip.0);
-                            f.pending_finally.push(PendingFinally {start_ip: finally_ip.0, end_ip: finally_ip.1, resume_ip:finally_ip.1});
+                            f.pending_finally.push(PendingFinally {
+                                start_ip: finally_ip.0,
+                                end_ip: finally_ip.1,
+                                resume_ip: finally_ip.1,
+                            });
                             // Run finally body with pending rethrow so EXIT_FINALLY
                             // propagates the exception afterward.
                             call_stack.pending_rethrow = Some(error);
@@ -1122,8 +1163,12 @@ impl YsVM {
     fn pop_frame(&self, call_stack: &mut CallStack, stack: &mut Stack, fn_return: bool) {
         let frame = call_stack.frames.last_mut().unwrap();
         // keep the return value in case of normal return, which is at bp + 1, for the calling frame
-        let start = if fn_return { frame.stack_bp + 1 } else { frame.stack_bp };
-        for _ in start .. stack.len() { 
+        let start = if fn_return {
+            frame.stack_bp + 1
+        } else {
+            frame.stack_bp
+        };
+        for _ in start..stack.len() {
             let r = &mut stack.pop().unwrap();
             r.put();
         }
@@ -1169,7 +1214,7 @@ impl YsVM {
         let frame_idx = call_stack.get_current_frame_index().unwrap();
         let call_frame = call_stack.frames.last_mut().unwrap();
         let frame: &mut YsCallFrame;
-        
+
         let rh = |cs: &mut CallStack, s: &mut Stack, r: CallResult| -> YsResult<StepResult> {
             match r {
                 CallResult::Return(val) => {
@@ -1651,7 +1696,7 @@ impl YsVM {
                         // reuse it so two closures capturing the same slot share a
                         // single UpValue object (and it gets closed exactly once).
                         let uv = {
-                            if index >= call_frame.local_variables.len(){ 
+                            if index >= call_frame.local_variables.len() {
                                 call_frame
                                     .local_variables
                                     .resize(index + 1, (Value::null(), Value::null()));
@@ -1729,10 +1774,15 @@ impl YsVM {
             OpCode::CALL_FINALLY => {
                 let fip = Self::fetch_next_u32(frame, func)? as usize;
                 let resume_ip = frame.ip;
-                let ex = self.get_ex_entry_by_finally_ip(func, fip as u32).ok_or_else(|| vm_error!("finally ip not found"))?;
-                frame.pending_finally.push(PendingFinally { start_ip: fip as u32, end_ip: ex.finally_ip.unwrap().1, resume_ip: resume_ip as u32 });
+                let ex = self
+                    .get_ex_entry_by_finally_ip(func, fip as u32)
+                    .ok_or_else(|| vm_error!("finally ip not found"))?;
+                frame.pending_finally.push(PendingFinally {
+                    start_ip: fip as u32,
+                    end_ip: ex.finally_ip.unwrap().1,
+                    resume_ip: resume_ip as u32,
+                });
                 frame.ip = fip;
-                
             }
             OpCode::EXIT_FINALLY => {
                 let resume = Self::fetch_next_u32(frame, func)? as usize;

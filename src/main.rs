@@ -115,39 +115,42 @@ fn run_ys_file(path: &str, debug: bool) {
     std::process::exit(code as i32);
 }
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-struct Counting;
-static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+// memory allocation debug
 
-static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
+// use std::alloc::{GlobalAlloc, Layout, System};
+// use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(l.size(), Relaxed);
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        DEALLOCATED.fetch_add(l.size(), Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-}
+// struct Counting;
+// static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
-#[global_allocator]
-static A: Counting = Counting;
+// static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+// unsafe impl GlobalAlloc for Counting {
+//     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+//         ALLOCATED.fetch_add(l.size(), Relaxed);
+//         unsafe { System.alloc(l) }
+//     }
+//     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+//         DEALLOCATED.fetch_add(l.size(), Relaxed);
+//         unsafe { System.dealloc(p, l) }
+//     }
+// }
+
+// #[global_allocator]
+// static A: Counting = Counting;
 
 fn main() {
 
-    spawn(|| {
+    // spawn(|| {
 
-        loop {
-            sleep(Duration::from_secs(1));
-            let a = ALLOCATED.load(Relaxed);
-            let d = DEALLOCATED.load(Relaxed);
-            println!("memory allocated: {}, deallocated: {}, diff: {}", a, d, a-d);
-        }
-    });
+    //     loop {
+    //         sleep(Duration::from_secs(1));
+    //         let a = ALLOCATED.load(Relaxed);
+    //         let d = DEALLOCATED.load(Relaxed);
+    //         println!("memory allocated: {}, deallocated: {}, diff: {}", a, d, a-d);
+    //     }
+    // });
 
 
     let cli = Cli::parse();

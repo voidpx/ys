@@ -5,17 +5,23 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc, LazyLock,
-        atomic::{
-            AtomicU64,
-            Ordering::Relaxed,
-        },
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
 
 use ys_macros::ys_type;
 
 use crate::{
-    argument_error, endofiter_error, error::YsError, gc, heap::Node, index_out_of_bounds_error, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, utility::{do_after, do_on_err}, vm::{YsVM, cur_vm, cur_yr}, vm_error,
+    argument_error, endofiter_error,
+    error::YsError,
+    gc,
+    heap::Node,
+    index_out_of_bounds_error,
+    module::{Function, Module},
+    runtime_error, stack_underflow_error, type_error,
+    utility::{do_after},
+    vm::{YsVM, cur_vm, cur_yr},
+    vm_error,
 };
 
 pub enum CallResult {
@@ -46,16 +52,17 @@ pub const VT_TYPE: u8 = 11;
 
 /// ======== heap allocation=======
 pub const VT_HEAP_OBJ: u8 = 12;
-pub const VT_STRING: u8 = VT_HEAP_OBJ;
+pub const VT_STRING: u8 = VT_HEAP_OBJ; // short strings (len <= 8) are not heap allocated
 pub const VT_OBJECT: u8 = VT_HEAP_OBJ + 1;
 pub const VT_ARRAY: u8 = VT_HEAP_OBJ + 2;
 pub const VT_BYTEARRAY: u8 = VT_HEAP_OBJ + 3;
-pub const VT_CLOSURE: u8 = VT_HEAP_OBJ + 4;
-pub const VT_UPVALUE: u8 = VT_HEAP_OBJ + 5;
-pub const VT_RANGE: u8 = VT_HEAP_OBJ + 6;
-pub const VT_ITERATOR: u8 = VT_HEAP_OBJ + 7;
-pub const VT_ERROR: u8 = VT_HEAP_OBJ + 8;
-pub const VT_OPAQUE: u8 = VT_HEAP_OBJ + 9;
+pub const VT_SLICE: u8 = VT_HEAP_OBJ + 4;
+pub const VT_CLOSURE: u8 = VT_HEAP_OBJ + 5;
+pub const VT_UPVALUE: u8 = VT_HEAP_OBJ + 6;
+pub const VT_RANGE: u8 = VT_HEAP_OBJ + 7;
+pub const VT_ITERATOR: u8 = VT_HEAP_OBJ + 8;
+pub const VT_ERROR: u8 = VT_HEAP_OBJ + 9;
+pub const VT_OPAQUE: u8 = VT_HEAP_OBJ + 10;
 pub const VT_MAX: u8 = VT_OPAQUE;
 
 // 6 bits type
@@ -303,6 +310,11 @@ impl Value {
     }
 
     #[inline]
+    pub fn slice(v: Slice) -> Self {
+        Self::new_heap_obj(v, *SLICETYPE)
+    }
+
+    #[inline]
     pub fn object(v: HashMap<String, Value>) -> Self {
         Self::new_heap_obj(v, *OBJECTTYPE)
     }
@@ -515,6 +527,13 @@ impl Value {
     }
 
     #[inline]
+    pub fn get_slice(&self) -> YsResult<&'static mut Slice> {
+        self.check_type(VT_SLICE, "Slice")?;
+        let m = self.get_heap_obj::<Slice>()?;
+        Ok(m.get_object())
+    }
+
+    #[inline]
     pub fn get_closure(&self) -> YsResult<&'static mut Closure> {
         self.check_type(VT_CLOSURE, "Closure")?;
         let m = self.get_heap_obj::<Closure>()?;
@@ -694,6 +713,18 @@ impl Value {
                 }
                 format!("[ {} ]", parts.join(", "))
             }
+
+            VT_SLICE => {
+                let s = self.get_slice()?;
+                let o = s.to_owned()?;
+                do_after(
+                    || o.format_recursive(visited),
+                    || {
+                        o.put();
+                    },
+                )?
+            }
+
             VT_OBJECT => {
                 let map = self.get_object()?;
                 let mut parts = Vec::new();
@@ -1040,7 +1071,10 @@ impl<T: Sized + 'static> YsObjectType<T> {
     pub fn alloc_object(&self, v: T) -> &mut YsObject<T> {
         let p = Box::new(YsObject::new(v, self));
         let r = Box::leak(p);
-        assert!(self.destructor.is_some(), "heap allocated types must have a destructor");
+        assert!(
+            self.destructor.is_some(),
+            "heap allocated types must have a destructor"
+        );
         // println!("allocated({} @ {:#x}), size: {}", self.name(), r as *const YsObject<T> as usize, size_of_val(&*r));
         r
     }
@@ -1465,12 +1499,12 @@ impl CallFrame {
 
     pub fn drop_local(local: &mut (Value, Value)) {
         let (v, u) = local;
-        if !u.is_null() { // local (v, u) doens't own the UpValue, it's the closure that owns it
+        if !u.is_null() {
+            // local (v, u) doens't own the UpValue, it's the closure that owns it
             // someone else is referencing the upvalue
             let u = u.get_upvalue().unwrap();
             if matches!(u, UpValue::Open { .. }) {
                 u.close(v.get());
-                
             }
         }
         // println!("dropping {}({}),", v.get_obj_type().unwrap().name, v);
@@ -1577,6 +1611,7 @@ pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = La
         VT_OBJECT => to_raw_type(*OBJECTTYPE),
         VT_ARRAY => to_raw_type(*ARRAYTYPE),
         VT_BYTEARRAY => to_raw_type(*BYTEARRAYTYPE),
+        VT_SLICE => to_raw_type(*SLICETYPE),
         VT_CLOSURE => to_raw_type(*CLOSURETYPE),
         VT_UPVALUE => to_raw_type(*UPVALUETYPE),
         VT_RANGE => to_raw_type(*RANGETYPE),
@@ -2003,7 +2038,10 @@ impl StrType {
     fn iterator(this: Value) -> YsResult<Value> {
         let it = Iterator {
             source: this.get(),
-            state: IterState{state:  0 as *const (), destructor: None },
+            state: IterState {
+                state: 0 as *const (),
+                destructor: None,
+            },
             func: None,
             collect_ctx: None,
             filter_ctx: None,
@@ -2092,7 +2130,7 @@ impl StringType {
 
     #[destructor]
     fn destructor(o: &mut YsObject<String>) -> usize {
-        let b= unsafe {Box::from_raw(o as *mut YsObject<String>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<String>) };
         size_of_val(&*b)
     }
 }
@@ -2149,12 +2187,12 @@ impl ObjectType {
             v.put();
         });
         // drop
-        let b = unsafe {Box::from_raw(o as *mut YsObject<Obj>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<Obj>) };
         size_of_val(&*b)
     }
 
     #[gc_mark]
-    fn gc_mark(this: Value) -> YsResult<()>{
+    fn gc_mark(this: Value) -> YsResult<()> {
         let m = this.get_object()?;
         m.iter().for_each(|(_, v)| {
             gc::mark_value(*v);
@@ -2163,9 +2201,7 @@ impl ObjectType {
     }
 
     fn obj_iter_state_destruct(state: &IterState) {
-        let _s = unsafe {
-            Box::from_raw(state.state as *mut Iter<String, Value>)   
-        };
+        let _s = unsafe { Box::from_raw(state.state as *mut Iter<String, Value>) };
     }
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
@@ -2174,7 +2210,10 @@ impl ObjectType {
         let a = Box::leak(Box::new(mit)) as *const Iter<String, Value> as *const ();
         let it = Iterator {
             source: this.get(),
-            state: IterState{ state: a as *const (), destructor: Some(Self::obj_iter_state_destruct)},
+            state: IterState {
+                state: a as *const (),
+                destructor: Some(Self::obj_iter_state_destruct),
+            },
             func: None,
             collect_ctx: None,
             filter_ctx: None,
@@ -2223,7 +2262,7 @@ impl UpValueType {
                 *uv = Value::null();
             }
         }
-        let b = unsafe {Box::from_raw(o as *mut YsObject<UpValue>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<UpValue>) };
         size_of_val(&*b)
     }
 
@@ -2248,7 +2287,7 @@ impl ClosureType {
         v.upvalues.iter_mut().for_each(|v| {
             v.put();
         });
-        let b = unsafe {Box::from_raw(o as *mut YsObject<Closure>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<Closure>) };
         size_of_val(&*b)
     }
 
@@ -2320,20 +2359,33 @@ impl ArrayType {
 
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
-        if !key.is_int() {
+        let int_idx = key.is_int();
+        let range_idx = key.is(VT_RANGE);
+        if !int_idx && !range_idx {
             return Ok(None); // let the type decide
         }
-        let i = key.get_int()?;
-        let arr = this.get_array()?;
-        if i < 0 || (i as usize) >= arr.len() {
-            return Err(index_out_of_bounds_error!(
-                "{:?} has length {}, given index was {}",
-                arr,
-                arr.len(),
-                i
-            ));
+        if int_idx {
+            let i = key.get_int().unwrap();
+            let arr = this.get_array()?;
+            if i < 0 || (i as usize) >= arr.len() {
+                return Err(index_out_of_bounds_error!(
+                    "{:?} has length {}, given index was {}",
+                    arr,
+                    arr.len(),
+                    i
+                ));
+            }
+            Ok(Some(arr[i as usize].get()))
+        } else {
+            let r = Self::slice(this, &[key])?;
+            if let CallResult::Return(s) = r
+                && let Some(ret) = s
+            {
+                Ok(Some(ret))
+            } else {
+                unreachable!()
+            }
         }
-        Ok(Some(arr[i as usize].get()))
     }
 
     #[set_attr]
@@ -2361,22 +2413,45 @@ impl ArrayType {
         v.iter().for_each(|v| {
             v.put();
         });
-        let b = unsafe {Box::from_raw(o as *mut YsObject<Array>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<Array>) };
         size_of_val(&*b)
     }
 
     #[gc_mark]
     fn gc_mark(this: Value) -> YsResult<()> {
         let a = this.get_array()?;
-        a.iter().for_each(|v|gc::mark_value(*v));
+        a.iter().for_each(|v| gc::mark_value(*v));
         Ok(())
+    }
+
+    fn slice(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let a = this.get_array()?;
+        let r = args[0].get_range()?;
+        if r.start < 0 || r.start >= a.len() as i64 || r.end < 0 || r.end > a.len() as i64 {
+            return Err(index_out_of_bounds_error!("{:?} out of array bounds", r));
+        }
+        fn to_owned(s: &Slice) -> YsResult<Value> {
+            let src = s.source.get_array()?;
+            let r = s.range;
+            let mut new = Vec::<Value>::new();
+            for i in r.start as usize..r.end as usize {
+                new.push(src[i].get());
+            }
+            Ok(Value::array(new))
+        }
+        let slice = Slice::new(this.get(), *r, to_owned);
+        Ok(CallResult::Return(Some(Value::slice(slice))))
     }
 
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
         let it = Iterator {
             source: this.get(),
-            state: IterState{state:  0 as *const (), destructor: None },
+            state: IterState {
+                state: 0 as *const (),
+                destructor: None,
+            },
             func: None,
             collect_ctx: None,
             filter_ctx: None,
@@ -2507,7 +2582,10 @@ impl ByteArrayType {
     fn iterator(this: Value) -> YsResult<Value> {
         let it = Iterator {
             source: this.get(),
-            state: IterState{state:  0 as *const (), destructor: None },
+            state: IterState {
+                state: 0 as *const (),
+                destructor: None,
+            },
             func: None,
             collect_ctx: None,
             filter_ctx: None,
@@ -2545,7 +2623,7 @@ impl ByteArrayType {
 
     #[destructor]
     fn destructor(o: &mut YsObject<ByteArray>) -> usize {
-        let b = unsafe {Box::from_raw(o as *mut YsObject<ByteArray>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<ByteArray>) };
         size_of_val(&*b)
     }
 }
@@ -2593,12 +2671,14 @@ impl IteratorType {
                                     let ret = vm.call_func(m.get(), args)?;
                                     match ret {
                                         CallResult::Return(fv) => {
-                                            if fv.is_none() || !fv.unwrap().is_bool() || !fv.unwrap().get_bool().unwrap() {
+                                            if fv.is_none()
+                                                || !fv.unwrap().is_bool()
+                                                || !fv.unwrap().get_bool().unwrap()
+                                            {
                                                 i.filter_ctx.take().unwrap().put(); // discard filtered out value
                                                 continue;
                                             }
                                             i.filter_ctx = None;
-
                                         }
                                         _ => unreachable!(), // call_func doesn't return other values
                                     }
@@ -2625,7 +2705,10 @@ impl IteratorType {
         args[0].get_callable()?;
         let ret = Iterator {
             source: this.get(),
-            state: IterState{state: std::ptr::null(), destructor: None },
+            state: IterState {
+                state: std::ptr::null(),
+                destructor: None,
+            },
             func: Some(IterFunc::Map(args[0].get())),
             collect_ctx: None,
             filter_ctx: None,
@@ -2640,7 +2723,10 @@ impl IteratorType {
         args[0].get_callable()?;
         let ret = Iterator {
             source: this.get(),
-            state: IterState{state: std::ptr::null(), destructor: None },
+            state: IterState {
+                state: std::ptr::null(),
+                destructor: None,
+            },
             func: Some(IterFunc::Filter(args[0].get())),
             collect_ctx: None,
             filter_ctx: None,
@@ -2648,7 +2734,7 @@ impl IteratorType {
         let v = Value::iterator(ret);
         return Ok(CallResult::Return(Some(v)));
     }
-    
+
     #[method("forEach")]
     fn for_each(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -2808,7 +2894,7 @@ impl IteratorType {
             d(&v.state);
         }
         v.source.put();
-        let b = unsafe {Box::from_raw(o as *mut YsObject<Iterator>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<Iterator>) };
         size_of_val(&*b)
     }
 
@@ -2840,12 +2926,31 @@ impl RangeType {
         Ok(CallResult::Return(Some(ret)))
     }
 
+    #[method("toArray")]
+    fn to_array(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let r = this.get_range()?;
+        let mut i = r.start;
+        let mut a = Vec::with_capacity(((r.end - r.start).abs() + 1) as usize);
+        loop {
+            if r.step > 0 && i >= r.end || r.step < 0 && i < r.end {
+                // reverse is always inclusive
+                break;
+            }
+            a.push(Value::int(i));
+            i += r.step;
+        }
+        Ok(CallResult::Return(Some(Value::array(a))))
+    }
+
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
         let r = this.get_range()?;
         let it = Iterator {
             source: this.get(),
-            state: IterState{state: r.start as *const (), destructor: None },
+            state: IterState {
+                state: r.start as *const (),
+                destructor: None,
+            },
             func: None,
             collect_ctx: None,
             filter_ctx: None,
@@ -2877,18 +2982,100 @@ impl RangeType {
 
     #[destructor]
     fn destructor(o: &mut YsObject<Range>) -> usize {
-        let b = unsafe {Box::from_raw(o as *mut YsObject<Range>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<Range>) };
         size_of_val(&*b)
     }
 }
 
 #[ys_type(YsError, "Error", VT_ERROR)]
 impl YsErrorType {
-
     #[destructor]
     fn destructor(o: &mut YsObject<YsError>) -> usize {
-        let b = unsafe {Box::from_raw(o as *mut YsObject<YsError>)};
+        let b = unsafe { Box::from_raw(o as *mut YsObject<YsError>) };
         size_of_val(&*b)
+    }
+}
+
+pub struct Slice {
+    source: Value,
+    range: Range,
+    to_owned: fn(&Self) -> YsResult<Value>,
+}
+
+impl Slice {
+    pub fn new(source: Value, range: Range, to_owned: fn(&Self) -> YsResult<Value>) -> Self {
+        Self {
+            source,
+            range,
+            to_owned,
+        }
+    }
+
+    pub fn to_owned(&self) -> YsResult<Value> {
+        (self.to_owned)(&self)
+    }
+}
+
+#[ys_type(Slice, "Slice", VT_SLICE)]
+impl SliceType {
+    #[destructor]
+    fn destructor(o: &mut YsObject<Slice>) -> usize {
+        let v = o.get_object();
+        v.source.put();
+        let b = unsafe { Box::from_raw(o as *mut YsObject<Slice>) };
+        size_of_val(&*b)
+    }
+
+    #[method("toOwned")]
+    fn to_owned(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let s = this.get_slice()?;
+        let v = s.to_owned()?;
+        Ok(CallResult::Return(Some(v)))
+    }
+
+    #[method]
+    fn len(this: Value, _: &[Value]) -> YsResult<CallResult> {
+        let s = this.get_slice()?;
+        let l = (s.range.end - s.range.start).max(0);
+        Ok(CallResult::Return(Some(Value::int(l))))
+    }
+
+    #[get_attr]
+    fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
+        let int_idx = key.is_int();
+        let range_idx = key.is(VT_RANGE);
+        if !int_idx && !range_idx {
+            return Ok(None); // let the type decide
+        }
+        let s = this.get_slice()?;
+        let idx;
+        let len = s.range.end - s.range.start;
+        if int_idx {
+            let i = key.get_int().unwrap();
+            if i < 0 || i >= len {
+                return Err(index_out_of_bounds_error!(
+                    "Slice index out of bounds: {:?}",
+                    this
+                ));
+            }
+            idx = Value::int(i + s.range.start);
+        } else {
+            let i = key.get_range().unwrap();
+            if i.start < 0 || i.start >= len || i.end < 0 || i.end > len {
+                return Err(index_out_of_bounds_error!(
+                    "Slice index out of bounds: {:?}",
+                    this
+                ));
+            }
+            idx = Value::range(Range::new(
+                s.range.start + i.start,
+                s.range.start + i.end,
+                false,
+            ));
+        }
+        let r = s.source.get_obj_type()?.get_attr.unwrap()(s.source, idx);
+        idx.put(); // release the range
+        r
     }
 }
 
