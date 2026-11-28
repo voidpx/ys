@@ -137,6 +137,11 @@ impl ByteCodeBuilder {
        
     }
 
+    pub fn const_char(&mut self, c: char) {
+        self.emit_op_code(OpCode::CONST_CHAR as u8);
+        self.emit_u32(c as u32);
+    }
+
     /// Emit a dedicated small-integer push for `0..=9` (`const_0`..`const_9`).
     ///
     /// Panics if `n > 9`; callers must use `const_idx` for other values.

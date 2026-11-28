@@ -728,13 +728,7 @@ impl<'a> CodeGen<'a> {
                 entries: std::mem::take(&mut self.exn_entries),
             };
 
-            // let (idx, _) = self
-            //     .mb
-            //     .module
-            //     .load_function(MODULE_INIT)
-            //     .ok_or_else(|| format!("function '{}' not found", MODULE_INIT))?;
-
-            
+            // compile the input into a separate funciton
             let idx = self.mb.add_function(format!("<REPL>{}", self.mb.module.functions.len()).as_str(), 0);
             *new_idx = idx;
 
@@ -1412,7 +1406,7 @@ impl<'a> CodeGen<'a> {
                 self.emit_const(Constant::String(s.clone()));
             }
             Expr::CharLit(c) => {
-                self.emit_const(Constant::Integer(*c as i64));
+                self.bc.const_char(*c);
             }
             Expr::NullLit => {
                 self.bc.const_null();

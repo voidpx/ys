@@ -1,9 +1,5 @@
 use std::{
-    cell::UnsafeCell,
-    collections::{HashMap, HashSet, hash_map::Iter},
-    fmt::{Display, Error},
-    marker::PhantomData,
-    sync::{
+    cell::UnsafeCell, collections::{HashMap, HashSet, hash_map::Iter}, fmt::{Display, Error}, marker::PhantomData, str::Chars, sync::{
         Arc, LazyLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
@@ -19,7 +15,7 @@ use crate::{
     index_out_of_bounds_error,
     module::{Function, Module},
     runtime_error, stack_underflow_error, type_error,
-    utility::{do_after},
+    utility::do_after,
     vm::{YsVM, cur_vm, cur_yr},
     vm_error,
 };
@@ -37,21 +33,22 @@ pub const VT_NULL: u8 = 0;
 pub const VT_INTEGER: u8 = 1;
 pub const VT_FLOAT: u8 = 2;
 pub const VT_BOOL: u8 = 3;
-pub const VT_STR: u8 = 4; // pointer to &str
-pub const VT_FUNC: u8 = 5;
+pub const VT_CHAR: u8 = 4;
+pub const VT_STR: u8 = 5; // pointer to &str
+pub const VT_FUNC: u8 = 6;
 
-pub const VT_NMCALL: u8 = 6;
-pub const VT_YMCALL: u8 = 7;
-pub const VT_CMCALL: u8 = 8;
+pub const VT_NMCALL: u8 = 7;
+pub const VT_YMCALL: u8 = 8;
+pub const VT_CMCALL: u8 = 9;
 
-pub const VT_MODULE: u8 = 9;
-pub const VT_YR: u8 = 10;
+pub const VT_MODULE: u8 = 10;
+pub const VT_YR: u8 = 11;
 
 // staticly allocated
-pub const VT_TYPE: u8 = 11;
+pub const VT_TYPE: u8 = 12;
 
 /// ======== heap allocation=======
-pub const VT_HEAP_OBJ: u8 = 12;
+pub const VT_HEAP_OBJ: u8 = 13;
 pub const VT_STRING: u8 = VT_HEAP_OBJ; // short strings (len <= 8) are not heap allocated
 pub const VT_OBJECT: u8 = VT_HEAP_OBJ + 1;
 pub const VT_ARRAY: u8 = VT_HEAP_OBJ + 2;
@@ -124,6 +121,13 @@ impl Value {
         Self {
             info: (VT_BOOL as u64) << TYPE_SHIFT,
             obj: if v { 1 } else { 0 },
+        }
+    }
+
+    pub fn char(v: char) -> Self {
+        Self {
+            info: (VT_CHAR as u64) << TYPE_SHIFT,
+            obj: v as u64,
         }
     }
 
@@ -483,6 +487,12 @@ impl Value {
     }
 
     #[inline]
+    pub fn get_char(&self) -> YsResult<char> {
+        self.check_type(VT_CHAR, "Char")?;
+        Ok(char::from_u32(self.obj as u32).ok_or(argument_error!("Invalid char: {}", self.obj))?)
+    }
+
+    #[inline]
     pub fn get_func(&self) -> YsResult<Func> {
         self.check_type(VT_FUNC, "Function")?;
         Ok(Func {
@@ -696,6 +706,7 @@ impl Value {
             VT_INTEGER => self.get_int()?.to_string(),
             VT_FLOAT => self.get_float()?.to_string(),
             VT_BOOL => self.get_bool()?.to_string(),
+            VT_CHAR => format!("{}", self.get_char()?),
             VT_STR | VT_STRING => self.get_str()?.to_string(),
             VT_ARRAY => {
                 let mut parts = Vec::new();
@@ -1599,6 +1610,7 @@ pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = La
         VT_INTEGER => to_raw_type(*INTEGERTYPE),
         VT_FLOAT => to_raw_type(*FLOATTYPE),
         VT_BOOL => to_raw_type(*BOOLTYPE),
+        VT_CHAR => to_raw_type(*CHARTYPE),
         VT_STR => to_raw_type(*STRTYPE),
         VT_FUNC => to_raw_type(*FUNCTYPE),
         VT_NMCALL => to_raw_type(*NMCALLTYPE),
@@ -1621,10 +1633,12 @@ pub static YS_TYPES: LazyLock<[&'static YsObjectType<()>; VT_MAX as usize]> = La
     })
 });
 
+#[inline]
 fn no_check_div_zero(_: &Value) -> YsResult<()> {
     Ok(())
 }
 
+#[inline]
 fn check_div_zero(b: &Value) -> YsResult<()> {
     if b.get_type() == VT_INTEGER && b.get_int()? == 0 {
         Err(argument_error!("Division by zero"))
@@ -1760,6 +1774,14 @@ impl IntegerType {
         ))))
     }
 
+    #[method("asChar")]
+    pub fn as_char(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        Ok(CallResult::Return(Some(Value::char(
+            char::from_u32(this.get_int()? as u32)
+                .ok_or(argument_error!("Invalid unicode {}", this.get_int()?))?,
+        ))))
+    }
+
     #[method]
     pub fn abs(this: Value, _args: &[Value]) -> YsResult<CallResult> {
         Ok(CallResult::Return(Some(Value::int(this.get_int()?.abs()))))
@@ -1774,6 +1796,32 @@ impl IntegerType {
     pub fn min(this: Value, args: &[Value]) -> YsResult<CallResult> {
         numeric_min(this, args)
     }
+}
+
+#[ys_type(char, "Char", VT_CHAR)]
+impl CharType {
+    #[method("asInt")]
+    pub fn as_int(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let c = this.get_char()?;
+        Ok(CallResult::Return(Some(Value::int(c as i64))))
+    }
+
+    #[method("=")]
+    pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let a = this.get_char()?;
+        let b = args[0].get_char()?;
+        Ok(CallResult::Return(Some(Value::bool(a == b))))
+    }
+
+    #[method("<")]
+    pub fn less_than(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let a = this.get_char()?;
+        let b = args[0].get_char()?;
+        Ok(CallResult::Return(Some(Value::bool(a < b))))
+    }
+
 }
 
 fn numeric_max(this: Value, args: &[Value]) -> YsResult<CallResult> {
@@ -2036,17 +2084,31 @@ impl StrType {
 
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
+        // careful with short strings
+        fn drop_chars_iter(state: &IterState) {
+            let _ = unsafe {
+                Box::from_raw(state.state as *mut (Chars, usize))
+            };
+        }
         let it = Iterator {
             source: this.get(),
             state: IterState {
-                state: 0 as *const (),
-                destructor: None,
+                state: std::ptr::null(),
+                destructor: Some(drop_chars_iter),
             },
             func: None,
             collect_ctx: None,
             filter_ctx: None,
         };
-        Ok(Value::iterator(it))
+        // allocate the iterator first, so short strings have a memory address lives long enough
+        let vit = Value::iterator(it);
+        let mit = vit.get_iterator()?;
+
+        let chars = mit.source.get_str()?.chars();
+        let s = Box::leak(Box::new((chars, 0usize)));
+        mit.state.state = s as *const (Chars, usize) as *const();
+
+        Ok(vit)
     }
 
     #[method]
@@ -2058,16 +2120,19 @@ impl StrType {
     #[iter_next]
     fn iter_next(this: Value) -> YsResult<CallResult> {
         let it = this.get_iterator()?;
-        let str = it.source.get_str()?;
-        let pos = it.state.state as usize;
-        if pos >= str.len() {
-            return Ok(CallResult::Return(None));
+        let cit = unsafe {
+            &mut *(it.state.state as *mut (Chars, usize))
+        };
+        if let Some(c) = cit.0.next() {
+            let mut ret = Vec::with_capacity(2);
+            ret.push(Value::char(c));
+            ret.push(Value::int(cit.1 as i64));
+            cit.1 += 1;
+            Ok(CallResult::Return(Some(Value::array(ret))))
+        } else {
+            Ok(CallResult::Return(None))
         }
-        let mut ret = Vec::with_capacity(2);
-        ret.push(Value::int(str.as_bytes()[pos].into()));
-        ret.push(Value::int(pos as i64));
-        it.state.state = (pos + 1) as *const ();
-        Ok(CallResult::Return(Some(Value::array(ret))))
+
     }
 }
 
@@ -2200,19 +2265,19 @@ impl ObjectType {
         Ok(())
     }
 
-    fn obj_iter_state_destruct(state: &IterState) {
-        let _s = unsafe { Box::from_raw(state.state as *mut Iter<String, Value>) };
-    }
     #[iterator]
     fn iterator(this: Value) -> YsResult<Value> {
         let m = this.get_object()?;
         let mit = m.iter();
+        fn drop_obj_iter(state: &IterState) {
+            let _s = unsafe { Box::from_raw(state.state as *mut Iter<String, Value>) };
+        }
         let a = Box::leak(Box::new(mit)) as *const Iter<String, Value> as *const ();
         let it = Iterator {
             source: this.get(),
             state: IterState {
                 state: a as *const (),
-                destructor: Some(Self::obj_iter_state_destruct),
+                destructor: Some(drop_obj_iter),
             },
             func: None,
             collect_ctx: None,

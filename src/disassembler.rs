@@ -198,18 +198,18 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
         let (raw_len, text, comment): (usize, String, Option<String>) = match opcode {
             // ---- No-operand instructions (1 byte) ----
             OpCode::NOP
-            |OpCode::CONST_0
-            |OpCode::CONST_1
-            |OpCode::CONST_2
-            |OpCode::CONST_3
-            |OpCode::CONST_4
-            |OpCode::CONST_5
-            |OpCode::CONST_6
-            |OpCode::CONST_7
-            |OpCode::CONST_8
-            |OpCode::CONST_9
-            |OpCode::CONST_TRUE
-            |OpCode::CONST_FALSE
+            | OpCode::CONST_1
+            | OpCode::CONST_2
+            | OpCode::CONST_3
+            | OpCode::CONST_4
+            | OpCode::CONST_0
+            | OpCode::CONST_5
+            | OpCode::CONST_6
+            | OpCode::CONST_7
+            | OpCode::CONST_8
+            | OpCode::CONST_9
+            | OpCode::CONST_TRUE
+            | OpCode::CONST_FALSE
             | OpCode::CONST_NULL
             | OpCode::POP
             | OpCode::DUP
@@ -263,6 +263,10 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
                     .map(|c| format!("= {}", value_text(c, module)))
                     .or(Some(format!("constant index {idx} out of range")));
                 (5, format!("const {idx}"), comment)
+            }
+            OpCode::CONST_CHAR => {
+                let Some(c) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
+                (5, format!("const_char {}", char::from_u32(c).unwrap()), None)
             }
             OpCode::LOAD => {
                 let Some(idx) = rd_u32(code, &mut ip) else { return finish_truncated(out, start, code) };
@@ -433,6 +437,7 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         OpCode::CONST_TRUE => "const_true",
         OpCode::CONST_FALSE => "const_false",
         OpCode::CONST_NULL => "const_null",
+        OpCode::CONST_CHAR => "const_char",
         OpCode::LOAD => "load",
         OpCode::STORE => "store",
         OpCode::LOAD_UPVALUE => "load_upvalue",

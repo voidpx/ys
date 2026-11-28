@@ -1710,7 +1710,7 @@ use super::*;
             let total = 0;
             for ch in \"abc\" {
                 n = n + 1;
-                total = total + ch;
+                total = total + ch.asInt();
             }
             if n == 3 { if total == 97 + 98 + 99 { return 1; } }
             return 0;

@@ -1341,6 +1341,10 @@ impl YsVM {
             OpCode::CONST_NULL => {
                 stack.push(Value::null());
             }
+            OpCode::CONST_CHAR => {
+                let c = Self::fetch_next_u32(frame, func)?;
+                stack.push(Value::char(char::from_u32(c).ok_or(vm_error!("Invalid char: {}", c))?));
+            }
             OpCode::LOAD => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
                 if idx >= call_frame.local_variables.len() {

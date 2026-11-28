@@ -26,54 +26,57 @@ pub enum OpCode {
     CONST_TRUE = 0x0F,
     CONST_FALSE = 0x10,
 
-    CONST_NULL = 0x11,
+    CONST_CHAR = 0x11,
 
-    LOAD = 0x12,
-    STORE = 0x13,
-    LOAD_UPVALUE = 0x14,
-    STORE_UPVALUE = 0x15,
+    CONST_NULL = 0x12,
+
+    // ── load/store --
+    LOAD = 0x13,
+    STORE = 0x14,
+    LOAD_UPVALUE = 0x15,
+    STORE_UPVALUE = 0x16,
 
     // ── Arithmetic ──
-    ADD = 0x16,
-    SUB = 0x17,
-    MUL = 0x18,
-    DIV = 0x19,
-    MOD = 0x1A,
+    ADD = 0x17,
+    SUB = 0x18,
+    MUL = 0x19,
+    DIV = 0x1A,
+    MOD = 0x1B,
 
     // ── Comparison ──
-    EQ = 0x1B,
-    LT = 0x1C,
+    EQ = 0x1C,
+    LT = 0x1D,
 
     // ── Bitwise / Logical ──
-    AND = 0x1D,
-    OR = 0x1E,
-    XOR = 0x1F,
-    NOT = 0x20,
-    SHL = 0x21,
-    SHR = 0x22,
+    AND = 0x1E,
+    OR = 0x1F,
+    XOR = 0x20,
+    NOT = 0x21,
+    SHL = 0x22,
+    SHR = 0x23,
 
     // ── Logical shift ──
     /// `>>>` logical (unsigned) shift right.
-    LSHR = 0x23,
+    LSHR = 0x24,
 
     // ── Control Flow ──
-    JMP = 0x24,
-    JZ = 0x25,
-    CALL = 0x26,
-    RET = 0x27,
+    JMP = 0x25,
+    JZ = 0x26,
+    CALL = 0x27,
+    RET = 0x28,
 
-    // ── Closures ──
-    CLOSURE = 0x28,
+    // ── Make closures ──
+    CLOSURE = 0x29,
 
     // ── Objects ──
-    NEW_OBJ = 0x29,
-    GET_ATTR = 0x2A,
-    SET_ATTR = 0x2B,
+    NEW_OBJ = 0x2A,
+    GET_ATTR = 0x2B,
+    SET_ATTR = 0x2C,
 
-    EXIT_BLOCK = 0x2C,
+    EXIT_BLOCK = 0x2D,
 
     // ── Arrays ──
-    NEW_ARRAY = 0x2D,
+    NEW_ARRAY = 0x2E,
     // ARRAY_LEN = 0x2E,
     // ARRAY_GET = 0x2F,
     // ARRAY_SET = 0x30,
@@ -126,6 +129,8 @@ impl ToString for OpCode {
             OpCode::CONST_TRUE => stringify!(CONST_TRUE).to_string(),
             OpCode::CONST_FALSE => stringify!(CONST_FALSE).to_string(),
             OpCode::CONST_NULL => stringify!(CONST_NULL).to_string(),
+            OpCode::CONST_CHAR => stringify!(CONST_CHAR).to_string(),
+
             OpCode::LOAD => stringify!(LOAD).to_string(),
             OpCode::STORE => stringify!(STORE).to_string(),
             OpCode::LOAD_UPVALUE => stringify!(LOAD_UPVALUE).to_string(),
@@ -203,47 +208,48 @@ impl TryFrom<u8> for OpCode {
             0x0E => Ok(OpCode::CONST_9),
             0x0F => Ok(OpCode::CONST_TRUE),
             0x10 => Ok(OpCode::CONST_FALSE),
+            0x11 => Ok(OpCode::CONST_CHAR),
 
-            0x11 => Ok(OpCode::CONST_NULL),
-            0x12 => Ok(OpCode::LOAD),
-            0x13 => Ok(OpCode::STORE),
-            0x14 => Ok(OpCode::LOAD_UPVALUE),
-            0x15 => Ok(OpCode::STORE_UPVALUE),
+            0x12 => Ok(OpCode::CONST_NULL),
+            0x13 => Ok(OpCode::LOAD),
+            0x14 => Ok(OpCode::STORE),
+            0x15 => Ok(OpCode::LOAD_UPVALUE),
+            0x16 => Ok(OpCode::STORE_UPVALUE),
             // ── Arithmetic ──
-            0x16 => Ok(OpCode::ADD),
-            0x17 => Ok(OpCode::SUB),
-            0x18 => Ok(OpCode::MUL),
-            0x19 => Ok(OpCode::DIV),
-            0x1A => Ok(OpCode::MOD),
+            0x17 => Ok(OpCode::ADD),
+            0x18 => Ok(OpCode::SUB),
+            0x19 => Ok(OpCode::MUL),
+            0x1A => Ok(OpCode::DIV),
+            0x1B => Ok(OpCode::MOD),
             // ── Comparison ──
-            0x1B => Ok(OpCode::EQ),
-            0x1C => Ok(OpCode::LT),
+            0x1C => Ok(OpCode::EQ),
+            0x1D => Ok(OpCode::LT),
             // ── Bitwise / Logical ──
-            0x1D => Ok(OpCode::AND),
-            0x1E => Ok(OpCode::OR),
-            0x1F => Ok(OpCode::XOR),
-            0x20 => Ok(OpCode::NOT),
-            0x21 => Ok(OpCode::SHL),
-            0x22 => Ok(OpCode::SHR),
-            0x23 => Ok(OpCode::LSHR),
+            0x1E => Ok(OpCode::AND),
+            0x1F => Ok(OpCode::OR),
+            0x20 => Ok(OpCode::XOR),
+            0x21 => Ok(OpCode::NOT),
+            0x22 => Ok(OpCode::SHL),
+            0x23 => Ok(OpCode::SHR),
+            0x24 => Ok(OpCode::LSHR),
 
             // ── Control Flow ──
-            0x24 => Ok(OpCode::JMP),
-            0x25 => Ok(OpCode::JZ),
-            0x26 => Ok(OpCode::CALL),
-            0x27 => Ok(OpCode::RET),
+            0x25 => Ok(OpCode::JMP),
+            0x26 => Ok(OpCode::JZ),
+            0x27 => Ok(OpCode::CALL),
+            0x28 => Ok(OpCode::RET),
             // ── Closures ──
-            0x28 => Ok(OpCode::CLOSURE),
+            0x29 => Ok(OpCode::CLOSURE),
             // ── Objects ──
-            0x29 => Ok(OpCode::NEW_OBJ),
-            0x2A => Ok(OpCode::GET_ATTR),
-            0x2B => Ok(OpCode::SET_ATTR),
+            0x2A => Ok(OpCode::NEW_OBJ),
+            0x2B => Ok(OpCode::GET_ATTR),
+            0x2C => Ok(OpCode::SET_ATTR),
 
-            0x2C => Ok(OpCode::EXIT_BLOCK),
+            0x2D => Ok(OpCode::EXIT_BLOCK),
             // 0x2C => Ok(OpCode::OBJECT_KEYS),
 
             // ── Arrays ──
-            0x2D => Ok(OpCode::NEW_ARRAY),
+            0x2E => Ok(OpCode::NEW_ARRAY),
             // 0x2E => Ok(OpCode::ARRAY_LEN),
             // 0x2F => Ok(OpCode::ARRAY_GET),
             // 0x30 => Ok(OpCode::ARRAY_SET),
