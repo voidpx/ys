@@ -1,9 +1,16 @@
-use std::{cell::Cell, ops::Deref};
+use std::ops::Deref;
 
 use crate::{
     rt::{StackTrace, Value},
     vm::cur_yr,
 };
+
+#[macro_export]
+macro_rules! io_error {
+    ($($arg:tt)*) => {
+        crate::error::YsError::with_kind_message(crate::error::YsErrorKind::IOError, format!($($arg)*))
+    };
+}
 
 #[macro_export]
 macro_rules! argument_error {
@@ -98,6 +105,7 @@ pub enum YsErrorKind {
     IllegalArgument,
     NullPointer,
     EndOfIterator,
+    IOError,
     CustomError(String),
 }
 
@@ -136,6 +144,7 @@ impl Deref for YsErrorKind {
             Self::IllegalArgument => "IllegalArgument",
             Self::NullPointer => "NullPointer",
             Self::EndOfIterator => "EndOfIterator",
+            Self::IOError => "IOError",
             Self::CustomError(s) => s.as_str(),
         }
     }
