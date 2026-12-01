@@ -14,7 +14,7 @@ pub fn native_module(
     let ty = self_ty.to_token_stream().to_string();
     let mod_name ;
     if !attr.is_empty() {
-        mod_name = parse_macro_input!(attr as Ident).to_string();
+        mod_name = parse_macro_input!(attr as LitStr).value();
     } else {
         mod_name = ty.to_lowercase();
     }
@@ -52,20 +52,24 @@ pub fn native_module(
 
     }
 
+    let mod_id = Ident::new(&ty, Span::call_site());
     let table_name = format!("{}_FUNCTIONS", mod_name.to_uppercase());
     let table_ident = Ident::new(&table_name, Span::call_site());
     let expanded = quote! {
         #input
-        
+
         pub static #table_ident: LazyLock<HashMap<&'static str, ExFunction>> = LazyLock::new(|| {
             HashMap::from([
                 #(#entries),*
             ])
         });
-
-        pub fn register(registry: &mut HashMap<&'static str, ExModule>) {
-            registry.insert(#mod_name, ExModule{interpreter: &NATIVE_MODULE_INTERPRETER, func_table: &#table_ident});
+        impl #mod_id {
+    
+            pub fn register(registry: &mut HashMap<&'static str, ExModule>) {
+                registry.insert(#mod_name, ExModule{interpreter: &NATIVE_MODULE_INTERPRETER, func_table: &#table_ident});
+            }
         }
+        
     };
 
     expanded.into()

@@ -13,31 +13,17 @@ use std::{
 };
 
 use crate::{
-    builtin,
-    error::{
+    builtin, error::{
         YsError,
         YsErrorKind::{CustomError, RuntimeError, VMError},
-    },
-    event::start_event_poller,
-    file, gc,
-    heap::Heap,
-    mloader::{ModuleLoader, YS_MLOADER},
-    module::{Constant, ExceptionEntry, Function, Module},
-    native::{self, NATIVE_MODULE_LOADER},
-    opcodes::OpCode,
-    rt::{
+    }, event::start_event_poller, file, gc, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, net, opcodes::OpCode, os, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range,
         Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    },
-    runtime_error, type_error,
-    utility::{
+    }, runtime_error, type_error, utility::{
         Monitored,
         Notify::{self},
         do_after, do_on_err,
-    },
-    vm::YsThreadState::{Parked, Running},
-    vm_error,
-    yr::{
+    }, vm::YsThreadState::{Parked, Running}, vm_error, yr::{
         YrExecState,
         YrState::{self, Runnable, Stopped, Waiting},
         YsRoutine,
@@ -737,8 +723,10 @@ impl YsVM {
         self.register_std();
 
         native::register_native_modules(|m| {
-            builtin::register(m);
-            file::register(m);
+            builtin::Builtin::register(m);
+            file::Fs::register(m);
+            os::OS::register(m);
+            net::Tcp::register(m);
             // TODO: register other native modules
         });
         if self.config.auto_gc {

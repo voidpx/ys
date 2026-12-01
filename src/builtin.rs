@@ -1,18 +1,19 @@
 use std::{
-    collections::HashMap, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
+    collections::HashMap,
+    sync::{Arc, LazyLock, atomic::Ordering::Relaxed},
+    time::Duration,
 };
 
 use ys_macros::native_module;
 
 use crate::{
-    argument_error, error::YsError, event::{EventManager, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::YrWait,
+    argument_error, error::YsError, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::YrWait,
 };
 
-struct Builtin;
+pub struct Builtin;
 
-#[native_module(builtin)]
+#[native_module]
 impl Builtin {
-
     #[native("currentYr")]
     fn current_yr(_: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         let r = cur_yr().map(|y| y.id).unwrap_or(0);
@@ -30,9 +31,17 @@ impl Builtin {
     #[native]
     fn print(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        print!("{}", parts.join(" "));
+        Ok(CallResult::Return(None))
+    }
+
+    #[native("printLn")]
+    fn print_ln(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+        let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         println!("{}", parts.join(" "));
         Ok(CallResult::Return(None))
     }
+
 
     #[native]
     fn gc(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
@@ -58,8 +67,12 @@ impl Builtin {
         println!("Number of heap objects: {}", vm.heap.len());
         vm.heap.visit(|o| {
             let t = o.get_type();
-            println!("  Heap Object: {}, RC: {}, marked: {}", t.name(), o.rc.load(Relaxed), o.gc_marked);
-
+            println!(
+                "  Heap Object: {}, RC: {}, marked: {}",
+                t.name(),
+                o.rc.load(Relaxed),
+                o.gc_marked
+            );
         });
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
@@ -76,7 +89,8 @@ impl Builtin {
         vm.ys_routines.do_read(|m| {
             m.iter().for_each(|(k, v)| {
                 let _lock;
-                if *k != cur_yr_id { // current yr was already locked
+                if *k != cur_yr_id {
+                    // current yr was already locked
                     _lock = v.lock()
                 }
                 let st = v.stack_trace();
@@ -95,14 +109,17 @@ impl Builtin {
                 });
                 println!("------------------------");
             });
-
         });
 
         println!("Number of heap objects: {}", vm.heap.len());
         vm.heap.visit(|o| {
             let t = o.get_type();
-            println!("  Heap Object: {}, RC: {}, marked: {}", t.name(), o.rc.load(Relaxed), o.gc_marked);
-
+            println!(
+                "  Heap Object: {}, RC: {}, marked: {}",
+                t.name(),
+                o.rc.load(Relaxed),
+                o.gc_marked
+            );
         });
 
         println!("==========================================\n");
@@ -111,14 +128,14 @@ impl Builtin {
     }
 
     #[native("ByteArray")]
-    fn new_byte_array(vm: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+    fn new_byte_array(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let b: Vec<u8>;
         if args.len() < 1 {
             b = Vec::new();
         } else {
             let n = args[0].get_int()?;
-            if n <= 0 {
-                return Err(argument_error!("ByteArray(len): len must be > 0"));
+            if n < 0 {
+                return Err(argument_error!("ByteArray(capacity): capacity must be >= 0"));
             }
             b = Vec::with_capacity(n as usize);
         }
@@ -127,23 +144,25 @@ impl Builtin {
 
     #[native]
     fn sleep(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-        let r = cur_yr().ok_or_else(|| runtime_error!("sleep() called outside a Y routine"))?;
         if args.len() < 1 {
             return Err(argument_error!("sleep() required a time duration"));
         }
+        let r = cur_yr().ok_or_else(|| runtime_error!("sleep() called outside a Y routine"))?;
         let i = args[0].get_int()? as u64;
         if i == 0 {
             return Ok(CallResult::Return(None));
         }
         let w = r.wait();
         let p = Box::leak(Box::new(w)) as *const YrWait as *const ();
-        get_event_manager()
-            .register_oneshot_timer(Duration::from_millis(i), p, |e| {
-                let w = e.data as *const YrWait as *mut YrWait;
 
-                let wt = unsafe { Box::from_raw(w) };
-                wt.wakeup();
-            })
+        fn handler(h: &EventHandler, _: PollEvent, _: &PollEvent) {
+            let w = h.data as *const YrWait as *mut YrWait;
+            let wt = unsafe { Box::from_raw(w) };
+            wt.wakeup();
+        }
+
+        get_event_manager()
+            .register_oneshot_timer(Duration::from_millis(i), EventHandler {data: p, handler})
             .map_err(|e| runtime_error!("{}", e.to_string()))?;
 
         Ok(CallResult::Yield)

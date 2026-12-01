@@ -19,11 +19,13 @@ mod utility;
 mod vm;
 mod yr;
 mod gc;
+mod os;
+mod net;
 
 use std::collections::HashMap;
-use std::os::unix::thread;
-use std::thread::{sleep, spawn};
-use std::time::Duration;
+// use std::os::unix::thread;
+// use std::thread::{sleep, spawn};
+// use std::time::Duration;
 use std::{fs, io::Read};
 use std::path::PathBuf;
 use std::process;
@@ -868,7 +870,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                                     _ => unreachable!()
                                 }
                                 if prnt {
-                                    let s = "print(".to_owned() + buffer.trim() + ")";
+                                    let s = "printLn(".to_owned() + buffer.trim() + ")";
                                     p = self.parser(Lexer::new(&s).tokenize().unwrap());
                                     stmt = p.parse().unwrap();
                                 }

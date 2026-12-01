@@ -1,0 +1,37 @@
+import tcp
+let listener = tcp.Listener("localhost:8000")
+
+fn acceptOne() {
+	let so = listener.accept()
+	return yr (|| {
+		let ip = so.getPeerAddr()
+		let port = so.getPeerPort()
+		let buf = ByteArray(64)
+		for {
+			let b = so.read(buf)
+			if (b == null) { 
+				print("connection from ", ip, ":", port, " closed")	
+				break
+			}
+			so.write(b)
+		}
+	})()
+}
+
+let arr = []
+for {
+	if (arr.len() >= 5) break
+	let r = acceptOne()
+	arr.push(r)
+}
+
+printLn("stop accepting new connections, and waiting for accepted connections to be terminated")
+
+for r in arr {
+	await r
+}
+
+printLn("all connecitons terminated, done.")
+
+printVmDump()
+

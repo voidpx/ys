@@ -931,7 +931,7 @@ impl UpValue {
         } = self
         {
             let v = &mut stack.frames[*frame_index].local_variables[*slot_index];
-            self.close(v.0.get());
+            self.close(v.0); // ownership transfered to the up value
             v.1 = Value::null(); // already closed, clear the reference
         }
     }
@@ -2589,7 +2589,7 @@ impl ByteArrayType {
     pub fn insert(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 2)?;
         let i = args[0].get_int()?;
-        let b = args[0].get_int()? as u8;
+        let b = args[1].get_int()? as u8;
         let a = this.get_byte_array()?;
         if i < 0 || i as usize > a.len() {
             return Err(index_out_of_bounds_error!(
@@ -2608,22 +2608,57 @@ impl ByteArrayType {
         Ok(CallResult::Return(Some(Value::int(a.len() as i64))))
     }
 
+    fn slice(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        check_args(args, 1)?;
+        let a = this.get_byte_array()?;
+        let r = args[0].get_range()?;
+        if r.start < 0 || r.start >= a.len() as i64 || r.end < 0 || r.end > a.len() as i64 {
+            return Err(index_out_of_bounds_error!("{:?} out of array bounds", r));
+        }
+        fn to_owned(s: &Slice) -> YsResult<Value> {
+            let src = s.source.get_byte_array()?;
+            let r = s.range;
+            let mut new = Vec::<u8>::with_capacity((r.end - r.start).max(0) as usize);
+            
+            for i in r.start as usize..r.end as usize {
+                new.push(src[i]);
+            }
+            Ok(Value::byte_array(new))
+        }
+        let slice = Slice::new(this.get(), *r, to_owned);
+        Ok(CallResult::Return(Some(Value::slice(slice))))
+    }
+
     #[get_attr]
     fn get_attr(this: Value, key: Value) -> YsResult<Option<Value>> {
-        if !key.is_int() {
+        let int_idx = key.is_int();
+        let range_idx = key.is(VT_RANGE);
+        if !int_idx && !range_idx {
             return Ok(None); // let the type decide
         }
-        let i = key.get_int()?;
-        let arr = this.get_byte_array()?;
-        if i < 0 || (i as usize) >= arr.len() {
-            return Err(index_out_of_bounds_error!(
-                "{:?} has length {}, given index was {}",
-                arr,
-                arr.len(),
-                i
-            ));
+        if int_idx {
+            let i = key.get_int().unwrap();
+            let arr = this.get_byte_array()?;
+            if i < 0 || (i as usize) >= arr.len() {
+                return Err(index_out_of_bounds_error!(
+                    "{:?} has length {}, given index was {}",
+                    arr,
+                    arr.len(),
+                    i
+                ));
+            }
+            Ok(Some(Value::int(arr[i as usize] as i64)))
+        } else {
+            let r = Self::slice(this, &[key])?;
+            if let CallResult::Return(s) = r
+                && let Some(ret) = s
+            {
+                Ok(Some(ret))
+            } else {
+                unreachable!()
+            }
         }
-        Ok(Some(Value::int(arr[i as usize] as i64)))
+
     }
 
     #[set_attr]
@@ -3149,6 +3184,18 @@ pub fn check_args(args: &[Value], expected: usize) -> YsResult<()> {
     if args.len() != expected {
         return Err(argument_error!(
             "Expected {} arguments, got {}",
+            expected,
+            args.len()
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+pub fn check_least_args(args: &[Value], expected: usize) -> YsResult<()> {
+    if args.len() < expected {
+        return Err(argument_error!(
+            "Expected at least {} arguments, got {}",
             expected,
             args.len()
         ));

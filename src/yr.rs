@@ -1,6 +1,6 @@
-use std::{cell::UnsafeCell, sync::{Arc, Mutex, MutexGuard}};
+use std::{cell::UnsafeCell, collections::{LinkedList, VecDeque}, sync::{Arc, Mutex, MutexGuard}};
 
-use crate::{error::YsError, rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult}, vm::cur_vm, yr::YrState::{Runnable, Waiting}};
+use crate::{error::YsError, rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult}, runtime_error, vm::{cur_vm, cur_yr}, yr::YrState::{Runnable, Waiting}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -156,5 +156,64 @@ pub struct YrWait {
 impl YrWait {
     pub fn wakeup(self) {
         cur_vm().runq.enqueue(self.yr);
+    }
+}
+
+pub struct WaitQueue {
+    q: Mutex<VecDeque<YrWait>>
+
+}
+
+impl WaitQueue {
+    pub fn new() -> Self {
+        Self {q: Mutex::new(VecDeque::new())}
+    }
+
+    /// add the current yr to the wait queue, waiting for someone else to wake it up
+    pub fn wait(&self) -> YsResult<()> {
+        let yr = cur_yr().ok_or_else(|| runtime_error!("wait() called without a Y routine"))?;
+        let w = yr.wait();
+        let mut q = self.q.lock().unwrap();
+        q.push_back(w);
+        Ok(())
+    }
+
+    pub fn wakeup_one(&self) -> bool {
+        let mut q = self.q.lock().unwrap();
+        if q.is_empty() {
+            return false; // no one is wating?
+        }
+        let y = q.pop_front().unwrap();
+        y.wakeup();
+        true
+    }
+}
+
+
+pub struct WaitQueueNoLock {
+    q: VecDeque<YrWait>
+
+}
+
+impl WaitQueueNoLock {
+    pub fn new() -> Self {
+        Self {q: VecDeque::new()}
+    }
+
+    /// add the current yr to the wait queue, waiting for someone else to wake it up
+    pub fn wait(&mut self) -> YsResult<()> {
+        let yr = cur_yr().ok_or_else(|| runtime_error!("wait() called without a Y routine"))?;
+        let w = yr.wait();
+        self.q.push_back(w);
+        Ok(())
+    }
+
+    pub fn wakeup_one(&mut self) -> bool {
+        if self.q.is_empty() {
+            return false; // no one is wating?
+        }
+        let y = self.q.pop_front().unwrap();
+        y.wakeup();
+        true
     }
 }
