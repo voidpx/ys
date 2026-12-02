@@ -1,5 +1,9 @@
 use std::{
-    collections::HashMap, io::{self, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, os::fd::{AsRawFd, RawFd}, sync::{Arc, LazyLock, Mutex},
+    collections::HashMap,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::{AsRawFd, RawFd},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use ys_macros::{native_module, ys_type};
@@ -11,45 +15,171 @@ use crate::{
     module::*,
     native::NATIVE_MODULE_INTERPRETER,
     rt::{
-        CallResult, VT_BYTEARRAY, VT_OPAQUE, Value, YsObject, YsObjectType,
-        YsResult, check_least_args,
+        CallResult, VT_BYTEARRAY, VT_OPAQUE, Value, YsObject, YsObjectType, YsResult,
+        check_least_args,
     },
     runtime_error,
+    utility::do_on_err,
     vm::YsVM,
     yr::WaitQueueNoLock,
 };
 
 struct TcpAcceptor {
     listener: Option<TcpListener>,
+    event_handler: Option<EventHandler>,
     lock: Mutex<()>,
     wq: WaitQueueNoLock,
 }
 
 impl TcpAcceptor {
-    fn new(listener: TcpListener) -> Self {
-        Self {
+    fn new(listener: TcpListener) -> YsResult<Value> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| io_error!("{}", e.to_string()))?;
+        let a = Self {
             listener: Some(listener),
+            event_handler: None,
             lock: Mutex::new(()),
             wq: WaitQueueNoLock::new(),
+        };
+
+        let obj = Value::new_heap_obj(a, *TCPACCEPTORTYPE);
+        let ar = obj.get_heap_obj::<TcpAcceptor>()?.get_object();
+        do_on_err(
+            || ar.register_accept_event(),
+            || {
+                obj.put();
+            },
+        )?;
+        Ok(obj)
+    }
+
+    fn register_accept_event(&mut self) -> YsResult<()> {
+        if self.listener.is_none() {
+            return Err(io_error!("Tcp listener was already closed"));
         }
+        let l = self.listener.as_ref().unwrap();
+        let handler = EventHandler::new(Self::handler, self as *const TcpAcceptor as *const ());
+        self.event_handler = Some(handler);
+        let ev = PollEvent::Read(Some(self.event_handler.as_ref().unwrap()));
+        get_event_manager()
+            .register_fd(l.as_raw_fd(), &[ev])
+            .map_err(|e| io_error!("{}", e.to_string()))?;
+        Ok(())
+    }
+
+    fn handler(h: &EventHandler, e: PollEvent) {
+        let a = unsafe { &mut *(h.data as *mut TcpAcceptor) };
+        if let Some(l) = &a.listener {
+            handle_event_wakeup(&a.lock, l.as_raw_fd(), e, &mut a.wq);
+        }
+    }
+
+    fn enable_accept(&self, enable: bool) -> YsResult<()> {
+        if let Some(l) = &self.listener {
+            let ev = PollEvent::Read(if enable {
+                Some(self.event_handler.as_ref().unwrap())
+            } else {
+                None
+            });
+            get_event_manager()
+                .modify_events(l.as_raw_fd(), &[ev])
+                .map_err(|e| io_error!("{}", e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        if let Some(l) = self.listener.take() {
+             _ = get_event_manager().unregister_fd(l.as_raw_fd());
+        }
+        self.event_handler.take();
     }
 }
 
 struct TcpSo {
     lock: Mutex<()>,
     stream: Option<TcpStream>,
+    event_handler: Option<EventHandler>,
     peer_addr: SocketAddr,
     wq: WaitQueueNoLock,
 }
 
 impl TcpSo {
-    fn new(stream: TcpStream, peer_addr: SocketAddr) -> Self {
-        Self {
+    fn new(stream: TcpStream, peer_addr: SocketAddr) -> YsResult<Value> {
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| io_error!("{}", e.to_string()))?;
+        let t = Self {
             lock: Mutex::new(()),
             stream: Some(stream),
+            event_handler: None,
             peer_addr,
             wq: WaitQueueNoLock::new(),
+        };
+        let obj = Value::new_heap_obj(t, *TCPSOTYPE);
+        let s = obj.get_heap_obj::<TcpSo>()?.get_object();
+        do_on_err(
+            || s.register_event(true),
+            || {
+                obj.put();
+            },
+        )?;
+        Ok(obj)
+    }
+
+    fn handler(h: &EventHandler, e: PollEvent) {
+        let a = unsafe { &mut *(h.data as *mut TcpSo) };
+        if let Some(s) = &a.stream {
+            handle_event_wakeup(&a.lock, s.as_raw_fd(), e, &mut a.wq);
         }
+    }
+
+    fn close(&mut self) {
+        if let Some(s) = self.stream.take() {
+            _ = get_event_manager().unregister_fd(s.as_raw_fd());
+            self.event_handler.take();
+        }
+    }
+
+    fn register_event(&mut self, rw: bool) -> YsResult<()> {
+        if self.stream.is_none() {
+            return Err(io_error!("Tcp listener was already closed"));
+        }
+        let s = self.stream.as_ref().unwrap();
+        let handler = EventHandler::new(Self::handler, self as *const TcpSo as *const ());
+        self.event_handler = Some(handler);
+        let ev = if rw {
+            PollEvent::Read(Some(self.event_handler.as_ref().unwrap()))
+        } else {
+            PollEvent::Write(Some(self.event_handler.as_ref().unwrap()))
+        };
+        get_event_manager()
+            .register_fd(s.as_raw_fd(), &[ev])
+            .map_err(|e| io_error!("{}", e.to_string()))?;
+        Ok(())
+    }
+
+    fn enable_event(&self, rw: bool, enable: bool) -> YsResult<()> {
+        if let Some(s) = &self.stream {
+            let ev = if rw {
+                PollEvent::Read(if enable {
+                    Some(self.event_handler.as_ref().unwrap())
+                } else {
+                    None
+                })
+            } else {
+                PollEvent::Write(if enable {
+                    Some(self.event_handler.as_ref().unwrap())
+                } else {
+                    None
+                })
+            };
+            get_event_manager()
+                .modify_events(s.as_raw_fd(), &[ev])
+                .map_err(|e| io_error!("{}", e.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -60,15 +190,17 @@ impl TcpSoType {
     fn read(v: Value, args: &[Value]) -> YsResult<CallResult> {
         let t = v.get_heap_obj::<TcpSo>()?.get_object();
         if t.stream.is_none() {
-            return Err(runtime_error!("Tcp socket was already closed"))
+            return Err(runtime_error!("Tcp socket was already closed"));
         }
         let stream = t.stream.as_mut().unwrap();
-        let fd = stream.as_raw_fd();
 
         let buf = if args.len() > 0 {
             let ba = args[0].get_byte_array()?;
-            if ba.capacity() == 0 { // provided buffer has no room
-                return Err(argument_error!("TCP socket read: provided buffer has no room(len = 0)"));
+            if ba.capacity() == 0 {
+                // provided buffer has no room
+                return Err(argument_error!(
+                    "TCP socket read: provided buffer has no room(len = 0)"
+                ));
             }
             ba.resize(ba.capacity(), 0);
             args[0].get()
@@ -79,47 +211,60 @@ impl TcpSoType {
         };
         let b = buf.get_byte_array()?;
 
-        let cleanup = || -> YsResult<()> {
-            // unregister
-            buf.put();
-            get_event_manager().unregister_fd(fd).map_err(|e| io_error!("{}", e.to_string()))?;
-            Ok(())
-        };
-
-        let _lock = t.lock.lock().unwrap();
-        let r = stream.read(b);
-        if let Err(e) = r {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                buf.put(); // release the buffer
-                t.wq.wait()?;
-                let ev = PollEvent {
-                    events: PollEvent::READ,
-                };
-                let _ = get_event_manager().modify_events(fd, ev);
-                return Ok(CallResult::Restart);
+        let ret = {
+            let _lock = t.lock.lock().unwrap();
+            let r = stream.read(b);
+            if let Err(e) = r {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    buf.put(); // release the buffer
+                    t.wq.wait()?;
+                    t.enable_event(true, true)?;
+                    return Ok(CallResult::Restart);
+                }
+                Err(io_error!("{}", e.to_string()))
+            } else {
+                Ok(r.unwrap())
             }
-            // unregister
-            let _ = cleanup();
-            return Err(io_error!("{}", e.to_string()));
+        };
+        let cleanup = |a: &mut TcpSo| {
+            buf.put();
+            a.close();
+        };
+        if let Err(e) = ret {
+            cleanup(t);
+            return Err(e);
         }
-        let len = r.unwrap();
-        if len == 0 { // done
-            cleanup()?;
-            return Ok(CallResult::Return(None)); 
+        let len = ret.unwrap();
+        if len == 0 {
+            // done
+            cleanup(t);
+            return Ok(CallResult::Return(None));
         }
         b.resize(len, 0);
         Ok(CallResult::Return(Some(buf)))
     }
 
     #[method]
+    fn close(v: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let t = v.get_heap_obj::<TcpSo>()?.get_object();
+        t.close();
+        Ok(CallResult::Return(None))
+    }
+
+    #[method("isClosed")]
+    fn is_closed(a: Value, _: &[Value]) -> YsResult<CallResult> {
+        let f = a.get_heap_obj::<TcpSo>()?.get_object();
+        Ok(CallResult::Return(Some(Value::bool(f.stream.is_none()))))
+    }
+
+
+    #[method]
     fn write(v: Value, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 1)?;
         let t = v.get_heap_obj::<TcpSo>()?.get_object();
         if t.stream.is_none() {
-            return Err(runtime_error!("Tcp socket was already closed"))
+            return Err(runtime_error!("Tcp socket was already closed"));
         }
-        let stream = t.stream.as_mut().unwrap();
-        let fd = stream.as_raw_fd();
 
         let buf: &[u8];
         if args[0].is(VT_BYTEARRAY) {
@@ -127,24 +272,37 @@ impl TcpSoType {
         } else if let Ok(s) = args[0].get_str() {
             buf = s.as_bytes();
         } else {
-            return Err(io_error!("Invalid data to write to tcp connection: {}", args[0]));
+            return Err(io_error!(
+                "Invalid data to write to tcp connection: {}",
+                args[0]
+            ));
         }
 
-        let r = stream.write(buf);
-        if let Err(e) = r {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                let ev = PollEvent {
-                    events: PollEvent::WRITE,
-                };
-                let _ = get_event_manager().modify_events(fd, ev);
-                return Ok(CallResult::Restart);
+        let stream = t.stream.as_mut().unwrap();
+        let ret = {
+            let _lock = t.lock.lock().unwrap();
+            let r = stream.write(buf);
+            if let Err(e) = r {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    t.wq.wait()?;
+                    t.enable_event(false, true)?;
+                    return Ok(CallResult::Restart);
+                }
+                Err(io_error!(
+                    "Error writing to tcp connection: {}",
+                    e.to_string()
+                ))
+            } else {
+                Ok(r.unwrap())
             }
-            let _ = get_event_manager().unregister_fd(fd).map_err(|e| io_error!("{}", e.to_string()));
-            return Err(io_error!("Error writing to tcp connection: {}", e.to_string()));
+        };
+        if let Err(e) = ret {
+            t.close();
+            return Err(e);
         }
-        Ok(CallResult::Return(Some(Value::int(r.unwrap() as i64))))
+        let len = ret.unwrap();
+        Ok(CallResult::Return(Some(Value::int(len as i64))))
     }
-
 
     #[method("getPeerAddr")]
     fn get_peer_addr(v: Value, _: &[Value]) -> YsResult<CallResult> {
@@ -163,23 +321,20 @@ impl TcpSoType {
     #[destructor]
     fn destructor(o: &mut YsObject<TcpSo>) -> usize {
         let b = unsafe { Box::from_raw(o as *mut YsObject<TcpSo>) };
+        let o = b.get_object();
+        o.close();
         size_of_val(&*b)
     }
 }
 
-fn handle_read_event_wakeup(lock: &Mutex<()>, fd: RawFd, e: PollEvent, ev_reg: &PollEvent, wq: &mut WaitQueueNoLock) {
-    if !e.read() {
-        return;
-    }
+fn handle_event_wakeup(lock: &Mutex<()>, fd: RawFd, e: PollEvent, wq: &mut WaitQueueNoLock) {
     let _l = lock.lock().unwrap();
-    let mut reg_e = *ev_reg;
-    if e.read() && reg_e.read() {
-        reg_e.set_read(false);
-    }
-    if e.write() && reg_e.write() {
-        reg_e.set_write(false);
-    }
-    let _ = get_event_manager().modify_events(fd, reg_e);
+    let ne = match e {
+        PollEvent::Read(..) => PollEvent::Read(None),
+        PollEvent::Write(..) => PollEvent::Write(None),
+        _ => unreachable!(),
+    };
+    let _ = get_event_manager().modify_events(fd, &[ne]);
     wq.wakeup_one();
 }
 
@@ -192,56 +347,28 @@ impl TcpAcceptorType {
             return Err(argument_error!("Tcp listener was already closed"));
         }
         let l = a.listener.as_ref().unwrap();
-        let lfd = l.as_raw_fd();
-        let so;
-        {
+        let ret = {
             let _lock = a.lock.lock().unwrap();
             let r = l.accept();
             if let Err(e) = r {
                 if e.kind() == io::ErrorKind::WouldBlock {
                     a.wq.wait()?;
-                    let ev = PollEvent {
-                        events: PollEvent::READ,
-                    };
-                    let _ = get_event_manager().modify_events(lfd, ev);
+                    a.enable_accept(true)?;
                     return Ok(CallResult::Restart);
                 }
-                // unregister
-                get_event_manager().unregister_fd(l.as_raw_fd()).map_err(|e| io_error!("{}", e.to_string()))?;
-                return Err(io_error!("{}", e.to_string()));
+                // other error: unregister
+                Err(io_error!("{}", e.to_string()))
+            } else {
+                Ok(r.unwrap())
             }
-            so = r.unwrap();
-        }
-
-        so.0.set_nonblocking(true)
-            .map_err(|e| io_error!("{}", e.to_string()))?;
-
-        let fd = so.0.as_raw_fd();
-
-        let tso = TcpSo::new(so.0, so.1);
-        let tsov = Value::new_heap_obj(tso, *TCPSOTYPE);
-        let sobj = tsov.get_heap_obj::<TcpSo>()?.get_object();
-        let ev = PollEvent {
-            events: PollEvent::READ,
         };
-        fn handler(h: &EventHandler, e: PollEvent, reg: &PollEvent) {
-            let t = unsafe { &mut *(h.data as *mut TcpSo) };
-            if let Some(s) = &t.stream {
-                handle_read_event_wakeup(&t.lock, s.as_raw_fd(), e, reg, &mut t.wq);
-            }
+        if let Err(e) = ret {
+            a.close();
+            return Err(e);
         }
-        get_event_manager()
-            .register_fd(
-                fd,
-                ev,
-                EventHandler {
-                    data: sobj as *const TcpSo as *const (),
-                    handler,
-                },
-            )
-            .map_err(|e| io_error!("{}", e.to_string()))?;
-
-        Ok(CallResult::Return(Some(tsov)))
+        let so = ret.unwrap();
+        let tso = TcpSo::new(so.0, so.1)?;
+        Ok(CallResult::Return(Some(tso)))
     }
 
     #[method("isClosed")]
@@ -253,6 +380,8 @@ impl TcpAcceptorType {
     #[destructor]
     fn destructor(o: &mut YsObject<TcpAcceptor>) -> usize {
         let b = unsafe { Box::from_raw(o as *mut YsObject<TcpAcceptor>) };
+        let o = b.get_object();
+        o.close();
         size_of_val(&*b)
     }
 }
@@ -261,44 +390,20 @@ pub struct Tcp;
 
 #[native_module]
 impl Tcp {
-
     #[native("connect")]
     fn tcp_connect(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 1)?;
         let addr = Self::get_so_addr(args)?;
         let so = TcpStream::connect(addr).map_err(|e| io_error!("{}", e.to_string()))?;
         let peer_addr = so.peer_addr().map_err(|e| io_error!("{}", e.to_string()))?;
-        let fd = so.as_raw_fd();
-        so.set_nonblocking(true).map_err(|e| io_error!("{}", e.to_string()))?;
-        let tso = TcpSo::new(so, peer_addr);
-        let tsov = Value::new_heap_obj(tso, *TCPSOTYPE);
-        let sobj = tsov.get_heap_obj::<TcpSo>()?.get_object();
-        let ev = PollEvent {
-            events: PollEvent::READ,
-        };
-        
-        fn handler(h: &EventHandler, e: PollEvent, reg: &PollEvent) {
-            let t = unsafe { &mut *(h.data as *mut TcpSo) };
-            if let Some(s) = &t.stream {
-                handle_read_event_wakeup(&t.lock, s.as_raw_fd(), e, reg, &mut t.wq);
-            }
-        }
-        get_event_manager()
-            .register_fd(
-                fd,
-                ev,
-                EventHandler {
-                    data: sobj as *const TcpSo as *const (),
-                    handler,
-                },
-            )
-            .map_err(|e| io_error!("{}", e.to_string()))?;
 
-        Ok(CallResult::Return(Some(tsov)))
+        let tso = TcpSo::new(so, peer_addr)?;
+
+        Ok(CallResult::Return(Some(tso)))
     }
 
     fn get_so_addr(args: &[Value]) -> YsResult<String> {
-         let addr;
+        let addr;
         if args.len() == 1 {
             addr = args[0].get_str()?.to_string();
         } else if args.len() >= 2 {
@@ -326,34 +431,8 @@ impl Tcp {
         let addr = Self::get_so_addr(args)?;
         let listener =
             TcpListener::bind(addr.as_str()).map_err(|e| io_error!("{}", e.to_string()))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| io_error!("{}", e.to_string()))?;
-        let fd = listener.as_raw_fd();
-        let acceptor = TcpAcceptor::new(listener);
-        let obj = Value::new_heap_obj(acceptor, *TCPACCEPTORTYPE);
-        let ar = obj.get_heap_obj::<TcpAcceptor>()?.get_object();
-        let ev = PollEvent {
-            events: PollEvent::READ,
-        };
 
-        fn handler(h: &EventHandler, e: PollEvent, reg: &PollEvent) {
-            let a = unsafe { &mut *(h.data as *mut TcpAcceptor) };
-            if let Some(l) = &a.listener {
-                handle_read_event_wakeup(&a.lock, l.as_raw_fd(), e, reg, &mut a.wq);
-            }
-        }
-        get_event_manager()
-            .register_fd(
-                fd,
-                ev,
-                EventHandler {
-                    data: ar as *const TcpAcceptor as *const (),
-                    handler
-                },
-            )
-            .map_err(|e| io_error!("{}", e.to_string()))?;
-
-        Ok(CallResult::Return(Some(obj)))
+        let a = TcpAcceptor::new(listener)?;
+        Ok(CallResult::Return(Some(a)))
     }
 }

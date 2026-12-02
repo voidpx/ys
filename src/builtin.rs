@@ -154,15 +154,18 @@ impl Builtin {
         }
         let w = r.wait();
         let p = Box::leak(Box::new(w)) as *const YrWait as *const ();
-
-        fn handler(h: &EventHandler, _: PollEvent, _: &PollEvent) {
+        
+        fn handler(h: &EventHandler, _: PollEvent) {
             let w = h.data as *const YrWait as *mut YrWait;
             let wt = unsafe { Box::from_raw(w) };
             wt.wakeup();
+            // drop the handler after the oneshot fire
+            let _ = unsafe {Box::from_raw(h as *const EventHandler as *mut EventHandler)};
         }
-
+        let h = Box::leak(Box::new(EventHandler::new(handler, p)));
+        
         get_event_manager()
-            .register_oneshot_timer(Duration::from_millis(i), EventHandler {data: p, handler})
+            .register_oneshot_timer(Duration::from_millis(i), h)
             .map_err(|e| runtime_error!("{}", e.to_string()))?;
 
         Ok(CallResult::Yield)

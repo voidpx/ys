@@ -10,7 +10,7 @@ fn acceptOne() {
 		for {
 			let b = so.read(buf)
 			if (b == null) { 
-				print("connection from ", ip, ":", port, " closed")	
+				printLn("connection from ", ip, ":", port, " closed")	
 				break
 			}
 			so.write(b)

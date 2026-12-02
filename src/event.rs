@@ -1,13 +1,12 @@
-use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fmt::Debug;
-use std::io::{self, Error};
+use std::io::{self};
 use std::os::fd::RawFd;
-use std::os::raw::c_void;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use libc::intptr_t;
+use libc::{EV_RECEIPT, intptr_t};
 
 #[cfg(target_os = "macos")]
 pub type Poller = MacPoller;
@@ -15,107 +14,37 @@ pub type Poller = MacPoller;
 #[cfg(target_os = "macos")]
 pub type EvManager = MacPoller;
 
-enum EventAction {
-    Register,
-    Modify,
-    Unregister,
-}
 
-#[derive(Copy, Clone)]
-struct EventData {
-    events: PollEvent,
-    handler: EventHandler,
-}
-
-impl Debug for EventData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EventData")
-            .field("events", &self.events)
-            .finish()
-    }
-}
-
-impl EventData {
-    pub fn new(events: PollEvent, handler: EventHandler) -> Self {
-        Self { events, handler }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PollEvent {
-    pub events: usize,
+#[derive(Clone, Copy)]
+pub enum PollEvent {
+    Read(Option<*const EventHandler>), // caller should ensure the life time of the event handler is as long as it's needed
+    Write(Option<*const EventHandler>),
+    Timer(usize),
 }
 
 #[derive(Clone, Copy)]
 pub struct EventHandler {
     pub data: *const (),
-    pub handler: fn(&EventHandler, PollEvent, &PollEvent),
+    pub handler: fn(&EventHandler, PollEvent),
 }
 
-impl PollEvent {
-    pub const READ: usize = 0x01;
-    pub const WRITE: usize = 0x02;
-    pub const TIMER: usize = 0x04;
-
-    pub fn new() -> Self {
-        Self { events: 0 }
-    }
-
-    pub fn set_data(&mut self) -> &Self {
-        self
-    }
-
-    pub fn set_read(&mut self, on: bool) -> &mut Self {
-        if on {
-            self.events |= Self::READ;
-        } else {
-            self.events &= !Self::READ;
-        }
-        self
-    }
-
-    pub fn set_write(&mut self, on: bool) -> &mut Self {
-        if on {
-            self.events |= Self::WRITE;
-        } else {
-            self.events &= !Self::WRITE;
-        }
-        self
-    }
-
-    pub fn set_timer(&mut self, on: bool) -> &mut Self {
-        if on {
-            self.events |= Self::TIMER;
-        } else {
-            self.events &= !Self::TIMER;
-        }
-        self
-    }
-
-    pub fn read(&self) -> bool {
-        self.events & PollEvent::READ > 0
-    }
-
-    pub fn write(&self) -> bool {
-        self.events & PollEvent::WRITE > 0
-    }
-
-    pub fn timer(&self) -> bool {
-        self.events & PollEvent::TIMER > 0
+impl EventHandler {
+    pub fn new(handler: fn(&EventHandler, PollEvent), data: *const ()) -> Self {
+        EventHandler { data, handler }
     }
 }
 
 pub trait EventManager {
-    fn register_fd(&self, fd: RawFd, events: PollEvent, handler: EventHandler) -> io::Result<()>;
+    fn register_fd(&self, fd: RawFd, events: &[PollEvent]) -> io::Result<()>;
 
-    fn modify_events(&self, fd: RawFd, events: PollEvent) -> io::Result<()>;
+    fn modify_events(&self, fd: RawFd, events: &[PollEvent]) -> io::Result<()>;
 
     fn unregister_fd(&self, fd: RawFd) -> io::Result<()>;
 
     fn register_oneshot_timer(
         &self,
         duration: Duration,
-        handler: EventHandler,
+        handler: *const EventHandler,
     ) -> io::Result<usize>;
 }
 
@@ -127,8 +56,6 @@ pub trait EventPoller {
 #[cfg(target_os = "macos")]
 pub struct MacPoller {
     kqueue: i32,
-    fd_registry: Mutex<HashMap<RawFd, EventData>>,
-    timer_registry: Mutex<HashMap<usize, EventData>>,
 }
 
 unsafe impl Sync for MacPoller {}
@@ -143,8 +70,6 @@ impl MacPoller {
         } else {
             Ok(Self {
                 kqueue: fd,
-                fd_registry: Mutex::new(HashMap::new()),
-                timer_registry: Mutex::new(HashMap::new()),
             })
         }
     }
@@ -152,102 +77,62 @@ impl MacPoller {
     fn kqueue_fd_call(
         &self,
         fd: RawFd,
-        events: Option<PollEvent>,
-        handler: Option<EventHandler>,
-        action: EventAction,
-    ) -> io::Result<Option<EventData>> {
-        let pe: &EventData;
-        let flags: u16;
-        let mut old = None;
-        let registry = &mut *self.fd_registry.lock().unwrap();
-        match action {
-            EventAction::Register => {
-                let ev =
-                    events.ok_or_else(|| Error::new(io::ErrorKind::Other, "No events provided"))?;
-                let h = handler
-                    .ok_or_else(|| Error::new(io::ErrorKind::Other, "No event handler provided"))?;
-                if registry.contains_key(&fd) {
-                    return Err(Error::new(io::ErrorKind::Other, "fd already registered"));
-                }
-                let e = EventData::new(ev, h);
-                registry.insert(fd, e);
-                pe = registry.get(&fd).unwrap();
-                flags = libc::EV_ADD;
+        events: &[PollEvent],
+    ) -> io::Result<()> {
+        let create_ev = |flags, filter, data| {
+            libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: filter,
+                flags: flags,
+                fflags: 0,
+                data: 0,
+                udata: data,
             }
-            EventAction::Modify => {
-                if !registry.contains_key(&fd) {
-                    return Err(Error::new(io::ErrorKind::Other, "fd not registered"));
-                }
-                let ev = registry.get_mut(&fd).unwrap();
-                if let Some(e) = events {
-                    ev.events = e;
-                }
-                if let Some(h) = handler {
-                    ev.handler = h;
-                }
-                pe = ev;
-                flags = libc::EV_ADD;
-            }
-            EventAction::Unregister => {
-                old = registry.remove(&fd);
-                pe = old
-                    .as_ref()
-                    .ok_or_else(|| Error::new(io::ErrorKind::Other, "fd not registered"))?;
-                flags = libc::EV_DELETE;
-            }
-        }
-
-        let p = pe as *const EventData as *mut c_void;
-
-        let create_ev = |ft: i16, fg: u16| libc::kevent {
-            ident: fd as libc::uintptr_t,
-            filter: ft,
-            flags: fg,
-            fflags: 0,
-            data: 0,
-            udata: p,
         };
 
-        let enable_fg;
-        let disable_fg;
-        if flags == libc::EV_ADD {
-            enable_fg = flags | libc::EV_ENABLE;
-            disable_fg = flags | libc::EV_DISABLE;
+        let mut ev = Vec::new();
+        if events.is_empty() {
+            ev.push(create_ev(libc::EV_DELETE | libc::EV_RECEIPT, libc::EVFILT_READ, 0 as *mut c_void));
+            ev.push(create_ev(libc::EV_DELETE | libc::EV_RECEIPT, libc::EVFILT_WRITE, 0 as *mut c_void));
         } else {
-            // delete
-            enable_fg = flags;
-            disable_fg = flags;
+            events.iter().for_each(|e| {
+                let mut flags = libc::EV_ADD | libc::EV_RECEIPT;
+                let filter: i16;
+                let ptr;
+                if matches!(e, PollEvent::Read(..)) {
+                    filter = libc::EVFILT_READ;
+                } else if matches!(e, PollEvent::Write(..))  {
+                    filter = libc::EVFILT_WRITE;
+                } else {
+                    unreachable!()
+                }
+                match e {
+                    PollEvent::Read(h) | PollEvent::Write(h) => {
+                        if let Some(handler) = h {
+                            flags |= libc::EV_ENABLE;
+                            ptr = (*handler) as *const EventHandler as *mut c_void;
+                        } else {
+                            flags |= libc::EV_DISABLE;
+                            ptr = 0 as *mut c_void;
+                        }
+                    }
+                    _ => unreachable!()
+                }
+                ev.push(create_ev(flags, filter, ptr));
+            });
         }
-
-        let ev_read = create_ev(libc::EVFILT_READ, enable_fg);
-        let dis_read = create_ev(libc::EVFILT_READ, disable_fg);
-
-        let ev_write = create_ev(libc::EVFILT_WRITE, enable_fg);
-        let dis_write = create_ev(libc::EVFILT_WRITE, disable_fg);
-
-        let ev_read_only = [ev_read, dis_write];
-        let ev_write_only = [dis_read, ev_write];
-        let ev_read_write = [ev_read, ev_write];
-        let ev_none = [dis_read, dis_write];
-
-        let ev: &[libc::kevent];
-        if pe.events.read() && pe.events.write() {
-            ev = &ev_read_write;
-        } else if pe.events.read() {
-            ev = &ev_read_only;
-        } else if pe.events.write() {
-            ev = &ev_write_only;
-        } else {
-            ev = &ev_none;
-        }
-
+        
+        let ev_data: &[libc::kevent] = &ev;
+        let mut rct = Vec::with_capacity(ev_data.len());
+        rct.resize(ev_data.len(), unsafe { std::mem::zeroed() });
+        let receipts: &mut [libc::kevent] = &mut rct;
         let ret = unsafe {
             libc::kevent(
                 self.kqueue,
-                ev.as_ptr(),
-                ev.len() as i32,
-                std::ptr::null_mut(),
-                0,
+                ev_data.as_ptr(),
+                ev_data.len() as i32,
+                receipts.as_mut_ptr(),
+                receipts.len() as i32,
                 std::ptr::null(),
             )
         };
@@ -255,31 +140,29 @@ impl MacPoller {
         if ret == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(old)
+        Ok(())
     }
 }
 
 impl EventManager for MacPoller {
-    fn register_fd(&self, fd: RawFd, events: PollEvent, handler: EventHandler) -> io::Result<()> {
-        let old = self.kqueue_fd_call(fd, Some(events), Some(handler), EventAction::Register)?;
-        assert!(old.is_none());
-        Ok(())
+    fn register_fd(&self, fd: RawFd, events: &[PollEvent]) -> io::Result<()> {
+        assert!(!events.is_empty());
+        self.kqueue_fd_call(fd, events)
     }
 
-    fn modify_events(&self, fd: RawFd, events: PollEvent) -> io::Result<()> {
-        let _old = self.kqueue_fd_call(fd, Some(events), None, EventAction::Modify)?;
-        Ok(())
+    fn modify_events(&self, fd: RawFd, events: &[PollEvent]) -> io::Result<()> {
+        assert!(!events.is_empty());
+        self.kqueue_fd_call(fd, events)
     }
 
     fn unregister_fd(&self, fd: RawFd) -> io::Result<()> {
-        let _old = self.kqueue_fd_call(fd, None, None, EventAction::Unregister)?;
-        Ok(())
+        self.kqueue_fd_call(fd, &[])
     }
 
     fn register_oneshot_timer(
         &self,
         duration: Duration,
-        handler: EventHandler,
+        handler: *const EventHandler
     ) -> io::Result<usize> {
         let id = TIMER_ID.fetch_add(1, std::sync::atomic::Ordering::Acquire);
         let e = libc::kevent {
@@ -288,18 +171,8 @@ impl EventManager for MacPoller {
             flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
             fflags: libc::NOTE_NSECONDS,
             data: duration.as_nanos() as intptr_t,
-            udata: id as *mut c_void,
+            udata: handler as *mut c_void,
         };
-        let registry = &mut *self.timer_registry.lock().unwrap();
-        registry.insert(
-            id,
-            EventData::new(
-                PollEvent {
-                    events: PollEvent::TIMER,
-                },
-                handler,
-            ),
-        );
         let ret = unsafe {
             libc::kevent(
                 self.kqueue,
@@ -319,11 +192,11 @@ impl EventManager for MacPoller {
 }
 
 impl<T: EventManager + ?Sized> EventManager for &T {
-    fn register_fd(&self, fd: RawFd, events: PollEvent, handler: EventHandler) -> io::Result<()> {
-        (*self).register_fd(fd, events, handler)
+    fn register_fd(&self, fd: RawFd, events: &[PollEvent]) -> io::Result<()> {
+        (*self).register_fd(fd, events)
     }
 
-    fn modify_events(&self, fd: RawFd, events: PollEvent) -> io::Result<()> {
+    fn modify_events(&self, fd: RawFd, events: &[PollEvent]) -> io::Result<()> {
         (*self).modify_events(fd, events)
     }
 
@@ -334,7 +207,7 @@ impl<T: EventManager + ?Sized> EventManager for &T {
     fn register_oneshot_timer(
         &self,
         duration: Duration,
-        handler: EventHandler,
+        handler: *const EventHandler,
     ) -> io::Result<usize> {
         (*self).register_oneshot_timer(duration, handler)
     }
@@ -368,31 +241,23 @@ impl EventPoller for MacPoller {
         }
 
         for event in &events[..n as usize] {
+            let h = unsafe {
+                &*(event.udata as *const EventHandler)
+            };
             if event.filter == libc::EVFILT_TIMER {
                 let id = event.ident;
-                let mut e = {
-                    let reg = &mut *self.timer_registry.lock().unwrap();
-                    reg.remove(&id)
-                };
-                if let Some(ev) = &mut e {
-                    // events is set to the timer id
-                    (ev.handler.handler)(&ev.handler, PollEvent { events: id }, &ev.events);
+                let ev = PollEvent::Timer(id);
+                (h.handler)(h, ev);
+            } else{ 
+                let ev;
+                if event.filter == libc::EVFILT_READ || event.flags & libc::EV_EOF > 0 {
+                    ev = PollEvent::Read(Some(h));
+                } else if event.filter == libc::EVFILT_WRITE || event.flags & libc::EV_EOF > 0 {
+                    ev = PollEvent::Write(Some(h));
+                } else {
+                    unreachable!(); //?   
                 }
-            } else {
-                let ed = {
-                    let reg = &mut *&mut self.fd_registry.lock().unwrap();
-                    reg.get(&(event.ident as RawFd)).cloned()
-                };
-                if let Some(t) = ed {
-                    let mut e = PollEvent::new();
-                    if event.filter == libc::EVFILT_READ || event.flags & libc::EV_EOF > 0 {
-                        e.set_read(true);
-                    }
-                    if event.filter == libc::EVFILT_WRITE || event.flags & libc::EV_EOF > 0 {
-                        e.set_write(true);
-                    }
-                    (t.handler.handler)(&t.handler, e, &t.events);
-                }
+                (h.handler)(h, ev);
             }
         }
 
@@ -437,27 +302,28 @@ mod tests {
         struct P {
             a: i32,
         }
+        let p = P { a: 0 };
+        fn h(h:&EventHandler, _: PollEvent) {
+                let r = unsafe { &mut *(h.data as *const P as *mut P) };
+                println!("{}", r.a);
+                r.a += 1;
+                r.start_timer(h).unwrap();
+            
+        }
+        let handler = EventHandler {
+                        data: &p as *const P as *const (),
+                        handler: h,
+                    };
 
         impl P {
-            fn start_timer(&self) -> io::Result<usize> {
-                fn h(h:&EventHandler, _: PollEvent, _: &PollEvent) {
-                        let r = unsafe { &mut *(h.data as *const P as *mut P) };
-                        println!("{}", r.a);
-                        r.a += 1;
-                        r.start_timer().unwrap();
-                    
-                }
+            fn start_timer(&self, handler: &EventHandler) -> io::Result<usize> {
                 POLLER.register_oneshot_timer(
                     Duration::from_millis(100),
-                    EventHandler {
-                        data: self as *const P as *const (),
-                        handler: h,
-                    },
+                    handler
                 )
             }
         }
-        let p = P { a: 0 };
-        p.start_timer().unwrap();
+        p.start_timer(&handler).unwrap();
 
         thread::sleep(Duration::from_millis(500));
         assert!(p.a >= 4 && p.a <= 5);
