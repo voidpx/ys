@@ -726,6 +726,7 @@ impl YsVM {
             builtin::Builtin::register(m);
             file::Fs::register(m);
             os::OS::register(m);
+            net::Net::register(m);
             net::Tcp::register(m);
             net::Udp::register(m);
             // TODO: register other native modules

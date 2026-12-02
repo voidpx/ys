@@ -36,6 +36,14 @@ impl SockAddrType {
         let b = unsafe { Box::from_raw(o as *mut YsObject<SocketAddr>) };
         size_of_val(&*b)
     }
+
+    #[method("toString")]
+    fn to_string(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let a = this.get_heap_obj::<SocketAddr>()?.get_object();
+        let port = a.port();
+        let addr = a.ip().to_string() + ":" + &port.to_string();
+        Ok(CallResult::Return(Some(Value::string(addr))))
+    }
 }
 
 struct TcpAcceptor {
@@ -452,14 +460,22 @@ fn resolve_sock_addr(args: &[Value]) -> YsResult<SocketAddr> {
     Ok(addr)
 }
 
-pub struct Tcp;
+pub struct Net;
 
-#[native_module("net.tcp")]
-impl Tcp {
+#[native_module]
+impl Net {
+    
     #[native("SocketAddr")]
     fn new_sock_addr(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         Ok(CallResult::Return(Some(new_sock_addr(args)?)))
     }
+}
+
+
+pub struct Tcp;
+
+#[native_module("net.tcp")]
+impl Tcp {
 
     #[native("connect")]
     fn tcp_connect(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {

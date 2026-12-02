@@ -26,42 +26,44 @@ impl Builtin {
         Ok(CallResult::Return(Some(v)))
     }
 
-    #[native]
-    fn print(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-        let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        print!("{}", parts.join(" "));
-        _ = io::stdout().flush();
+    fn __print<P>(_: Arc<YsVM>, args: &[Value], p: P) -> YsResult<CallResult> 
+    where P: FnOnce(&String)
+    {
+        let parts: Vec<String> = args.iter().map(|a| a.get_obj_type().unwrap().obj_to_string(*a).unwrap_or_else(|e|e.to_string())).collect();
+        p(&parts.join(" "));
         Ok(CallResult::Return(None))
+    }
+
+    #[native]
+    fn print(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
+        Self::__print(vm, args, |s| print!("{}", s))
     }
 
     #[native("println")]
-    fn print_ln(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
-        let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        println!("{}", parts.join(" "));
-        Ok(CallResult::Return(None))
+    fn print_ln(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
+        Self::__print(vm, args, |s| println!("{}", s))
     }
 
-
     #[native]
-    fn gc(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+    fn gc(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         vm.gc();
         Ok(CallResult::Return(None))
     }
 
     #[native("getGCRounds")]
-    fn get_gc_rounds(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+    fn get_gc_rounds(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         let r = vm.gc_rounds();
         Ok(CallResult::Return(Some(Value::int(r as i64))))
     }
 
     #[native("getHeapObjectCount")]
-    fn get_heap_objects(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+    fn get_heap_objects(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         let c = vm.heap.len();
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
 
     #[native("printHeapDump")]
-    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         let c = vm.heap.len();
         println!("Number of heap objects: {}", vm.heap.len());
         vm.heap.visit(|o| {
@@ -77,7 +79,7 @@ impl Builtin {
     }
 
     #[native("printVmDump")]
-    fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> Result<CallResult, YsError> {
+    fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         println!("\n================ VM STATE ================");
         println!("Number of workers:    {}", vm.workers.read().unwrap().len());
         println!(
@@ -127,7 +129,7 @@ impl Builtin {
     }
 
     #[native("ByteArray")]
-    fn new_byte_array(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+    fn new_byte_array(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
         let b: Vec<u8>;
         if args.len() < 1 {
             b = Vec::new();
@@ -142,7 +144,7 @@ impl Builtin {
     }
 
     #[native]
-    fn sleep(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
+    fn sleep(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
         if args.len() < 1 {
             return Err(argument_error!("sleep() required a time duration"));
         }

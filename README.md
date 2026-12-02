@@ -8,7 +8,7 @@ fn fib(n) {
     if n <= 1 { return n }
     return fib(n - 1) + fib(n - 2)
 }
-printLn(fib(20))   // → 6765
+println(fib(20))   // → 6765
 ```
 
 ## Features
@@ -84,8 +84,8 @@ The binary is at `target/release/ys`.  Dependencies are `clap` (CLI),
 `YsRoutine` (from `yr`).  `type(v).name()` returns a value's type name.
 
 ```js
-printLn(1, 1.5, "hi", 'c', true, null, [ 1, 2 ], { a: 1 }, 0..3)
-printLn(type(1).name(), type("hi").name())   // Integer String
+println(1, 1.5, "hi", 'c', true, null, [ 1, 2 ], { a: 1 }, 0..3)
+println(type(1).name(), type("hi").name())   // Integer String
 ```
 
 ### Variables
@@ -106,8 +106,8 @@ ternary `a ? b : c`, and compound assignment `+= -= *= /= %= &= |= ^= <<= >>=`.
 
 ```js
 let label = n > 0 ? "positive" : "non-positive"
-printLn(0 || 5, 1 && 5)      // 5 5
-printLn(7 % 3, -1 >>> 60)    // 1 15
+println(0 || 5, 1 && 5)      // 5 5
+println(7 % 3, -1 >>> 60)    // 1 15
 ```
 
 Numeric operators accept int/float mixes; there is no bool→number coercion.
@@ -134,24 +134,24 @@ fn counter() {
 ### Control Flow
 
 ```js
-if x > 0 { printLn("positive") }
-else if x < 0 { printLn("negative") }
-else { printLn("zero") }
+if x > 0 { println("positive") }
+else if x < 0 { println("negative") }
+else { println("zero") }
 
-for i in 0..10 { printLn(i) }          // range (exclusive end)
-for i in 0..=10 { printLn(i) }         // inclusive end
-for i in (0..10).rev() { printLn(i) }  // reversed range
-for e in [1, 2, 3] { printLn(e) }      // array elements
-for c in "hi" { printLn(c) }           // Char values
+for i in 0..10 { println(i) }          // range (exclusive end)
+for i in 0..=10 { println(i) }         // inclusive end
+for i in (0..10).rev() { println(i) }  // reversed range
+for e in [1, 2, 3] { println(e) }      // array elements
+for c in "hi" { println(c) }           // Char values
 for k, v in {a: 1, b: 2} { }           // object pairs (order unspecified)
 for { break }                          // infinite loop
 
 match status {                         // pattern matching
-    200 => printLn("ok")
-    301 | 302 => printLn("redirect")
-    400..500 => printLn("client error")
-    code if code < 100 => printLn("info", code)
-    _ => printLn("unknown")
+    200 => println("ok")
+    301 | 302 => println("redirect")
+    400..500 => println("client error")
+    code if code < 100 => println("info", code)
+    _ => println("unknown")
 }
 ```
 
@@ -175,11 +175,11 @@ let arr = [1, "two", true]
 arr[0] = 42                  // index assignment (bounds-checked)
 let part = arr[1..3]         // Slice view
 let copy = part.toOwned()    // materialised array
-printLn(arr.len(), arr.rev(), arr[0])
+println(arr.len(), arr.rev(), arr[0])
 
 let o = { x: 10 }
 o.y = 20                     // inserts
-printLn(o.x, o.missing)      // 10 null
+println(o.x, o.missing)      // 10 null
 
 let bytes = ByteArray(8)     // capacity 8, length 0
 bytes.push(0x41)
@@ -188,9 +188,9 @@ bytes.push(0x41)
 ### Iterators
 
 ```js
-printLn((0..6).iter().filter(|x| x % 2 == 0).map(|x| x * x).collect())
+println((0..6).iter().filter(|x| x % 2 == 0).map(|x| x * x).collect())
 // [ 0, 4, 16 ]
-printLn((1..4).iter().collect(|| 0, |acc, x| acc + x))   // 6
+println((1..4).iter().collect(|| 0, |acc, x| acc + x))   // 6
 ```
 
 ### Exception Handling
@@ -199,9 +199,9 @@ printLn((1..4).iter().collect(|| 0, |acc, x| acc + x))   // 6
 try {
     throw "something went wrong"
 } catch (err) {
-    printLn("Caught:", err)      // Error object
+    println("Caught:", err)      // Error object
 } finally {
-    printLn("cleanup")
+    println("cleanup")
 }
 ```
 
@@ -218,7 +218,7 @@ export fn mul(a, b) { return a * b }
 // main.ys
 import { add, mul } from "math.ys"   // named imports
 import "math.ys" as math             // whole module
-printLn(add(2, 3), math.mul(2, 3))   // 5 6
+println(add(2, 3), math.mul(2, 3))   // 5 6
 ```
 
 Paths are used as written (relative to the working directory); `.ys` modules
@@ -227,7 +227,7 @@ imported by bare name:
 
 ```js
 import fs
-printLn(fs.readAsString("math.ys").len())
+println(fs.readAsString("math.ys").len())
 ```
 
 ### Concurrency
@@ -236,16 +236,16 @@ printLn(fs.readAsString("math.ys").len())
 fn work(n) { sleep(10) return n * 2 }
 
 let h = yr work(21)      // start a Y routine
-printLn(await h)         // 42
+println(await h)         // 42
 
-printLn(await yr work(1))   // start and await
+println(await yr work(1))   // start and await
 ```
 
 ### Builtins and Native Modules
 
 | Name | Purpose |
 |---|---|
-| `print` / `printLn` | write arguments, space separated (with/without newline) |
+| `print` / `println` | write arguments, space separated (with/without newline) |
 | `type(v)` | type object (`type(v).name()`) |
 | `ByteArray([n])` | new byte array |
 | `gc()`, `getGCRounds()`, `getHeapObjectCount()` | garbage collector control/introspection |

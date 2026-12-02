@@ -1125,6 +1125,23 @@ impl<T: Sized + 'static> YsObjectType<T> {
         }
     }
 
+    pub fn obj_to_string(&self, v: Value) -> YsResult<String> {
+        if let Some(i) = self.methods_ref.get("toString") {
+            let m = self.methods[*i as usize];
+            let r = m(v, &[])?;
+            match r {
+                CallResult::Return(v) => {
+                    if let Some(s) = v {
+                        return Ok(s.get_str()?.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let s = v.format()?;
+        Ok(s)
+    }
+
     fn to_string(v: Value, _args: &[Value]) -> YsResult<CallResult> {
         let s = v.format()?;
         Ok(CallResult::Return(Some(Value::string(s))))
