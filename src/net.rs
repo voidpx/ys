@@ -18,7 +18,6 @@ use crate::{
         CallResult, VT_BYTEARRAY, VT_OPAQUE, Value, YsObject, YsObjectType, YsResult,
         check_least_args,
     },
-    runtime_error,
     utility::do_on_err,
     vm::YsVM,
     yr::WaitQueueNoLock,
@@ -190,7 +189,7 @@ impl TcpSoType {
     fn read(v: Value, args: &[Value]) -> YsResult<CallResult> {
         let t = v.get_heap_obj::<TcpSo>()?.get_object();
         if t.stream.is_none() {
-            return Err(runtime_error!("Tcp socket was already closed"));
+            return Err(io_error!("Tcp socket was already closed"));
         }
         let stream = t.stream.as_mut().unwrap();
 
@@ -263,7 +262,7 @@ impl TcpSoType {
         check_least_args(args, 1)?;
         let t = v.get_heap_obj::<TcpSo>()?.get_object();
         if t.stream.is_none() {
-            return Err(runtime_error!("Tcp socket was already closed"));
+            return Err(io_error!("Tcp socket was already closed"));
         }
 
         let buf: &[u8];

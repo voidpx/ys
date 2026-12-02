@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use libc::{EV_RECEIPT, intptr_t};
+use libc::intptr_t;
 
 #[cfg(target_os = "macos")]
 pub type Poller = MacPoller;
