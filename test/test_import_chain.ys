@@ -1,7 +1,7 @@
 import { magic_plus } from "test/test_lib_b.ys"
 
 let result = magic_plus(500)
-print(result)
+println(result)
 if result == 1000 {
     return 1
 }

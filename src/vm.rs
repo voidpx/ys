@@ -727,6 +727,7 @@ impl YsVM {
             file::Fs::register(m);
             os::OS::register(m);
             net::Tcp::register(m);
+            net::Udp::register(m);
             // TODO: register other native modules
         });
         if self.config.auto_gc {

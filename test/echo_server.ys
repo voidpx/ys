@@ -1,4 +1,4 @@
-import tcp
+import net.tcp
 let listener = tcp.Listener("localhost:8000")
 
 fn acceptOne() {
@@ -10,7 +10,7 @@ fn acceptOne() {
 		for {
 			let b = so.read(buf)
 			if (b == null) { 
-				printLn("connection from ", ip, ":", port, " closed")	
+				println("connection from ", ip, ":", port, " closed")	
 				break
 			}
 			so.write(b)
@@ -25,13 +25,13 @@ for {
 	arr.push(r)
 }
 
-printLn("stop accepting new connections, and waiting for accepted connections to be terminated")
+println("stop accepting new connections, and waiting for accepted connections to be terminated")
 
 for r in arr {
 	await r
 }
 
-printLn("all connecitons terminated, done.")
+println("all connecitons terminated, done.")
 
 printVmDump()
 

@@ -870,7 +870,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                                     _ => unreachable!()
                                 }
                                 if prnt {
-                                    let s = "printLn(".to_owned() + buffer.trim() + ")";
+                                    let s = "println(".to_owned() + buffer.trim() + ")";
                                     p = self.parser(Lexer::new(&s).tokenize().unwrap());
                                     stmt = p.parse().unwrap();
                                 }

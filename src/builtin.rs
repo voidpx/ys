@@ -1,7 +1,5 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, atomic::Ordering::Relaxed},
-    time::Duration,
+    collections::HashMap, io::{self, Write}, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
 };
 
 use ys_macros::native_module;
@@ -32,10 +30,11 @@ impl Builtin {
     fn print(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         print!("{}", parts.join(" "));
+        _ = io::stdout().flush();
         Ok(CallResult::Return(None))
     }
 
-    #[native("printLn")]
+    #[native("println")]
     fn print_ln(_: Arc<YsVM>, args: &[Value]) -> Result<CallResult, YsError> {
         let parts: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         println!("{}", parts.join(" "));

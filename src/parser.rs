@@ -476,14 +476,30 @@ impl Parser {
                 self.line()
             ));
         } else if matches!(self.peek(), Token::Ident(_)) {
-            let name = if let (Token::Ident(n), _) = self.advance() {
-                n
-            } else {
+            let (Token::Ident(n), _) = self.advance() else {
                 unreachable!()
             };
+            let mut mn = n.clone();
+            let mut alias = n.clone();
+            while *self.peek() == Token::Dot {
+                self.advance();
+                if matches!(self.peek(), Token::Ident(_)) {
+                    let (Token::Ident(p), _) = self.advance() else {
+                        unreachable!()
+                    };
+                    mn.push('.');
+                    mn.push_str(&p);
+                    alias = p;
+                }
+            }
+            if *self.peek() == Token::As {
+                self.advance(); // consume `as`
+                alias = self.expect_ident()?;
+            }
+            self.skip_semi();
             return Ok(Stmt::ImportModule {
-                path: name.clone(),
-                alias: name,
+                path: mn.clone(),
+                alias,
                 line,
             });
         }

@@ -1,19 +1,19 @@
 yr ( || {
 	for {
-		print("yr 1")
+		println("yr 1")
 		sleep(1000)
 	}
 })()
 
 yr ( || {
 	for {
-		print("yr 2")
+		println("yr 2")
 		sleep(1000)
 	}
 })()
 
 for {
-	print("main")
+	println("main")
 	printVmDump()
 	sleep(1000)
 }

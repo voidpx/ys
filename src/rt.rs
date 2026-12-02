@@ -1183,6 +1183,10 @@ impl<T: Sized + 'static> YsObjectType<T> {
     pub fn name(&self) -> &str {
         self.name
     }
+
+    pub fn is_same_as<O>(&self, t: &YsObjectType<O>) -> bool {
+        std::ptr::addr_eq(self, t)
+    }
 }
 
 #[derive(Debug)]

@@ -53,7 +53,7 @@ pub fn native_module(
     }
 
     let mod_id = Ident::new(&ty, Span::call_site());
-    let table_name = format!("{}_FUNCTIONS", mod_name.to_uppercase());
+    let table_name = format!("{}_FUNCTIONS", mod_name.replace('.', "_").to_uppercase());
     let table_ident = Ident::new(&table_name, Span::call_site());
     let expanded = quote! {
         #input
