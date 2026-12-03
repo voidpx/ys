@@ -897,7 +897,7 @@ impl YsVM {
                     if let Some(ref e) = s.error {
                         ret = Err(e.clone());
                     } else {
-                        ret = Ok(CallResult::Return(s.ret_value));
+                        ret = Ok(CallResult::Return(s.ret_value.map(|v| v.get())));
                     }
                     self.remove_yr(yr.id);
                     return ret;
@@ -908,24 +908,25 @@ impl YsVM {
     }
 
     pub fn remove_yr(&self, id: u64) {
-        let mut callable = Value::null();
-        let mut args = vec![];
-        self.ys_routines.do_mut(
+        let r = self.ys_routines.do_mut(
             |m| {
-                if let Some(r) = m.remove(&id) {
-                    callable = r.state().callable;
-                    r.state().callable = Value::null();
-                    while let Some(a) = r.state().args.pop() {
-                        args.push(a);
-                    }
-                }
+                m.remove(&id)
             },
             Notify::All,
         );
-        callable.put();
-        args.iter().for_each(|v| {
-            v.put();
-        });
+        if let Some(y) = r {
+            // we must be the only onwer here
+            let s = y.state();
+            s.callable.put();
+            s.callable = Value::null();
+            s.args.iter().for_each(|v| {
+                v.put();
+            });
+            if let Some(ret) = s.ret_value {
+                ret.put();
+            }
+        }
+        
     }
 
     fn exit_yr(&self, r: &Arc<YsRoutine>, s: &mut YrExecState, error: Option<YsError>) {
@@ -942,7 +943,7 @@ impl YsVM {
         s.state = Stopped;
         r.exit();
         self.ys_routines.do_mut(
-            |yl| {
+            |_| {
                 // yl.remove(&r.id); // don't remove it yet as others might be waiting on it
             },
             Notify::All,
@@ -956,7 +957,7 @@ impl YsVM {
         // save current yr (if any)
         let cyr = cur_yr();
         // TODO: release lock somehow
-        
+
         // set current yr to the one about to be executed
         set_cur_yr(Some(yr.clone()));
         let ret = self.run_yr0(yr, no_yield);

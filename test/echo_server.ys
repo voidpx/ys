@@ -30,7 +30,16 @@ for r in arr {
 	await r
 }
 
+arr = null
+
 println("all connecitons terminated, done.")
+
+printVmDump()
+
+println("calling gc()")
+gc();
+
+println("gc() done")
 
 printVmDump()
 

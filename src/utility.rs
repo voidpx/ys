@@ -86,17 +86,18 @@ impl<T> Monitored<T> {
         self.wait_until_poll(cond, None);
     }
 
-    pub fn do_mut<F>(&self, f: F, notify: Notify)
+    pub fn do_mut<F, R>(&self, f: F, notify: Notify) -> R
     where
-        F: FnOnce(&mut T),
+        F: FnOnce(&mut T) -> R,
     {
         let mut l = self.mutex.lock().unwrap();
-        f(&mut *l);
+        let r = f(&mut *l);
         match notify {
             Notify::All => self.queue.notify_all(),
             Notify::One => self.queue.notify_one(),
             Notify::None => {}
         }
+        r
     }
 
     /// notify without holding the mutex
