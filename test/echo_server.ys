@@ -4,13 +4,12 @@ let listener = tcp.Listener("localhost:8000")
 fn acceptOne() {
 	let so = listener.accept()
 	return yr (|| {
-		let ip = so.getPeerAddr()
-		let port = so.getPeerPort()
+		let a = so.getPeerAddr()
 		let buf = ByteArray(64)
 		for {
 			let b = so.read(buf)
 			if (b == null) { 
-				println("connection from ", ip, ":", port, " closed")	
+				println("connection from ", a.getIpAddr(), ":", a.getPort(), " closed")	
 				break
 			}
 			so.write(b)

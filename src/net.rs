@@ -9,11 +9,27 @@ use std::{
 use ys_macros::{native_module, ys_type};
 
 use crate::{
-    argument_error, event::{EventHandler, EventManager, PollEvent, get_event_manager}, io_error, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{
+    argument_error,
+    event::{EventHandler, EventManager, PollEvent, get_event_manager},
+    io_error,
+    module::*,
+    native::NATIVE_MODULE_INTERPRETER,
+    rt::{
         CallResult, VT_BYTEARRAY, VT_OPAQUE, Value, YsObject, YsObjectType, YsResult,
         check_least_args,
-    }, runtime_error, utility::do_on_err, vm::YsVM, yr::WaitQueueNoLock,
+    },
+    runtime_error,
+    utility::do_on_err,
+    vm::YsVM,
+    yr::WaitQueueNoLock,
 };
+
+trait Sock {
+    fn read(&mut self, buf: &mut [u8]) -> YsResult<Option<(usize, Option<SocketAddr>)>>;
+    fn write(&mut self, buf: &[u8], addr: Option<SocketAddr>) -> YsResult<Option<usize>>;
+    fn close(&mut self);
+    fn is_closed(&self) -> bool;
+}
 
 #[ys_type(SocketAddr, "SockAddr")]
 impl SockAddrType {
@@ -184,86 +200,98 @@ impl TcpSo {
 
     fn enable_event(&self, rw: bool, enable: bool) -> YsResult<()> {
         if let Some(s) = &self.stream {
-            let ev = if rw {
-                PollEvent::Read(if enable {
-                    Some(self.event_handler.as_ref().unwrap())
-                } else {
-                    None
-                })
-            } else {
-                PollEvent::Write(if enable {
-                    Some(self.event_handler.as_ref().unwrap())
-                } else {
-                    None
-                })
-            };
-            get_event_manager()
-                .modify_events(s.as_raw_fd(), &[ev])
-                .map_err(|e| io_error!("{}", e.to_string()))?;
+            enable_event(
+                s.as_raw_fd(),
+                self.event_handler.as_ref().unwrap(),
+                rw,
+                enable,
+            )
+        } else {
+            Err(io_error!("Socket already closed"))
         }
-        Ok(())
+    }
+}
+
+fn enable_event(fd: RawFd, eh: &EventHandler, rw: bool, enable: bool) -> YsResult<()> {
+    let ev = if rw {
+        PollEvent::Read(if enable { Some(eh) } else { None })
+    } else {
+        PollEvent::Write(if enable { Some(eh) } else { None })
+    };
+    get_event_manager()
+        .modify_events(fd, &[ev])
+        .map_err(|e| io_error!("{}", e.to_string()))?;
+    Ok(())
+}
+
+impl Sock for TcpSo {
+    fn read(&mut self, buf: &mut [u8]) -> YsResult<Option<(usize, Option<SocketAddr>)>> {
+        let s = self.stream.as_mut().unwrap();
+        let _lock = self.lock.lock().unwrap();
+        let r = s.read(buf);
+        if let Err(e) = r {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.wq.wait()?;
+                self.enable_event(true, true)?;
+                return Ok(None); // again later
+            }
+            Err(io_error!("{}", e.to_string()))
+        } else {
+            let ret = r.unwrap();
+            Ok(Some((ret, None)))
+        }
+    }
+
+    fn write(&mut self, buf: &[u8], _addr: Option<SocketAddr>) -> YsResult<Option<usize>> {
+        let r = {
+            let s = self.stream.as_mut().unwrap();
+            let _lock = self.lock.lock().unwrap();
+            let r = s.write(buf);
+            if let Err(e) = r {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    self.wq.wait()?;
+                    self.enable_event(false, true)?;
+                    return Ok(None);
+                }
+                // other error, abort the connection for tcp
+                Err(io_error!("Error writing to socket: {}", e.to_string()))
+            } else {
+                Ok(Some(r.unwrap()))
+            }
+        };
+        if r.is_err() {
+            self.close();
+        }
+        r
+    }
+
+    fn close(&mut self) {
+        TcpSo::close(self);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.stream.is_none()
     }
 }
 
 #[ys_type(TcpSo, "TcpSocket")]
 impl TcpSoType {
-    const BUF_SIZ: usize = 1024;
     #[method]
     fn read(v: Value, args: &[Value]) -> YsResult<CallResult> {
-        let t = v.get_heap_obj::<TcpSo>()?.get_object();
-        if t.stream.is_none() {
-            return Err(io_error!("TCP socket was already closed"));
-        }
-        let stream = t.stream.as_mut().unwrap();
-
-        let buf = if args.len() > 0 {
-            let ba = args[0].get_byte_array()?;
-            if ba.capacity() == 0 {
-                // provided buffer has no room
-                return Err(argument_error!(
-                    "TCP socket read: provided buffer has no room(len = 0)"
-                ));
-            }
-            ba.resize(ba.capacity(), 0);
-            args[0].get()
-        } else {
-            let mut vec = Vec::with_capacity(Self::BUF_SIZ);
-            vec.resize(Self::BUF_SIZ, 0);
-            Value::byte_array(vec)
-        };
-        let b = buf.get_byte_array()?;
-
-        let ret = {
-            let _lock = t.lock.lock().unwrap();
-            let r = stream.read(b);
-            if let Err(e) = r {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    buf.put(); // release the buffer
-                    t.wq.wait()?;
-                    t.enable_event(true, true)?;
-                    return Ok(CallResult::Restart);
+        let r = read::<TcpSo>(v, args)?;
+        match r {
+            CallResult::Return(ret) => {
+                if let Some(a) = ret {
+                    let arr = a.get_array()?;
+                    let b = arr[0];
+                    arr[0] = Value::null();
+                    a.put(); // release
+                    return Ok(CallResult::Return(Some(b)));
                 }
-                Err(io_error!("{}", e.to_string()))
-            } else {
-                Ok(r.unwrap())
             }
-        };
-        let cleanup = |a: &mut TcpSo| {
-            buf.put();
-            a.close();
-        };
-        if let Err(e) = ret {
-            cleanup(t);
-            return Err(e);
+            _ => {}
         }
-        let len = ret.unwrap();
-        if len == 0 {
-            // done
-            cleanup(t);
-            return Ok(CallResult::Return(None));
-        }
-        b.resize(len, 0);
-        Ok(CallResult::Return(Some(buf)))
+        Ok(r)
     }
 
     #[method]
@@ -276,67 +304,20 @@ impl TcpSoType {
     #[method("isClosed")]
     fn is_closed(a: Value, _: &[Value]) -> YsResult<CallResult> {
         let f = a.get_heap_obj::<TcpSo>()?.get_object();
-        Ok(CallResult::Return(Some(Value::bool(f.stream.is_none()))))
+        Ok(CallResult::Return(Some(Value::bool(f.is_closed()))))
     }
 
     #[method]
     fn write(v: Value, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 1)?;
-        let t = v.get_heap_obj::<TcpSo>()?.get_object();
-        if t.stream.is_none() {
-            return Err(io_error!("TCP socket was already closed"));
-        }
-
-        let buf: &[u8];
-        if args[0].is(VT_BYTEARRAY) {
-            buf = args[0].get_byte_array()?;
-        } else if let Ok(s) = args[0].get_str() {
-            buf = s.as_bytes();
-        } else {
-            return Err(io_error!(
-                "Invalid data to write to tcp connection: {}",
-                args[0]
-            ));
-        }
-
-        let stream = t.stream.as_mut().unwrap();
-        let ret = {
-            let _lock = t.lock.lock().unwrap();
-            let r = stream.write(buf);
-            if let Err(e) = r {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    t.wq.wait()?;
-                    t.enable_event(false, true)?;
-                    return Ok(CallResult::Restart);
-                }
-                Err(io_error!(
-                    "Error writing to tcp connection: {}",
-                    e.to_string()
-                ))
-            } else {
-                Ok(r.unwrap())
-            }
-        };
-        if let Err(e) = ret {
-            t.close();
-            return Err(e);
-        }
-        let len = ret.unwrap();
-        Ok(CallResult::Return(Some(Value::int(len as i64))))
+        write::<TcpSo>(v, args, None)
     }
 
     #[method("getPeerAddr")]
     fn get_peer_addr(v: Value, _: &[Value]) -> YsResult<CallResult> {
         let t = v.get_heap_obj::<TcpSo>()?.get_object();
-        let a = t.peer_addr.ip().to_string();
-        Ok(CallResult::Return(Some(Value::string(a))))
-    }
-
-    #[method("getPeerPort")]
-    fn get_peer_port(v: Value, _: &[Value]) -> YsResult<CallResult> {
-        let t = v.get_heap_obj::<TcpSo>()?.get_object();
-        let p = t.peer_addr.port();
-        Ok(CallResult::Return(Some(Value::int(p as i64))))
+        let a = Value::new_heap_obj(t.peer_addr, *SOCKADDRTYPE);
+        Ok(CallResult::Return(Some(a)))
     }
 
     #[destructor]
@@ -397,6 +378,14 @@ impl TcpAcceptorType {
         let f = a.get_heap_obj::<TcpAcceptor>()?.get_object();
         Ok(CallResult::Return(Some(Value::bool(f.listener.is_none()))))
     }
+
+    #[method("close")]
+    fn close(a: Value, _: &[Value]) -> YsResult<CallResult> {
+        let f = a.get_heap_obj::<TcpAcceptor>()?.get_object();
+        f.close();
+        return Ok(CallResult::Return(None));
+    }
+
 
     #[destructor]
     fn destructor(o: &mut YsObject<TcpAcceptor>) -> usize {
@@ -464,19 +453,16 @@ pub struct Net;
 
 #[native_module]
 impl Net {
-    
     #[native("SocketAddr")]
     fn new_sock_addr(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         Ok(CallResult::Return(Some(new_sock_addr(args)?)))
     }
 }
 
-
 pub struct Tcp;
 
 #[native_module("net.tcp")]
 impl Tcp {
-
     #[native("connect")]
     fn tcp_connect(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 1)?;
@@ -560,34 +546,147 @@ impl UdpSo {
 
     fn enable_event(&self, rw: bool, enable: bool) -> YsResult<()> {
         if let Some(s) = &self.so {
-            let ev = if rw {
-                PollEvent::Read(if enable {
-                    Some(self.eh.as_ref().unwrap())
-                } else {
-                    None
-                })
-            } else {
-                PollEvent::Write(if enable {
-                    Some(self.eh.as_ref().unwrap())
-                } else {
-                    None
-                })
-            };
-            get_event_manager()
-                .modify_events(s.as_raw_fd(), &[ev])
-                .map_err(|e| io_error!("{}", e.to_string()))?;
+            enable_event(s.as_raw_fd(), self.eh.as_ref().unwrap(), rw, enable)
+        } else {
+            Err(io_error!("Socket already closed"))
         }
-        Ok(())
     }
+}
+
+impl Sock for UdpSo {
+    fn read(&mut self, buf: &mut [u8]) -> YsResult<Option<(usize, Option<SocketAddr>)>> {
+        let s = self.so.as_ref().unwrap();
+        let _lock = self.lock.lock().unwrap();
+        let r = s.recv_from(buf);
+        if let Err(e) = r {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.wq.wait()?;
+                self.enable_event(true, true)?;
+                return Ok(None); // again later
+            }
+            Err(io_error!("{}", e.to_string()))
+        } else {
+            let ret = r.unwrap();
+            Ok(Some((ret.0, Some(ret.1))))
+        }
+    }
+
+    fn write(&mut self, buf: &[u8], addr: Option<SocketAddr>) -> YsResult<Option<usize>> {
+        let s = self.so.as_mut().unwrap();
+        let _lock = self.lock.lock().unwrap();
+        let r = if let Some(a) = addr {
+            s.send_to(buf, a)
+        } else {
+            s.send(buf)
+        };
+        if let Err(e) = r {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.wq.wait()?;
+                self.enable_event(false, true)?;
+                return Ok(None);
+            }
+            Err(io_error!("Error writing to socket: {}", e.to_string()))
+        } else {
+            Ok(Some(r.unwrap()))
+        }
+    }
+
+    fn close(&mut self) {
+        UdpSo::close(self);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.so.is_none()
+    }
+}
+
+fn write<S>(so: Value, args: &[Value], addr: Option<SocketAddr>) -> YsResult<CallResult>
+where
+    S: Sock + 'static,
+{
+    check_least_args(args, 1)?;
+    let t = so.get_heap_obj::<S>()?.get_object();
+    if t.is_closed() {
+        return Err(io_error!("Cannot write to closed socket"));
+    }
+
+    let buf: &[u8];
+    if args[0].is(VT_BYTEARRAY) {
+        buf = args[0].get_byte_array()?;
+    } else if let Ok(s) = args[0].get_str() {
+        buf = s.as_bytes();
+    } else {
+        return Err(io_error!("Invalid data to write to socket: {}", args[0]));
+    }
+
+    let len = t.write(buf, addr)?;
+    if len.is_none() {
+        return Ok(CallResult::Restart);
+    }
+    Ok(CallResult::Return(Some(Value::int(len.unwrap() as i64))))
+}
+
+const BUF_SIZ: usize = 1024;
+
+fn read<S>(so: Value, args: &[Value]) -> YsResult<CallResult>
+where
+    S: Sock + 'static,
+{
+    let t = so.get_heap_obj::<S>()?.get_object();
+    if t.is_closed() {
+        return Err(io_error!("Socket was already closed"));
+    }
+    let buf = if args.len() > 0 {
+        let ba = args[0].get_byte_array()?;
+        if ba.capacity() == 0 {
+            // provided buffer has no room
+            return Ok(CallResult::Return(Some(args[0].get())));
+        }
+        ba.resize(ba.capacity(), 0);
+        args[0].get()
+    } else {
+        let mut vec = Vec::with_capacity(BUF_SIZ);
+        vec.resize(BUF_SIZ, 0);
+        Value::byte_array(vec)
+    };
+    let b = buf.get_byte_array()?;
+
+    let r = t.read(b);
+
+    let cleanup = |a: &mut S| {
+        buf.put();
+        a.close();
+    };
+    if let Err(e) = r {
+        cleanup(t);
+        return Err(e);
+    }
+    let ret = r.unwrap();
+    if ret.is_none() {
+        buf.put(); // release the buffer
+        return Ok(CallResult::Restart);
+    }
+    let (len, a) = ret.unwrap();
+    if len == 0 {
+        // done
+        cleanup(t);
+        return Ok(CallResult::Return(None));
+    }
+    b.resize(len, 0);
+
+    let mut arr = vec![buf];
+    if let Some(addr) = a {
+        let peer_addr = Value::new_heap_obj(addr, *SOCKADDRTYPE);
+        arr.push(peer_addr);
+    }
+    Ok(CallResult::Return(Some(Value::array(arr))))
 }
 
 #[ys_type(UdpSo, "UdpSocket")]
 impl UdpSoType {
-    const BUF_SIZ: usize = 1024;
-    
     #[method]
     fn recv(v: Value, args: &[Value]) -> YsResult<CallResult> {
-        let r = Self::recv_from(v, args)?;
+        let r = read::<UdpSo>(v, args)?;
         match r {
             CallResult::Return(ret) => {
                 if let Some(a) = ret {
@@ -605,63 +704,7 @@ impl UdpSoType {
 
     #[method("recvFrom")]
     fn recv_from(v: Value, args: &[Value]) -> YsResult<CallResult> {
-        let t = v.get_heap_obj::<UdpSo>()?.get_object();
-        if t.so.is_none() {
-            return Err(io_error!("UDP socket was already closed"));
-        }
-        let s = t.so.as_mut().unwrap();
-
-        let buf = if args.len() > 0 {
-            let ba = args[0].get_byte_array()?;
-            if ba.capacity() == 0 {
-                // provided buffer has no room
-                return Err(argument_error!(
-                    "UDP socket recv: provided buffer has no room(len = 0)"
-                ));
-            }
-            ba.resize(ba.capacity(), 0);
-            args[0].get()
-        } else {
-            let mut vec = Vec::with_capacity(Self::BUF_SIZ);
-            vec.resize(Self::BUF_SIZ, 0);
-            Value::byte_array(vec)
-        };
-        let b = buf.get_byte_array()?;
-
-        let ret = {
-            let _lock = t.lock.lock().unwrap();
-            let r = s.recv_from(b);
-            if let Err(e) = r {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    buf.put(); // release the buffer
-                    t.wq.wait()?;
-                    t.enable_event(true, true)?;
-                    return Ok(CallResult::Restart);
-                }
-                Err(io_error!("{}", e.to_string()))
-            } else {
-                Ok(r.unwrap())
-            }
-        };
-        let cleanup = |a: &mut UdpSo| {
-            buf.put();
-            a.close();
-        };
-        if let Err(e) = ret {
-            cleanup(t);
-            return Err(e);
-        }
-        let (len, a) = ret.unwrap();
-        if len == 0 {
-            // done
-            cleanup(t);
-            return Ok(CallResult::Return(None));
-        }
-        b.resize(len, 0);
-
-        let peer_addr = Value::new_heap_obj(a, *SOCKADDRTYPE);
-        let arr = vec![buf, peer_addr];
-        Ok(CallResult::Return(Some(Value::array(arr))))
+        read::<UdpSo>(v, args)
     }
 
     #[method]
@@ -681,72 +724,25 @@ impl UdpSoType {
     fn connect(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 1)?;
         let so = this.get_heap_obj::<UdpSo>()?.get_object();
-        let s = so.so.as_ref().ok_or_else(|| runtime_error!("bind() must be called first before calling connect()"))?;
+        let s = so.so.as_ref().ok_or_else(|| {
+            runtime_error!("bind() must be called first before calling connect()")
+        })?;
         let addr: SocketAddr = resolve_sock_addr(args)?;
-        s.connect(addr).map_err(|e| io_error!("{}", e.to_string()))?;
+        s.connect(addr)
+            .map_err(|e| io_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(None))
     }
 
     #[method("send")]
     fn send(v: Value, args: &[Value]) -> YsResult<CallResult> {
-        Self::__send(v, args, |s, b| s.send(b))
+        write::<UdpSo>(v, args, None)
     }
 
     #[method("sendTo")]
     fn send_to(v: Value, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 2)?;
         let addr: SocketAddr = resolve_sock_addr(&args[1..])?;
-        Self::__send(v, args, |s, b| s.send_to(b, addr))
-    }
-
-    fn __send<S>(v: Value, args: &[Value], send: S) -> YsResult<CallResult>
-    where
-        S: FnOnce(&UdpSocket, &[u8]) -> io::Result<usize>,
-    {
-        check_least_args(args, 1)?;
-        let t = v.get_heap_obj::<UdpSo>()?.get_object();
-        if t.so.is_none() {
-            return Err(io_error!("UDP socket was already closed"));
-        }
-
-        let buf: &[u8];
-        if args[0].is(VT_BYTEARRAY) {
-            buf = args[0].get_byte_array()?;
-        } else if let Ok(s) = args[0].get_str() {
-            buf = s.as_bytes();
-        } else {
-            return Err(io_error!(
-                "Invalid data to write to UDP connection: {}",
-                args[0]
-            ));
-        }
-
-        let s = t.so.as_mut().unwrap();
-        let ret = {
-            let _lock = t.lock.lock().unwrap();
-            let r = send(s, buf);
-            if let Err(e) = r {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    t.wq.wait()?;
-                    t.enable_event(false, true)?;
-                    return Ok(CallResult::Restart);
-                }
-
-                // for UDP, write error doesn't cause the socket to be closed
-                return Err(io_error!(
-                    "Error writing to UDP connection: {}",
-                    e.to_string()
-                ))
-            } else {
-                Ok(r.unwrap())
-            }
-        };
-        if let Err(e) = ret {
-            t.close();
-            return Err(e);
-        }
-        let len = ret.unwrap();
-        Ok(CallResult::Return(Some(Value::int(len as i64))))
+        write::<UdpSo>(v, args, Some(addr))
     }
 
     #[destructor]
@@ -762,7 +758,6 @@ pub struct Udp;
 
 #[native_module("net.udp")]
 impl Udp {
-
     #[native("bind")]
     fn bind(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         check_least_args(args, 1)?;
