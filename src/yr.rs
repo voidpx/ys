@@ -1,4 +1,4 @@
-use std::{cell::UnsafeCell, collections::{LinkedList, VecDeque}, sync::{Arc, Mutex, MutexGuard}};
+use std::{cell::UnsafeCell, collections::{LinkedList, VecDeque}, sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64}};
 
 use crate::{error::YsError, rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult}, runtime_error, vm::{cur_vm, cur_yr}, yr::YrState::{Runnable, Waiting}};
 
@@ -13,6 +13,9 @@ pub enum YrState {
 
 #[derive(Debug, Clone)]
 pub struct YrExecState {
+    pub callable: Value,
+    pub args: Vec<Value>,
+
     pub state: YrState,
     pub stack: Stack,
     pub call_stack: CallStack,
@@ -24,7 +27,7 @@ pub struct YrExecState {
 }
 
 impl YrExecState {
-    pub fn new() -> Self {
+    pub fn new(callable: Value, args: Vec<Value>) -> Self {
         Self {
             state: Runnable,
             stack: Stack::new(),
@@ -34,6 +37,9 @@ impl YrExecState {
             // stack_trace: Vec::new(),
             exec_thread_id: -1,
             watchers: Vec::new(),
+
+            callable,
+            args,
         }
     }
 }
@@ -41,14 +47,13 @@ impl YrExecState {
 #[derive(Debug)]
 pub struct YsRoutine {
     pub id: u64,
-    pub callable: Value,
-    pub args: Vec<Value>,
-
     // debug
     pub name: String,
 
     lock: Mutex<()>, // protect exec_state
     exec_state: UnsafeCell<YrExecState>,
+
+    pub rc: AtomicU64,
 }
 
 unsafe impl Sync for YsRoutine {}
@@ -58,12 +63,13 @@ impl YsRoutine {
     pub fn new(callable: Value, args: Vec<Value>) -> Self {
         Self {
             id: 0,
-            callable,
-            args,
+            
             name: cur_vm().ys_routines.do_read(|m|format!("yr{}", m.len())),
 
             lock: Mutex::new(()),
-            exec_state: UnsafeCell::new(YrExecState::new()),
+            exec_state: UnsafeCell::new(YrExecState::new(callable, args)),
+
+            rc: AtomicU64::new(1),
         }
     }
 
@@ -159,43 +165,43 @@ impl YrWait {
     }
 }
 
+// pub struct WaitQueue {
+//     q: Mutex<VecDeque<YrWait>>
+
+// }
+
+// impl WaitQueue {
+//     pub fn new() -> Self {
+//         Self {q: Mutex::new(VecDeque::new())}
+//     }
+
+//     /// add the current yr to the wait queue, waiting for someone else to wake it up
+//     pub fn wait(&self) -> YsResult<()> {
+//         let yr = cur_yr().ok_or_else(|| runtime_error!("wait() called without a Y routine"))?;
+//         let w = yr.wait();
+//         let mut q = self.q.lock().unwrap();
+//         q.push_back(w);
+//         Ok(())
+//     }
+
+//     pub fn wakeup_one(&self) -> bool {
+//         let mut q = self.q.lock().unwrap();
+//         if q.is_empty() {
+//             return false; // no one is wating?
+//         }
+//         let y = q.pop_front().unwrap();
+//         y.wakeup();
+//         true
+//     }
+// }
+
+
 pub struct WaitQueue {
-    q: Mutex<VecDeque<YrWait>>
-
-}
-
-impl WaitQueue {
-    pub fn new() -> Self {
-        Self {q: Mutex::new(VecDeque::new())}
-    }
-
-    /// add the current yr to the wait queue, waiting for someone else to wake it up
-    pub fn wait(&self) -> YsResult<()> {
-        let yr = cur_yr().ok_or_else(|| runtime_error!("wait() called without a Y routine"))?;
-        let w = yr.wait();
-        let mut q = self.q.lock().unwrap();
-        q.push_back(w);
-        Ok(())
-    }
-
-    pub fn wakeup_one(&self) -> bool {
-        let mut q = self.q.lock().unwrap();
-        if q.is_empty() {
-            return false; // no one is wating?
-        }
-        let y = q.pop_front().unwrap();
-        y.wakeup();
-        true
-    }
-}
-
-
-pub struct WaitQueueNoLock {
     q: VecDeque<YrWait>
 
 }
 
-impl WaitQueueNoLock {
+impl WaitQueue {
     pub fn new() -> Self {
         Self {q: VecDeque::new()}
     }
@@ -215,5 +221,15 @@ impl WaitQueueNoLock {
         let y = self.q.pop_front().unwrap();
         y.wakeup();
         true
+    }
+
+    pub fn wakeup_all(&mut self) {
+        while let Some(y) = self.q.pop_front() {
+            y.wakeup();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.q.len()
     }
 }

@@ -21,7 +21,7 @@ use crate::{
     runtime_error,
     utility::do_on_err,
     vm::YsVM,
-    yr::WaitQueueNoLock,
+    yr::WaitQueue,
 };
 
 trait Sock {
@@ -66,7 +66,7 @@ struct TcpAcceptor {
     listener: Option<TcpListener>,
     event_handler: Option<EventHandler>,
     lock: Mutex<()>,
-    wq: WaitQueueNoLock,
+    wq: WaitQueue,
 }
 
 impl TcpAcceptor {
@@ -78,7 +78,7 @@ impl TcpAcceptor {
             listener: Some(listener),
             event_handler: None,
             lock: Mutex::new(()),
-            wq: WaitQueueNoLock::new(),
+            wq: WaitQueue::new(),
         };
 
         let obj = Value::new_heap_obj(a, *TCPACCEPTORTYPE);
@@ -130,8 +130,10 @@ impl TcpAcceptor {
     fn close(&mut self) {
         if let Some(l) = self.listener.take() {
             _ = get_event_manager().unregister_fd(l.as_raw_fd());
+            self.event_handler.take();
         }
-        self.event_handler.take();
+        let _lock = self.lock.lock().unwrap();
+        self.wq.wakeup_all();
     }
 }
 
@@ -140,7 +142,7 @@ struct TcpSo {
     stream: Option<TcpStream>,
     event_handler: Option<EventHandler>,
     peer_addr: SocketAddr,
-    wq: WaitQueueNoLock,
+    wq: WaitQueue,
 }
 
 impl TcpSo {
@@ -153,7 +155,7 @@ impl TcpSo {
             stream: Some(stream),
             event_handler: None,
             peer_addr,
-            wq: WaitQueueNoLock::new(),
+            wq: WaitQueue::new(),
         };
         let obj = Value::new_heap_obj(t, *TCPSOTYPE);
         let s = obj.get_heap_obj::<TcpSo>()?.get_object();
@@ -178,6 +180,8 @@ impl TcpSo {
             _ = get_event_manager().unregister_fd(s.as_raw_fd());
             self.event_handler.take();
         }
+        let _lock = self.lock.lock().unwrap();
+        self.wq.wakeup_all();
     }
 
     fn register_event(&mut self, rw: bool) -> YsResult<()> {
@@ -329,7 +333,7 @@ impl TcpSoType {
     }
 }
 
-fn handle_event_wakeup(lock: &Mutex<()>, fd: RawFd, e: PollEvent, wq: &mut WaitQueueNoLock) {
+fn handle_event_wakeup(lock: &Mutex<()>, fd: RawFd, e: PollEvent, wq: &mut WaitQueue) {
     let _l = lock.lock().unwrap();
     let ne = match e {
         PollEvent::Read(..) => PollEvent::Read(None),
@@ -440,7 +444,7 @@ fn new_sock_addr(args: &[Value]) -> YsResult<Value> {
 
 fn resolve_sock_addr(args: &[Value]) -> YsResult<SocketAddr> {
     check_least_args(args, 1)?;
-    let addr: SocketAddr = if args[0].get_obj_type()?.is_same_as(&*SOCKADDRTYPE) {
+    let addr: SocketAddr = if args[0].instance_of(&*SOCKADDRTYPE)? {
         let a = args[0].get_heap_obj::<SocketAddr>()?.get_object();
         *a
     } else {
@@ -488,7 +492,7 @@ struct UdpSo {
     so: Option<UdpSocket>,
     eh: Option<EventHandler>,
     lock: Mutex<()>,
-    wq: WaitQueueNoLock,
+    wq: WaitQueue,
 }
 
 impl UdpSo {
@@ -499,7 +503,7 @@ impl UdpSo {
             lock: Mutex::new(()),
             so: Some(so),
             eh: None,
-            wq: WaitQueueNoLock::new(),
+            wq: WaitQueue::new(),
         };
         let obj = Value::new_heap_obj(t, *UDPSOTYPE);
         let s = obj.get_heap_obj::<UdpSo>()?.get_object();
@@ -524,6 +528,8 @@ impl UdpSo {
             _ = get_event_manager().unregister_fd(s.as_raw_fd());
             self.eh.take();
         }
+        let _lock = self.lock.lock().unwrap();
+        self.wq.wakeup_all();
     }
 
     fn register_event(&mut self, rw: bool) -> YsResult<()> {

@@ -19,8 +19,11 @@ pub fn scan_yr(yr: &Arc<YsRoutine>) {
             }
         }
     });
-    mark_value(yr.callable);
-    yr.args.iter().for_each(|a| mark_value(*a));
+    mark_value(yr.state().callable);
+    yr.state().args.iter().for_each(|a| mark_value(*a));
+    if let Some(v) = yr.state().ret_value {
+        mark_value(v);
+    }
 
 }
 

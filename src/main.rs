@@ -21,6 +21,7 @@ mod yr;
 mod gc;
 mod os;
 mod net;
+mod sync;
 
 use std::collections::HashMap;
 // use std::os::unix::thread;

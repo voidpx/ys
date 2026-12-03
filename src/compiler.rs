@@ -1774,7 +1774,7 @@ use super::*;
             fn double(x) { return x + x }
             let v = await yr double(21)
             if v == 42 { return 1 }
-            return 0
+            return v
         ";
         assert_eq!(run_script(code).unwrap(), 1);
     }
@@ -1818,7 +1818,7 @@ use super::*;
             if a == 7 { if b == 7 { return 1 } }
             return 0
         ";
-        assert_eq!(run_script(code).unwrap(), 0);
+        assert_eq!(run_script(code).unwrap(), 1);
     }
 
     #[test]

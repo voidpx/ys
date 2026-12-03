@@ -1372,17 +1372,19 @@ impl Parser {
                 if t == Token::Or || *self.peek() == Token::Pipe {
                     self.advance();
                     let body = self.parse_fn_body(|p| {
-                        // ||{} means a closure returning a new object, instead of a function with empty body
-                        if *p.peek() == Token::LBrace && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].0 != Token::RBrace {
+                        let pos = p.pos;
+                        let expr = p.parse_expr();
+                        if expr.is_err() {
+                            p.pos = pos; // reset the pos
                             p.parse_block()
                         } else {
-                            let expr = p.parse_expr()?;
                             let line = p.line();
                             Ok(vec![Stmt::Return {
-                                value: Some(expr),
+                                value: Some(expr.unwrap()),
                                 line,
                             }])
                         }
+
                     })?;
                     let name = self.next_lambda_name();
                     return Ok(Expr::Lambda { name, params, body });

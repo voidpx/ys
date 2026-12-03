@@ -19,7 +19,7 @@ use crate::{
     }, event::start_event_poller, file, gc, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, net, opcodes::OpCode, os, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range,
         Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    }, runtime_error, type_error, utility::{
+    }, runtime_error, sync, type_error, utility::{
         Monitored,
         Notify::{self},
         do_after, do_on_err,
@@ -403,6 +403,8 @@ impl YsVM {
             _ => {}
         };
 
+        r.rc.fetch_add(1, Relaxed); // the running yr owns itself
+
         // newly create, fine without locking
         r.state()
             .call_stack
@@ -729,6 +731,7 @@ impl YsVM {
             net::Net::register(m);
             net::Tcp::register(m);
             net::Udp::register(m);
+            sync::Sync::register(m);
             // TODO: register other native modules
         });
         if self.config.auto_gc {
@@ -896,7 +899,7 @@ impl YsVM {
                     } else {
                         ret = Ok(CallResult::Return(s.ret_value));
                     }
-                    self.remove_yr(&yr);
+                    self.remove_yr(yr.id);
                     return ret;
                 }
             }
@@ -904,16 +907,23 @@ impl YsVM {
         }
     }
 
-    fn remove_yr(&self, r: &Arc<YsRoutine>) {
+    pub fn remove_yr(&self, id: u64) {
+        let mut callable = Value::null();
+        let mut args = vec![];
         self.ys_routines.do_mut(
             |m| {
-                m.remove(&r.id);
+                if let Some(r) = m.remove(&id) {
+                    callable = r.state().callable;
+                    r.state().callable = Value::null();
+                    while let Some(a) = r.state().args.pop() {
+                        args.push(a);
+                    }
+                }
             },
             Notify::All,
         );
-        let s = r.state();
-        r.callable.put();
-        r.args.iter().for_each(|v| {
+        callable.put();
+        args.iter().for_each(|v| {
             v.put();
         });
     }
@@ -937,12 +947,16 @@ impl YsVM {
             },
             Notify::All,
         );
+        // release the ref
+        Value::yr(r.id).put();
     }
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
     pub fn run_yr(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
         // save current yr (if any)
         let cyr = cur_yr();
+        // TODO: release lock somehow
+        
         // set current yr to the one about to be executed
         set_cur_yr(Some(yr.clone()));
         let ret = self.run_yr0(yr, no_yield);
@@ -1455,7 +1469,7 @@ impl YsVM {
                 if is_yr {
                     // start another Y routine
                     let r = self.new_yr(callable, args, true)?;
-                    stack.push(Value::yr(r.id));
+                    stack.push(Value::yr(r.id)); // one rc for the var, one for it's running lifetime
                 } else {
                     let f = CallFrame::new(self, args, callable.get_callable()?, stack.len())?;
                     call_stack.frames.push(f);
@@ -1467,6 +1481,7 @@ impl YsVM {
                     let i = yr.get_yr_id().unwrap();
                     let cur = cur_yr().unwrap();
                     if i == cur_yr().unwrap().id {
+                        yr.put();
                         return Err(vm_error!("A Y routine cannot wait on itself"));
                     }
                     let r = self.ys_routines.do_read(|m| {
@@ -1484,12 +1499,11 @@ impl YsVM {
                         let _lock = y.lock();
                         let state = y.state();
                         if state.state == Stopped {
-                            if let Some(e) = state.error.take() {
-                                self.remove_yr(&y);
+                            if let Some(e) = state.error.clone() {
+                                yr.put();
                                 return Err(e);
                             } else {
-                                stack.push(state.ret_value.take().unwrap_or_else(|| Value::null()));
-                                self.remove_yr(&y);
+                                stack.push(state.ret_value.clone().map(|v| v.get()).unwrap_or_else(|| Value::null()));
                             }
                         } else {
                             let me = cur.clone();
@@ -1502,6 +1516,7 @@ impl YsVM {
                             return Ok(StepResult::Yield); // yield to other yr until this is awoken
                         }
                     }
+                    yr.put();
                 } else {
                     yr.put();
                     return Err(vm_error!("Not an awaitable"));

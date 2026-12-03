@@ -444,6 +444,11 @@ impl Value {
     }
 
     #[inline]
+    pub fn instance_of<T>(&self, t: &'static YsObjectType<T>) -> YsResult<bool> {
+        Ok(self.get_obj_type()?.is_same_as(t))
+    }
+
+    #[inline]
     pub fn get_type_name(&self) -> YsResult<&str> {
         Ok(self.get_obj_type()?.name())
     }
@@ -609,6 +614,11 @@ impl Value {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
             o.get();
+        } else if self.is(VT_YR) { // special for yr
+            cur_vm().ys_routines.do_read(|m| {
+                let yr = m.get(&self.obj);
+                yr.unwrap().rc.fetch_add(1, Relaxed);
+            });
         } else {
             // handle heap objects wrapped in non-heap objects
             let callable = self.get_callable();
@@ -651,6 +661,21 @@ impl Value {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
             o.put()
+        } else if self.is(VT_YR) { // special for yr
+            let yr = cur_vm().ys_routines.do_read(|m| m.get(&self.obj).cloned());
+            if let Some(r) = yr {
+                let c = r.rc.fetch_sub(1, Relaxed);
+                if c == 1 { // we are the only one holding it
+                   cur_vm().remove_yr(self.obj);
+                   0
+                } else if c == 0 {
+                    unreachable!()
+                } else {
+                    c - 1
+                }
+            } else {
+                0
+            }
         } else {
             // handle heap objects wrapped in non-heap objects
             let callable = self.get_callable();

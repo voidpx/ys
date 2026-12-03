@@ -1,11 +1,11 @@
 use std::{
-    collections::HashMap, io::{self, Write}, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
+    collections::HashMap, io::{self, Write, stdout}, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
 };
 
 use ys_macros::native_module;
 
 use crate::{
-    argument_error, error::YsError, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::YrWait,
+    argument_error, error::YsError, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::{YrWait, YsRoutine},
 };
 
 pub struct Builtin;
@@ -36,7 +36,10 @@ impl Builtin {
 
     #[native]
     fn print(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
-        Self::__print(vm, args, |s| print!("{}", s))
+        Self::__print(vm, args, |s| {
+            print!("{}", s);
+            _ = stdout().flush();
+        })
     }
 
     #[native("println")]
@@ -62,6 +65,12 @@ impl Builtin {
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
 
+    #[native("getYrCount")]
+    fn get_yr_count(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+        let c = vm.ys_routines.do_read(|m| m.len());
+        Ok(CallResult::Return(Some(Value::int(c as i64))))
+    }
+
     #[native("printHeapDump")]
     fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         let c = vm.heap.len();
@@ -82,34 +91,41 @@ impl Builtin {
     fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
         println!("\n================ VM STATE ================");
         println!("Number of workers:    {}", vm.workers.read().unwrap().len());
-        println!(
-            "Number of Y routines: {}",
-            vm.ys_routines.do_read(|m| m.len())
-        );
-        let cur_yr_id = cur_yr().map(|y| y.id).unwrap_or(0);
         vm.ys_routines.do_read(|m| {
+            println!(
+                "Number of Y routines: {}",
+                m.len()
+            );
             m.iter().for_each(|(k, v)| {
-                let _lock;
-                if *k != cur_yr_id {
-                    // current yr was already locked
-                    _lock = v.lock()
-                }
-                let st = v.stack_trace();
-                let sts;
-                if st.is_ok() {
-                    sts = st.unwrap().format();
-                } else {
-                    sts = st.unwrap_err().to_string();
-                }
-                println!("------------------------");
-                println!("yr: {}, call stack:\n{}", *k, sts);
-                let stack = &v.state().stack;
-                println!("  stack objects: {}", stack.len());
-                stack.data.iter().for_each(|o| {
-                    println!("    {}({})", o.get_type_name().unwrap(), o);
-                });
-                println!("------------------------");
+                println!(
+                    "  yr({}, {}), rc: {}", *k, v.name, v.rc.load(Relaxed)
+                );
             });
+            
+        });
+        let cur_yr_id = cur_yr().map(|y| y.id).unwrap_or(0);
+        let yrs: Vec<Arc<YsRoutine>> = vm.ys_routines.do_read(|m| m.iter().map(|(_, v)| v.clone()).collect());
+        yrs.iter().for_each(|v| {
+            let _lock;
+            if v.id != cur_yr_id {
+                // current yr was already locked
+                _lock = v.lock();
+            }
+            let st = v.stack_trace();
+            let sts;
+            if st.is_ok() {
+                sts = st.unwrap().format();
+            } else {
+                sts = st.unwrap_err().to_string();
+            }
+            println!("------------------------");
+            println!("yr: {}, call stack:\n{}", v.id, sts);
+            let stack = &v.state().stack;
+            println!("  stack objects: {}", stack.len());
+            stack.data.iter().for_each(|o| {
+                println!("    {}({})", o.get_type_name().unwrap(), o);
+            });
+            println!("------------------------");
         });
 
         println!("Number of heap objects: {}", vm.heap.len());
