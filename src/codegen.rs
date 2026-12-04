@@ -1665,7 +1665,17 @@ impl<'a> CodeGen<'a> {
                 self.bc.new_obj();
                 for (key, value) in fields {
                     self.bc.dup();
-                    self.emit_const(Constant::String(key.clone()));
+                    // if key is given as an ident which wasn't defined, then convert it to a string literal
+                    let mut k = key.clone();
+                    match key {
+                        Expr::Ident(n) => {
+                            if scope.lookup(n).is_none() {
+                                k = Expr::StringLit(n.clone());
+                            }
+                        }
+                         _ => {}
+                    }
+                    self.gen_expr(&k, scope)?;
                     self.gen_expr(value, scope)?;
                     self.bc.set_attr();
                 }
@@ -1737,9 +1747,14 @@ impl<'a> CodeGen<'a> {
                     self.emit_jz(&skip_label.clone().unwrap());
                 }
 
-                self.bc.load(result_slot);
                 self.gen_expr(expr, scope)?;
-                self.bc.array_push();
+
+                // load the push() method
+                self.bc.load(result_slot);
+                self.emit_const(Constant::String("push".to_string())); //Array.push()
+                self.bc.get_attr();
+                self.bc.call(1, false);
+               
                 self.bc.store(result_slot); // push returns self
 
                 if let Some(ref label) = skip_label {

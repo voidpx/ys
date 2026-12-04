@@ -8,18 +8,10 @@ use std::{
 use ys_macros::ys_type;
 
 use crate::{
-    argument_error, endofiter_error,
-    error::YsError,
-    gc,
-    heap::Node,
-    index_out_of_bounds_error,
-    module::{Function, Module},
-    runtime_error, stack_underflow_error, type_error,
-    utility::do_after,
-    vm::{YsVM, cur_vm, cur_yr},
-    vm_error,
+    argument_error, endofiter_error, error::YsError, gc, heap::Node, index_out_of_bounds_error, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, utility::do_after, vm::{YsVM, cur_vm, cur_yr}, vm_error, yr::YsRoutine,
 };
 
+#[derive(Debug)]
 pub enum CallResult {
     Return(Option<Value>),
     Restart, // restart the call when it's ready next time
@@ -202,9 +194,11 @@ impl Value {
     }
 
     #[inline]
-    pub fn get_yr_id(&self) -> YsResult<u64> {
+    pub fn get_yr(&self) -> YsResult<Arc<YsRoutine>> {
         self.check_type(VT_YR, "YsRoutine")?;
-        Ok(self.obj)
+        let r = cur_vm().ys_routines.do_read(|m| m.get(&self.obj).cloned())
+        .ok_or_else(|| vm_error!("Referencing a non-existent yr"))?;
+        Ok(r)
     }
 
     #[inline]
@@ -616,8 +610,8 @@ impl Value {
             o.get();
         } else if self.is(VT_YR) { // special for yr
             cur_vm().ys_routines.do_read(|m| {
-                let yr = m.get(&self.obj);
-                yr.unwrap().rc.fetch_add(1, Relaxed);
+                // we must hold the ref, otherwise would be bug
+                m.get(&self.obj).unwrap().get();
             });
         } else {
             // handle heap objects wrapped in non-heap objects
@@ -645,13 +639,16 @@ impl Value {
     pub fn get_ref_count(&self) -> u64 {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
-            let r = o.rc.load(Relaxed);
+            let r = o.get_ref_count();
             assert!(
                 r > 0,
                 "BUG: heap object has zero reference count: {:?}",
                 self
             );
             r
+        } else if self.is(VT_YR) {
+            let yr = cur_vm().ys_routines.do_read(|m| m.get(&self.obj).cloned());
+            yr.unwrap().get_ref_count()
         } else {
             0
         }
@@ -663,19 +660,8 @@ impl Value {
             o.put()
         } else if self.is(VT_YR) { // special for yr
             let yr = cur_vm().ys_routines.do_read(|m| m.get(&self.obj).cloned());
-            if let Some(r) = yr {
-                let c = r.rc.fetch_sub(1, Relaxed);
-                if c == 1 { // we are the only one holding it
-                   cur_vm().remove_yr(self.obj);
-                   0
-                } else if c == 0 {
-                    unreachable!()
-                } else {
-                    c - 1
-                }
-            } else {
-                0
-            }
+            // may drop it, do it outside the lock
+            yr.unwrap().put()
         } else {
             // handle heap objects wrapped in non-heap objects
             let callable = self.get_callable();
@@ -825,7 +811,7 @@ impl Value {
                 format!("UpValue")
             }
             VT_YR => {
-                format!("YsRoutine({})", self.get_yr_id()?)
+                format!("YsRoutine({})", self.get_yr()?.id)
             }
             VT_MODULE => {
                 format!("Module({})", self.get_module_id()?)
@@ -1261,6 +1247,10 @@ impl<T: Sized> YsObject<T> {
 
     pub fn put(&mut self) -> u64 {
         cur_vm().heap.put(self)
+    }
+
+    pub fn get_ref_count(&self) -> u64 {
+        self.rc.load(Relaxed)
     }
 
     pub fn get_type(&self) -> &'static YsObjectType<T> {
@@ -2061,7 +2051,20 @@ impl ModuleType {
 }
 
 #[ys_type(Null, "YsRoutine", VT_YR)]
-impl YrType {}
+impl YrType {
+
+    #[method("getId")]
+    pub fn get_id(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let r = this.get_yr()?;
+        Ok(CallResult::Return(Some(Value::int(r.id as i64))))
+    }
+
+    #[method("getName")]
+    pub fn get_name(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let r = this.get_yr()?;
+        Ok(CallResult::Return(Some(Value::string(r.name.clone()))))
+    }
+}
 
 type Str = &'static str;
 #[ys_type(Str, "StringRef", VT_STR)]

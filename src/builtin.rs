@@ -1,11 +1,21 @@
 use std::{
-    collections::HashMap, io::{self, Write, stdout}, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
+    collections::HashMap,
+    io::{Write, stdout},
+    sync::{Arc, LazyLock, atomic::Ordering::Relaxed},
+    time::Duration,
 };
 
 use ys_macros::native_module;
 
 use crate::{
-    argument_error, error::YsError, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args}, runtime_error, vm::{YsVM, cur_yr}, yr::{YrWait, YsRoutine},
+    argument_error,
+    event::{EventHandler, EventManager, PollEvent, get_event_manager},
+    module::*,
+    native::NATIVE_MODULE_INTERPRETER,
+    rt::{CallResult, Value, YsResult, check_args},
+    runtime_error,
+    vm::{YsVM, cur_yr},
+    yr::{YrWait, YsRoutine},
 };
 
 pub struct Builtin;
@@ -14,8 +24,12 @@ pub struct Builtin;
 impl Builtin {
     #[native("currentYr")]
     fn current_yr(_: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
-        let r = cur_yr().map(|y| y.id).unwrap_or(0);
-        Ok(CallResult::Return(Some(Value::int(r as i64))))
+        let r = cur_yr().map(|y| y.get().id).unwrap_or(0);
+        Ok(CallResult::Return(Some(if r == 0 {
+            Value::null()
+        } else {
+            Value::yr(r)
+        })))
     }
 
     #[native("type")]
@@ -26,16 +40,25 @@ impl Builtin {
         Ok(CallResult::Return(Some(v)))
     }
 
-    fn __print<P>(_: Arc<YsVM>, args: &[Value], p: P) -> YsResult<CallResult> 
-    where P: FnOnce(&String)
+    fn __print<P>(_: Arc<YsVM>, args: &[Value], p: P) -> YsResult<CallResult>
+    where
+        P: FnOnce(&String),
     {
-        let parts: Vec<String> = args.iter().map(|a| a.get_obj_type().unwrap().obj_to_string(*a).unwrap_or_else(|e|e.to_string())).collect();
+        let parts: Vec<String> = args
+            .iter()
+            .map(|a| {
+                a.get_obj_type()
+                    .unwrap()
+                    .obj_to_string(*a)
+                    .unwrap_or_else(|e| e.to_string())
+            })
+            .collect();
         p(&parts.join(" "));
         Ok(CallResult::Return(None))
     }
 
     #[native]
-    fn print(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
+    fn print(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         Self::__print(vm, args, |s| {
             print!("{}", s);
             _ = stdout().flush();
@@ -43,36 +66,36 @@ impl Builtin {
     }
 
     #[native("println")]
-    fn print_ln(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
+    fn print_ln(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         Self::__print(vm, args, |s| println!("{}", s))
     }
 
     #[native]
-    fn gc(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+    fn gc(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         vm.gc();
         Ok(CallResult::Return(None))
     }
 
     #[native("getGCRounds")]
-    fn get_gc_rounds(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+    fn get_gc_rounds(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         let r = vm.gc_rounds();
         Ok(CallResult::Return(Some(Value::int(r as i64))))
     }
 
     #[native("getHeapObjectCount")]
-    fn get_heap_objects(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+    fn get_heap_objects(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         let c = vm.heap.len();
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
 
     #[native("getYrCount")]
-    fn get_yr_count(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+    fn get_yr_count(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         let c = vm.ys_routines.do_read(|m| m.len());
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
 
     #[native("printHeapDump")]
-    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         let c = vm.heap.len();
         println!("Number of heap objects: {}", vm.heap.len());
         vm.heap.visit(|o| {
@@ -88,23 +111,19 @@ impl Builtin {
     }
 
     #[native("printVmDump")]
-    fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult>{
+    fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
         println!("\n================ VM STATE ================");
         println!("Number of workers:    {}", vm.workers.read().unwrap().len());
         vm.ys_routines.do_read(|m| {
-            println!(
-                "Number of Y routines: {}",
-                m.len()
-            );
+            println!("Number of Y routines: {}", m.len());
             m.iter().for_each(|(k, v)| {
-                println!(
-                    "  yr({}, {}), rc: {}", *k, v.name, v.rc.load(Relaxed)
-                );
+                println!("  yr({}, {}), rc: {}", *k, v.name, v.get_ref_count());
             });
-            
         });
         let cur_yr_id = cur_yr().map(|y| y.id).unwrap_or(0);
-        let yrs: Vec<Arc<YsRoutine>> = vm.ys_routines.do_read(|m| m.iter().map(|(_, v)| v.clone()).collect());
+        let yrs: Vec<Arc<YsRoutine>> = vm
+            .ys_routines
+            .do_read(|m| m.iter().map(|(_, v)| v.clone()).collect());
         yrs.iter().for_each(|v| {
             let _lock;
             if v.id != cur_yr_id {
@@ -145,14 +164,16 @@ impl Builtin {
     }
 
     #[native("ByteArray")]
-    fn new_byte_array(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
+    fn new_byte_array(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         let b: Vec<u8>;
         if args.len() < 1 {
             b = Vec::new();
         } else {
             let n = args[0].get_int()?;
             if n < 0 {
-                return Err(argument_error!("ByteArray(capacity): capacity must be >= 0"));
+                return Err(argument_error!(
+                    "ByteArray(capacity): capacity must be >= 0"
+                ));
             }
             b = Vec::with_capacity(n as usize);
         }
@@ -160,7 +181,7 @@ impl Builtin {
     }
 
     #[native]
-    fn sleep(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult>{
+    fn sleep(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         if args.len() < 1 {
             return Err(argument_error!("sleep() required a time duration"));
         }
@@ -171,16 +192,16 @@ impl Builtin {
         }
         let w = r.wait();
         let p = Box::leak(Box::new(w)) as *const YrWait as *const ();
-        
+
         fn handler(h: &EventHandler, _: PollEvent) {
             let w = h.data as *const YrWait as *mut YrWait;
             let wt = unsafe { Box::from_raw(w) };
             wt.wakeup();
             // drop the handler after the oneshot fire
-            let _ = unsafe {Box::from_raw(h as *const EventHandler as *mut EventHandler)};
+            let _ = unsafe { Box::from_raw(h as *const EventHandler as *mut EventHandler) };
         }
         let h = Box::leak(Box::new(EventHandler::new(handler, p)));
-        
+
         get_event_manager()
             .register_oneshot_timer(Duration::from_millis(i), h)
             .map_err(|e| runtime_error!("{}", e.to_string()))?;

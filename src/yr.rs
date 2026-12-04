@@ -1,4 +1,4 @@
-use std::{cell::UnsafeCell, collections::{LinkedList, VecDeque}, sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64}};
+use std::{cell::UnsafeCell, collections::{LinkedList, VecDeque}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU64, Ordering::Relaxed}}};
 
 use crate::{error::YsError, rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult}, runtime_error, vm::{cur_vm, cur_yr}, yr::YrState::{Runnable, Waiting}};
 
@@ -11,7 +11,7 @@ pub enum YrState {
     Stopped, // stopped, not on runq
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct YrExecState {
     pub callable: Value,
     pub args: Vec<Value>,
@@ -24,6 +24,9 @@ pub struct YrExecState {
 
     pub exec_thread_id: i64, // -1 means any thread can execute this
     pub watchers: Vec<Arc<YsRoutine>>,
+
+    // lock holder
+    lock: Option<MutexGuard<'static, ()>>,
 }
 
 impl YrExecState {
@@ -40,6 +43,8 @@ impl YrExecState {
 
             callable,
             args,
+
+            lock: None
         }
     }
 }
@@ -73,12 +78,45 @@ impl YsRoutine {
         }
     }
 
+    pub fn get(&self) -> &YsRoutine{
+        self.rc.fetch_add(1, Relaxed);
+        self
+    }
+
+    pub fn get_ref_count(&self) -> u64 {
+        self.rc.load(Relaxed)
+    }
+
+    pub fn put(&self) -> u64 {
+        let c = self.rc.fetch_sub(1, Relaxed);
+        if c == 1 { // we are the only one holding it
+            cur_vm().remove_yr(self.id);
+            0
+        } else if c == 0 {
+            unreachable!() // we didn't hold this, BUG!!
+        } else {
+            c - 1
+        }
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap()
     }
 
-    pub fn unlock(&self, lock: MutexGuard<()>) {
-        drop(lock);
+    pub fn lock_and_hold(&self) {
+        let lock = self.lock.lock().unwrap();
+        self.state().lock = Some(unsafe {
+            std::mem::transmute(lock)   
+        });
+    }
+
+    // pub fn unhold_lock(&self) -> MutexGuard<'_, ()> {
+    //     self.state().lock.take().unwrap()
+    // }
+
+    pub fn unlock(&self) {
+        let _lock = self.state().lock.take().unwrap();
+        // drop
     }
 
     pub fn state(&self) -> &mut YrExecState {

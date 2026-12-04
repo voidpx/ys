@@ -230,10 +230,10 @@ impl ByteCodeBuilder {
        
     }
 
-    pub fn array_push(&mut self) {
-        self.emit_op_code(OpCode::ARRAY_PUSH as u8);
+    // pub fn array_push(&mut self) {
+    //     self.emit_op_code(OpCode::ARRAY_PUSH as u8);
        
-    }
+    // }
 
     /// Emit RANGE (exclusive `a .. b`) — pops end then start, pushes a RangeRef.
     pub fn range(&mut self) { self.emit_op_code(OpCode::RANGE as u8); }

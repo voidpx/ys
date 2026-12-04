@@ -64,7 +64,7 @@ pub enum Expr {
     Await {
         awaitable: Box<Expr>,
     },
-    ObjectLit(Vec<(String, Expr)>),
+    ObjectLit(Vec<(Expr, Expr)>),
     ArrayLit(Vec<Expr>),
     Lambda {
         name: String,
@@ -1416,7 +1416,7 @@ impl Parser {
         }
         // Parse first key: key can be an ident (for regular object) or an expression (for comprehension).
         // Try parsing as ident first; if followed by ':', we have a key:value pair.
-        let first_key = self.expect_ident()?;
+        let first_key = self.parse_expr()?;
         self.expect(&Token::Colon)?;
         let first_value = self.parse_expr()?;
         // Object comprehension: {key_expr: value_expr for var in iterable} or with if guard
@@ -1447,7 +1447,7 @@ impl Parser {
             };
             self.expect(&Token::RBrace)?;
             Ok(Expr::ObjectComp {
-                key: Box::new(Expr::Ident(first_key)),
+                key: Box::new(first_key),
                 value: Box::new(first_value),
                 var,
                 var2,
@@ -1462,7 +1462,7 @@ impl Parser {
                 if *self.peek() == Token::RBrace {
                     break;
                 } // trailing comma
-                let key = self.expect_ident()?;
+                let key = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
                 let value = self.parse_expr()?;
                 fields.push((key, value));

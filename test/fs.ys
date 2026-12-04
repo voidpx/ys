@@ -1,8 +1,15 @@
-import "fs" as fs
+import fs
+
+fn test_err() {
+	fs.readAll()
+}
+
+
 
 let f = fs.open("test/fs.ys")
 print(f.readAsString())
 f.close()
+test_err()
 
 f.readAsString()
 

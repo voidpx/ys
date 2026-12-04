@@ -924,11 +924,13 @@ fn collect_declared_names(
         }
     }
 
-    fn add_members(name: &str, fields: &[(String, Expr)], members: &mut HashMap<String, Vec<String>>) {
+    fn add_members(name: &str, fields: &[(Expr, Expr)], members: &mut HashMap<String, Vec<String>>) {
         let keys = members.entry(name.to_string()).or_default();
         for (key, _) in fields {
-            if !keys.contains(key) {
-                keys.push(key.clone());
+            if let Expr::Ident(k) = key {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
             }
         }
     }

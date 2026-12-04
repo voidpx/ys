@@ -1,0 +1,28 @@
+import  sync
+
+let ch = sync.Channel(1) 
+let ch2 = sync.Channel(1)
+
+let y1 = yr (|| {
+	let n = currentYr().getName()
+	for i in 0..10 {
+		print(n + ": sending: " + i + "\n")
+		ch.send(i)
+		print(n + ": reading...\n")
+		let a = ch2.recv()
+		println(n + ": got " + a)
+		i+=1
+		sleep(5000)
+	}})()
+
+let y2 = yr (|| {
+	let n = currentYr().getName()
+	for i in 0..10 {
+		print(n + ": sending: " + i + "\n")
+		ch2.send(i)
+		print(n + ": reading...\n")
+		let a = ch.recv()
+		println(n + ": got " + a)
+		i+=1
+		sleep(5000)
+	}})()

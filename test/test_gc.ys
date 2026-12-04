@@ -48,10 +48,10 @@ yr (|| {
 		//	a.push(a)
 		//}
 		sleep(3000)
-		println("running gc..., rounds: ", getGCRounds(), ", heap objects: ", getHeapObjectCount(), "yr count:", getYrCount())
+		println("running gc..., rounds: " + getGCRounds() + ", heap objects: " + getHeapObjectCount() + ", yr count: " + getYrCount())
 		//printHeapDump()
 		gc()
-		println("gc done, heap objects: ", getHeapObjectCount(), "yr count:", getYrCount())
+		println("gc done, heap objects: " + getHeapObjectCount() + ", yr count: " + getYrCount())
 	}
 })()
 

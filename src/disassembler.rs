@@ -229,7 +229,7 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
             | OpCode::LSHR
             | OpCode::RET
             | OpCode::NEW_OBJ
-            | OpCode::ARRAY_PUSH
+            // | OpCode::ARRAY_PUSH
             | OpCode::THROW
             | OpCode::RANGE
             | OpCode::ITER_NEW
@@ -472,7 +472,7 @@ pub fn mnemonic(op: OpCode) -> &'static str {
         // OpCode::ARRAY_LEN => "array_len",
         // OpCode::ARRAY_GET => "array_get",
         // OpCode::ARRAY_SET => "array_set",
-        OpCode::ARRAY_PUSH => "array_push",
+        // OpCode::ARRAY_PUSH => "array_push",
         // OpCode::TOSTR => "tostr",
         // OpCode::IS_OBJ => "is_obj",
         OpCode::THROW => "throw",

@@ -1,6 +1,6 @@
 use std::{sync::{Condvar, Mutex}, time::Duration};
 
-use crate::rt::YsResult;
+use crate::{rt::YsResult, vm::cur_yr};
 
 #[derive(Debug)]
 pub struct Monitored<T> {
@@ -169,4 +169,20 @@ where
     let r = a();
     f();
     r
+}
+
+pub fn do_with_cur_yr_unlocked<F, R>(f: F) -> R
+where F: FnOnce() -> R
+{
+    let cyr = cur_yr();
+    if let Some(r) = cyr.as_ref() {
+        r.unlock(); // release lock so others can read
+    }
+    let ret = f();
+
+    if let Some(r) = cyr {
+        r.lock_and_hold(); // release lock so others can read
+    }
+
+    ret
 }

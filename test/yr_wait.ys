@@ -1,0 +1,23 @@
+let o = {}
+
+let f = ||{
+	let cyr = currentYr()
+	for  i in 0..10 {
+		println(i)
+		sleep(1000)
+	}
+	return {cyr.getName(): cyr.getId()}
+}
+
+for i in 0..10 {
+	let r = yr f()
+	o[r.getName()] = r
+}
+
+for k, v in o {
+	let r = await v
+	println(k, "done, result:", r)
+}
+
+
+
