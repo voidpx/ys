@@ -35,6 +35,7 @@ use clap::{Parser, Subcommand};
 use rustyline::history::FileHistory;
 
 use crate::parser::Expr;
+use crate::rt::Value;
 use crate::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
 
 /// Y scripting language interpreter and toolchain.
@@ -657,6 +658,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     let config = rustyline::Config::builder()
         .completion_type(rustyline::CompletionType::List)
         .completion_show_all_if_ambiguous(true)
+        .check_cursor_position(true)
         .build();
     let rl = rustyline::Editor::<YsHelper, rustyline::history::DefaultHistory>::with_config(config)
         .unwrap();
@@ -674,7 +676,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     // let mut source = String::new(); // persistent declarations
     
     #[derive(Debug)]
-    struct SourceReader<'a> {
+    struct Interaction<'a> {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
         parser: crate::parser::Parser,
         init_file: Option<&'a str>,
@@ -682,8 +684,8 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         members: Rc<RefCell<HashMap<String, Vec<String>>>>,
     }
     
-    unsafe impl<'a> Sync for SourceReader<'a> {}
-    unsafe impl<'a> Send for SourceReader<'a> {}
+    unsafe impl<'a> Sync for Interaction<'a> {}
+    unsafe impl<'a> Send for Interaction<'a> {}
 
     fn stmt_completed(tokens: &[(Token, usize)]) -> bool {
         let mut open_braces: u32 = 0;
@@ -720,7 +722,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         }
     }
 
-    impl<'a> SourceReader<'a> {
+    impl<'a> Interaction<'a> {
         fn new(
             rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
             file: Option<&'a str>,
@@ -783,7 +785,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
 
     }
     
-    impl<'a> ReplControl for SourceReader<'a> {
+    impl<'a> ReplControl for Interaction<'a> {
 
         fn init_program(&mut self) -> Vec<Stmt> {
             if let Some(f) = self.init_file {
@@ -796,14 +798,18 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             }
         }
 
-        fn read_stmts(&mut self, error: Option<String>) -> Vec<Stmt> {
+        fn print_and_read(&mut self, ret: Option<Value>, error: Option<String>) -> Vec<Stmt> {
             let mut buffer = String::new(); // current multi-line input
             let prompt_normal = ">>>";
             let prompt_more = "...";
             let mut prompt = prompt_normal;
             let mut err = error;
             let mut open_block = false; // previous line ended with `{`
+            if let Some(r) = ret && !r.is_null() {
+                println!("{}", r.format().unwrap_or_else(|e| e.to_string()));
+            }
             loop {
+
                 if let Some(e) = err.take() {
                     eprintln!("{}", e);
                     buffer.clear();
@@ -855,26 +861,9 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                             let mut stmt = pr.unwrap();
                             self.record_declared(&stmt);
                             if stmt.len() == 1 && matches!(&stmt[0], ExprStmt { .. }) {
-                                let mut prnt = true;
-                                match &stmt[0] {
-                                    ExprStmt { expr, .. } => {
-                                        match expr {
-                                            Expr::Call{callee, ..} => {
-                                                match callee.as_ref() {
-                                                    Expr::Ident(name) => prnt = !name.starts_with("print"),
-                                                    _ => {}
-                                                }
-                                            },
-                                            _ => {}
-                                        }
-                                    }
-                                    _ => unreachable!()
-                                }
-                                if prnt {
-                                    let s = "println(".to_owned() + buffer.trim() + ")";
-                                    p = self.parser(Lexer::new(&s).tokenize().unwrap());
-                                    stmt = p.parse().unwrap();
-                                }
+                                let s = "return (".to_owned() + buffer.trim() + ")";
+                                p = self.parser(Lexer::new(&s).tokenize().unwrap());
+                                stmt = p.parse().unwrap();
                             }
                             self.save_parser_state(&p);
                             buffer.clear();
@@ -900,7 +889,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         }
     }
 
-    let repl = Box::leak(Box::new(Repl::new(SourceReader::new(
+    let repl = Box::leak(Box::new(Repl::new(Interaction::new(
         rl,
         file,
         declared.clone(),

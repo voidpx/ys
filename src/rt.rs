@@ -362,7 +362,7 @@ impl Value {
 
     #[inline]
     pub fn is_null(&self) -> bool {
-        self.get_type() == VT_NULL
+        self.is(VT_NULL)
     }
 
     #[inline]

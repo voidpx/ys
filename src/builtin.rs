@@ -61,7 +61,7 @@ impl Builtin {
     fn print(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         Self::__print(vm, args, |s| {
             print!("{}", s);
-            _ = stdout().flush();
+            stdout().flush().unwrap_or_default();
         })
     }
 

@@ -698,12 +698,18 @@ impl Parser {
             self.advance();
             Ok(Stmt::Return { value: None, line })
         } else {
-            let expr = self.parse_expr()?;
-            self.skip_semi();
-            Ok(Stmt::Return {
-                value: Some(expr),
-                line,
-            })
+            let p = self.pos;
+            let r = self.parse_expr();
+            if let Ok(e) = r {
+                self.skip_semi();
+                Ok(Stmt::Return {
+                    value: Some(e),
+                    line,
+                })
+            } else {
+                self.pos = p;
+                Ok(Stmt::Return { value: None, line })
+            }
         }
     }
 

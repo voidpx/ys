@@ -141,7 +141,7 @@ print(type("hi").name())     // String
 Strings iterate as **`Char` values**, not integer codes:
 
 ```js
-for c in "ab" { printLn(type(c).name()) }   // Char, Char
+for c in "ab" { println(type(c).name()) }   // Char, Char
 ```
 
 ### 2.3 Array methods
@@ -200,9 +200,9 @@ An `Iterator` is *not* itself iterable by `for` — use `forEach`/`collect` or
 call `.iter()` on the underlying array/range/string/object.
 
 ```js
-printLn((0..5).iter().filter(|x| x % 2 == 0).map(|x| x * x).collect())
+println((0..5).iter().filter(|x| x % 2 == 0).map(|x| x * x).collect())
 // [ 0, 4, 16 ]
-printLn((1..4).iter().collect(|| 0, |acc, x| acc + x))   // 6
+println((1..4).iter().collect(|| 0, |acc, x| acc + x))   // 6
 ```
 
 ### 2.8 Slice methods
@@ -374,7 +374,7 @@ for c in "hi" { ... }              // Char values
 for k in {a: 1, b: 2} { ... }      // object keys (unordered!)
 for k, v in {a: 1, b: 2} { ... }   // object key/value pairs
 for { ... }                        // infinite loop
-for i in 0..3 printLn(i)           // braces optional for one statement
+for i in 0..3 println(i)           // braces optional for one statement
 ```
 
 * Iteration goes through the type's iterator protocol
@@ -535,7 +535,7 @@ supported (`"abc"[0]` raises `TypeError`) — iterate or use `.toByteArray()`.
 try {
     throw "something broke"
 } catch (e) {
-    printLn(type(e).name())    // Error
+    println(type(e).name())    // Error
     throw e                    // rethrow, finally still runs
 } finally {
     // runs on the normal path, on throw, and when catch rethrows
@@ -608,7 +608,7 @@ need to import them).
 | Function | Behaviour |
 |---|---|
 | `print(a, b, ...)` | write arguments, space separated, **without** a trailing newline |
-| `printLn(a, b, ...)` | same, with a trailing newline |
+| `println(a, b, ...)` | same, with a trailing newline |
 | `type(v)` | type object of `v` (`type(v).name()` for the name) |
 | `ByteArray([n])` | new byte array with capacity `n` |
 | `gc()` | run a garbage collection |
@@ -970,7 +970,7 @@ Features:
 
 - **Persistent state** — `let`, `const`, `fn` and `import` declarations stay in
   scope for later lines.
-- **Auto-print** — a bare expression statement is wrapped in `printLn(...)`
+- **Auto-print** — a bare expression statement is wrapped in `println(...)`
   (calls whose name starts with `print` are not wrapped).
 - **Multi-line input** — unbalanced `{ }`, `[ ]` or `( )` switch the prompt to
   `...`; continuation lines are auto-indented, and a closing `}` dedents.

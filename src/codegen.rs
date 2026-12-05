@@ -780,7 +780,7 @@ impl<'a> CodeGen<'a> {
             program,
             &FnCaptures {
                 captures: Vec::new(),
-            },
+            }
         )?;
 
         Ok(s)
@@ -792,7 +792,7 @@ impl<'a> CodeGen<'a> {
         idx: usize,
         params: &[String],
         body: &[Stmt],
-        a: &FnCaptures,
+        a: &FnCaptures
     ) -> Result<Scope, String> {
         // Set the scope path from the fully-qualified name so that nested
         // functions compile with the right `$`-joined chain.
@@ -1042,12 +1042,12 @@ impl<'a> CodeGen<'a> {
                         self.bc.const_null();
                     }
                 }
-
+                
                 let mut finals = vec![];
                 for s in scope.scopes.iter().rev() {
                     if let BlockScopeType::Try { fin_label } | BlockScopeType::Catch { fin_label } =
-                        &s.typ
-                        && fin_label.is_some()
+                    &s.typ
+                    && fin_label.is_some()
                     {
                         finals.push(fin_label.clone().unwrap());
                     }
@@ -1057,7 +1057,7 @@ impl<'a> CodeGen<'a> {
                         self.emit_call_finally(f);
                     });
                 }
-                self.bc.ret();
+                        self.bc.ret();
             }
             Stmt::Break { .. } => {
                 let mut finals = vec![];
@@ -1490,14 +1490,14 @@ impl<'a> CodeGen<'a> {
                         self.gen_expr(left, scope)?;
                         self.gen_expr(right, scope)?;
                         self.bc.lt();
-                        self.emit_const(Constant::Bool(false));
+                        self.bc.const_false();
                         self.bc.eq();
                     }
                     BinOp::LtEq => {
                         self.gen_expr(right, scope)?;
                         self.gen_expr(left, scope)?;
                         self.bc.lt();
-                        self.emit_const(Constant::Bool(false));
+                        self.bc.const_false();
                         self.bc.eq();
                     }
                     BinOp::BitAnd => {

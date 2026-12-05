@@ -1,6 +1,6 @@
 fn sqrt(a) {
 	let s = a/2.0
-	let abs = (a) => {if a > 0 return a else return -a};
+	let abs = |a|  a > 0 ? a : -a
 	for {
 		let d = s*s - a
 		if (abs(d) < 0.0001) return s;
@@ -8,5 +8,5 @@ fn sqrt(a) {
 	}
 }
 
-print(sqrt(2))
-print(sqrt(3))
+println(sqrt(2))
+println(sqrt(3))

@@ -13,15 +13,33 @@ use std::{
 };
 
 use crate::{
-    argument_error, builtin, error::{
+    argument_error, builtin,
+    error::{
         YsError,
         YsErrorKind::{CustomError, RuntimeError, VMError},
-    }, event::start_event_poller, file, gc, heap::Heap, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, net, opcodes::OpCode, os, rt::{
+    },
+    event::start_event_poller,
+    file, gc,
+    heap::Heap,
+    mloader::{ModuleLoader, YS_MLOADER},
+    module::{Constant, ExceptionEntry, Function, Module},
+    native::{self, NATIVE_MODULE_LOADER},
+    net,
+    opcodes::OpCode,
+    os,
+    rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range,
         Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    }, runtime_error, sync, type_error, utility::{
-        Monitored, Notify::{self}, do_after, do_on_err, do_with_cur_yr_unlocked,
-    }, vm::YsThreadState::{Parked, Running}, vm_error, yr::{
+    },
+    runtime_error, sync, type_error,
+    utility::{
+        Monitored,
+        Notify::{self},
+        do_after, do_on_err, do_with_cur_yr_unlocked,
+    },
+    vm::YsThreadState::{Parked, Running},
+    vm_error,
+    yr::{
         YrExecState,
         YrState::{self, Runnable, Stopped, Waiting},
         YsRoutine,
@@ -29,7 +47,7 @@ use crate::{
 };
 
 pub trait InteractiveModule: Send + Sync + std::fmt::Debug {
-    fn done_eval(&self, error: Option<YsError>) -> usize;
+    fn done_eval(&self, ret: Option<Value>, error: Option<YsError>) -> usize;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,7 +308,7 @@ impl RunQueue {
     }
 
     pub fn next_yr(&self) -> Arc<YsRoutine> {
-        do_with_cur_yr_unlocked(||self.next_yr_timeout(None).unwrap())
+        do_with_cur_yr_unlocked(|| self.next_yr_timeout(None).unwrap())
     }
 
     pub fn enqueue(&self, r: Arc<YsRoutine>) {
@@ -906,12 +924,7 @@ impl YsVM {
     }
 
     pub fn remove_yr(&self, id: u64) {
-        let r = self.ys_routines.do_mut(
-            |m| {
-                m.remove(&id)
-            },
-            Notify::All,
-        );
+        let r = self.ys_routines.do_mut(|m| m.remove(&id), Notify::All);
         if let Some(y) = r {
             // we must be the only onwer here
             let s = y.state();
@@ -924,7 +937,6 @@ impl YsVM {
                 ret.put();
             }
         }
-        
     }
 
     fn exit_yr(&self, r: &Arc<YsRoutine>, s: &mut YrExecState, error: Option<YsError>) {
@@ -955,15 +967,15 @@ impl YsVM {
         do_with_cur_yr_unlocked(|| {
             // save current yr (if any)
             let cyr = cur_yr();
-            
+
             let r = yr.clone();
+            set_cur_yr(Some(yr.clone()));
+
             // lock
             r.lock_and_hold();
-            set_cur_yr(Some(yr.clone()));
-            
 
             let ret = self.run_yr0(yr, no_yield);
-            
+
             // unlock
             r.unlock();
 
@@ -971,9 +983,7 @@ impl YsVM {
             set_cur_yr(cyr);
 
             ret
-
         })
-
     }
 
     fn handle_interactive(
@@ -987,9 +997,14 @@ impl YsVM {
             && cs.len() == 1
             && self.config.interactive.is_some()
         {
+            let ret = if stack.is_empty() {
+                None
+            } else {
+                Some(stack.pop().unwrap())
+            };
             stack.clear();
             let im = self.config.interactive.unwrap();
-            let nfidx = im.done_eval(error);
+            let nfidx = im.done_eval(ret, error);
             // resume: reset ip, module & function
             let frame = cs.frames.last_mut().unwrap();
             match &mut frame.frame {
@@ -1357,7 +1372,9 @@ impl YsVM {
             }
             OpCode::CONST_CHAR => {
                 let c = Self::fetch_next_u32(frame, func)?;
-                stack.push(Value::char(char::from_u32(c).ok_or(vm_error!("Invalid char: {}", c))?));
+                stack.push(Value::char(
+                    char::from_u32(c).ok_or(vm_error!("Invalid char: {}", c))?,
+                ));
             }
             OpCode::LOAD => {
                 let idx = Self::fetch_next_u32(frame, func)? as usize;
@@ -1424,7 +1441,7 @@ impl YsVM {
                         _ => unreachable!(),
                     };
 
-                    let string_join = || -> YsResult<CallResult> { 
+                    let string_join = || -> YsResult<CallResult> {
                         if opcode == OpCode::ADD && (a.get_str().is_ok() || b.get_str().is_ok()) {
                             // try string join
                             let s1;
@@ -1436,7 +1453,7 @@ impl YsVM {
                                 s1 = b.get_str().unwrap().to_string();
                                 v2 = a;
                             }
-                            let t = do_on_err(||v2.get_obj_type(), || release_ref())?;
+                            let t = do_on_err(|| v2.get_obj_type(), || release_ref())?;
                             let s2 = do_on_err(|| t.obj_to_string(v2), || release_ref())?;
                             let s = s1 + s2.as_str();
                             Ok(CallResult::Return(Some(Value::string(s))))
@@ -1451,21 +1468,16 @@ impl YsVM {
                             ret = s;
                         } else {
                             let e = r.unwrap_err();
-                            ret = string_join().map_err(|_|{
+                            ret = string_join().map_err(|_| {
                                 release_ref();
                                 e
                             })?;
                         }
                     } else {
                         // try string join
-                        ret = string_join().map_err(|_|{
+                        ret = string_join().map_err(|_| {
                             release_ref();
-                            type_error!(
-                                "Invalid types for {}: {} and {}",
-                                opcode.to_string(),
-                                a,
-                                b
-                            )
+                            type_error!("Invalid types for {}: {} and {}", opcode.to_string(), a, b)
                         })?;
                     }
                 }
@@ -1476,7 +1488,7 @@ impl YsVM {
                     stack.push(Value::null());
                 }
                 // continue path
-               release_ref();
+                release_ref();
             }
 
             OpCode::JMP => {
@@ -1536,7 +1548,13 @@ impl YsVM {
                             yr.put();
                             return Err(e);
                         } else {
-                            stack.push(state.ret_value.clone().map(|v| v.get()).unwrap_or_else(|| Value::null()));
+                            stack.push(
+                                state
+                                    .ret_value
+                                    .clone()
+                                    .map(|v| v.get())
+                                    .unwrap_or_else(|| Value::null()),
+                            );
                         }
                     } else {
                         let me = cur.clone();
@@ -1866,13 +1884,6 @@ impl YsVM {
                 let m = self.load_module(&module_path)?;
                 stack.push(Value::module(m.1 as u32));
             }
-            // OpCode::ARRAY_PUSH => {
-            //     let value = stack.pop()?;
-            //     let arr = stack.pop()?;
-            //     let array = arr.get_array()?;
-            //     array.push(value);
-            //     stack.push(arr);
-            // }
         }
 
         Ok(StepResult::Continue)
