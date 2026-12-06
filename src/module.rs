@@ -85,9 +85,28 @@ impl ModuleBuilder {
         &mut self, idx: usize, bytecode: Vec<u8>, exception_table: ExceptionTable,
         line_entries: Vec<LineEntry>,
     ) {
+        self.finish_function_with_debug(
+            idx,
+            bytecode,
+            exception_table,
+            line_entries,
+            DebugInfo::default(),
+        );
+    }
+
+    /// Finish a function and attach source-level debug information.
+    pub fn finish_function_with_debug(
+        &mut self,
+        idx: usize,
+        bytecode: Vec<u8>,
+        exception_table: ExceptionTable,
+        line_entries: Vec<LineEntry>,
+        debug_info: DebugInfo,
+    ) {
         self.module.functions[idx].instructions = bytecode;
         self.module.functions[idx].exception_table = exception_table;
         self.module.functions[idx].line_table = line_entries;
+        self.module.functions[idx].debug_info = debug_info;
     }
 
     /// build it
@@ -176,11 +195,42 @@ pub const FUNC_ASYNC: u8   = 0x08; // Async function (can use await/yield)
 
 pub const MOD_EXT: u8 = 0x1;
 
+/// Marks the trailing, optional debug-info section.
+const DEBUG_SECTION_MAGIC: &[u8; 4] = b"YDBG";
+
 /// Maps a bytecode offset to a source line number (1-based).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineEntry {
     pub offset: u32,
     pub line: u32,
+}
+
+/// A named local variable's live range inside a function.
+///
+/// `start_ip` is inclusive and `end_ip` exclusive. A slot can be reused by
+/// sibling blocks, so the range disambiguates which name owns the slot at a
+/// given instruction pointer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalName {
+    pub slot: u32,
+    pub start_ip: u32,
+    pub end_ip: u32,
+    pub name: String,
+}
+
+/// Source-level debug information attached to a function.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DebugInfo {
+    /// Named locals (including parameters, which start at IP 0).
+    pub locals: Vec<LocalName>,
+    /// Upvalue names in upvalue-index order.
+    pub upvalues: Vec<String>,
+}
+
+impl DebugInfo {
+    pub fn is_empty(&self) -> bool {
+        self.locals.is_empty() && self.upvalues.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +243,8 @@ pub struct Function {
     pub exception_table: ExceptionTable,
     /// Sorted by offset; maps bytecode IP ranges to source lines.
     pub line_table: Vec<LineEntry>,
+    /// Names of locals/upvalues, used by the debugger and stack traces.
+    pub debug_info: DebugInfo,
 }
 
 impl Function {
@@ -211,7 +263,39 @@ impl Function {
             instructions,
             exception_table,
             line_table: Vec::new(),
+            debug_info: DebugInfo::default(),
         }
+    }
+
+    /// Resolve a bytecode offset to its source line, if the line table covers it.
+    pub fn line_at(&self, ip: usize) -> Option<u32> {
+        let ip = ip as u32;
+        let mut best = None;
+        for entry in &self.line_table {
+            if entry.offset <= ip {
+                best = Some(entry.line);
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Named locals that are live at `ip`, innermost declaration first for a
+    /// given slot. The result is ordered by slot.
+    pub fn locals_at(&self, ip: usize) -> Vec<&LocalName> {
+        let ip = ip as u32;
+        let mut out: Vec<&LocalName> = self
+            .debug_info
+            .locals
+            .iter()
+            .filter(|l| l.start_ip <= ip && ip < l.end_ip)
+            .collect();
+        // If two entries cover the same slot (shadowing), keep the one that
+        // started most recently.
+        out.sort_by_key(|l| (l.slot, std::cmp::Reverse(l.start_ip)));
+        out.dedup_by_key(|l| l.slot);
+        out
     }
 
     pub fn with_flags(mut self, flags: u8) -> Self {
@@ -395,6 +479,26 @@ impl Module {
             }
         }
 
+        // 7. Optional debug-info section. Omitting it keeps bytecode written by
+        // the assembler (and older compilers) byte-identical.
+        if self.functions.iter().any(|f| !f.debug_info.is_empty()) {
+            buf.extend_from_slice(DEBUG_SECTION_MAGIC);
+            buf.extend_from_slice(&num_funcs.to_le_bytes());
+            for f in &self.functions {
+                buf.extend_from_slice(&(f.debug_info.locals.len() as u32).to_le_bytes());
+                for l in &f.debug_info.locals {
+                    buf.extend_from_slice(&l.slot.to_le_bytes());
+                    buf.extend_from_slice(&l.start_ip.to_le_bytes());
+                    buf.extend_from_slice(&l.end_ip.to_le_bytes());
+                    write_string(&mut buf, &l.name);
+                }
+                buf.extend_from_slice(&(f.debug_info.upvalues.len() as u32).to_le_bytes());
+                for name in &f.debug_info.upvalues {
+                    write_string(&mut buf, name);
+                }
+            }
+        }
+
         buf
     }
 
@@ -536,7 +640,46 @@ impl Module {
                 instructions,
                 exception_table,
                 line_table,
+                debug_info: DebugInfo::default(),
             }));
+        }
+
+        // 7. Optional debug-info section. Files written before this section
+        // existed simply end here.
+        if cursor + DEBUG_SECTION_MAGIC.len() <= bytes.len()
+            && &bytes[cursor..cursor + DEBUG_SECTION_MAGIC.len()] == DEBUG_SECTION_MAGIC
+        {
+            cursor += DEBUG_SECTION_MAGIC.len();
+            let num_dbg_funcs = read_u32(bytes, &mut cursor)?;
+            if num_dbg_funcs as usize > functions.len() {
+                return Err(format!(
+                    "Debug section describes {} functions, module has {}",
+                    num_dbg_funcs,
+                    functions.len()
+                ));
+            }
+            for i in 0..num_dbg_funcs as usize {
+                let num_locals = read_u32(bytes, &mut cursor)?;
+                let mut locals = Vec::with_capacity(num_locals as usize);
+                for _ in 0..num_locals {
+                    let slot = read_u32(bytes, &mut cursor)?;
+                    let start_ip = read_u32(bytes, &mut cursor)?;
+                    let end_ip = read_u32(bytes, &mut cursor)?;
+                    let name = read_string(bytes, &mut cursor)?;
+                    locals.push(LocalName {
+                        slot,
+                        start_ip,
+                        end_ip,
+                        name,
+                    });
+                }
+                let num_upvalues = read_u32(bytes, &mut cursor)?;
+                let mut upvalues = Vec::with_capacity(num_upvalues as usize);
+                for _ in 0..num_upvalues {
+                    upvalues.push(read_string(bytes, &mut cursor)?);
+                }
+                functions[i].debug_info = DebugInfo { locals, upvalues };
+            }
         }
 
         Ok(Module {
@@ -744,6 +887,45 @@ mod tests {
         assert_eq!(a, b, "same integer should get same index");
         assert_eq!(c, d, "same string should get same index");
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn test_debug_info_roundtrip() {
+        let mut module = Module::new("dbg".to_string(), 1);
+        let mut f = Function::new("f".to_string(), 2, 1, vec![OpCode::RET as u8], ExceptionTable::new());
+        f.debug_info = DebugInfo {
+            locals: vec![
+                LocalName { slot: 0, start_ip: 0, end_ip: 4, name: "a".into() },
+                LocalName { slot: 1, start_ip: 0, end_ip: 4, name: "b".into() },
+                LocalName { slot: 2, start_ip: 2, end_ip: 4, name: "tmp".into() },
+            ],
+            upvalues: vec!["outer".into()],
+        };
+        module.add_function(f);
+
+        let decoded = Module::from_bytes(&module.to_bytes()).unwrap();
+        let d = &decoded.functions[0].debug_info;
+        assert_eq!(d.locals.len(), 3);
+        assert_eq!(d.locals[2].name, "tmp");
+        assert_eq!(d.locals[2].start_ip, 2);
+        assert_eq!(d.upvalues, vec!["outer".to_string()]);
+    }
+
+    #[test]
+    fn test_module_without_debug_info_has_no_section() {
+        let mut module = Module::new("plain".to_string(), 1);
+        module.add_function(Function::new(
+            "main".to_string(),
+            0,
+            0,
+            vec![OpCode::RET as u8],
+            ExceptionTable::new(),
+        ));
+        let bytes = module.to_bytes();
+        assert!(!bytes.windows(4).any(|w| w == DEBUG_SECTION_MAGIC));
+
+        let decoded = Module::from_bytes(&bytes).unwrap();
+        assert!(decoded.functions[0].debug_info.is_empty());
     }
 
     #[test]

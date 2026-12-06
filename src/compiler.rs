@@ -2060,4 +2060,44 @@ use super::*;
         ";
         assert_eq!(run_script(code).unwrap(), 1);
     }
+
+    #[test]
+    fn test_codegen_emits_named_locals_and_params() {
+        let m = compile_to_module(
+            "dbg.ys",
+            "fn add(a, b) { let s = a + b; return s }\nlet x = 1\nlet z = add(x, 2)",
+        )
+        .unwrap();
+
+        let (_, add) = m.load_function("add").unwrap();
+        assert_eq!(add.num_args, 2);
+        let names: Vec<_> = add.debug_info.locals.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"a"));
+        assert!(names.contains(&"b"));
+        assert!(names.contains(&"s"));
+        // Named ranges are non-empty.
+        for l in &add.debug_info.locals {
+            assert!(l.end_ip > l.start_ip, "empty range for {}", l.name);
+        }
+
+        let (_, init) = m.load_function("__init__@0").unwrap();
+        let x = init
+            .debug_info
+            .locals
+            .iter()
+            .find(|l| l.name == "x")
+            .expect("module-level x should be recorded");
+        assert!(x.end_ip > x.start_ip);
+    }
+
+    #[test]
+    fn test_codegen_records_upvalue_names() {
+        let m = compile_to_module(
+            "dbg.ys",
+            "let outer = 1\nfn f() { return outer }\nlet y = f()",
+        )
+        .unwrap();
+        let (_, f) = m.load_function("f").unwrap();
+        assert_eq!(f.debug_info.upvalues, vec!["outer".to_string()]);
+    }
 }

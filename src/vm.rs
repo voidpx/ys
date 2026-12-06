@@ -50,6 +50,27 @@ pub trait InteractiveModule: Send + Sync + std::fmt::Debug {
     fn done_eval(&self, ret: Option<Value>, error: Option<YsError>) -> usize;
 }
 
+/// State handed to a [`Debugger`] before an instruction executes.
+///
+/// The debugger may inspect (and mutate) the stack and call frames, then return
+/// when it wants execution to continue. Blocking here pauses the routine; the
+/// VM holds the routine's lock while the hook runs.
+pub struct DebugContext<'a> {
+    pub vm: &'a Arc<YsVM>,
+    pub yr: &'a Arc<YsRoutine>,
+    pub call_stack: &'a mut CallStack,
+    pub stack: &'a mut Stack,
+}
+
+/// Instruction-level debugger hook.
+///
+/// `before_instruction` is invoked once per YS instruction, immediately before
+/// it executes, from the routine's executing thread. Native calls are not
+/// reported.
+pub trait Debugger: Send + Sync + std::fmt::Debug {
+    fn before_instruction(&self, ctx: DebugContext<'_>);
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedModule {
     pub module: &'static Module,
@@ -341,6 +362,7 @@ pub struct YsVMConfig {
     pub auto_gc: bool,
     pub gc_threshold: u32,
     pub interactive: Option<&'static dyn InteractiveModule>,
+    pub debugger: Option<&'static dyn Debugger>,
 }
 
 impl YsVMConfig {
@@ -351,6 +373,7 @@ impl YsVMConfig {
             auto_gc,
             gc_threshold: 100,
             interactive: None,
+            debugger: None,
         }
     }
 }
@@ -1033,6 +1056,19 @@ impl YsVM {
                     // put it back into the runq, resume after gc completes
                     self.runq.enqueue(yr.clone());
                     return Ok(());
+                }
+                if let Some(d) = self.config.debugger
+                    && matches!(
+                        r.call_stack.get_current_frame(),
+                        Some(cf) if matches!(cf.frame, Frame::YsCallFrame(_))
+                    )
+                {
+                    d.before_instruction(DebugContext {
+                        vm: self,
+                        yr: &yr,
+                        call_stack: &mut r.call_stack,
+                        stack: &mut r.stack,
+                    });
                 }
                 let ret = self.step(&mut r.stack, &mut r.call_stack);
                 steps += 1;

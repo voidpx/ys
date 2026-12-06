@@ -73,7 +73,76 @@ The binary is at `target/release/ys`.  Dependencies are `clap` (CLI),
 | `ys run-asm <src.asm>` | Assemble and run text assembly |
 | `ys run-ys <src.ys>` | Compile and run a source file |
 | `ys disasm <file.ybc>` | Disassemble bytecode into readable assembly |
+| `ys debug <file>` | Run a source or bytecode file under the interactive debugger |
 | `-d`, `--debug` | Instruction tracing / GC prints (works with any command) |
+
+## Debugger
+
+`ys debug <file>` starts a source-level, line-based debugger for a `.ys` or
+`.ybc` file. It stops on entry by default; pass `--no-stop` to run straight
+through, and `-b/--break <line>` (repeatable) to seed breakpoints before the
+first instruction.
+
+```bash
+cargo run -- debug test/fibonacci.ys
+cargo run -- debug test/fibonacci.ys --no-stop -b 3
+```
+
+```text
+Stopped on entry.
+#0  test/fibonacci.ys:__init__@0() at test/fibonacci.ys:1  (ip 0x0000)
+>    1 | fn fibonacci(n) {
+(ysdbg) break 3
+Breakpoint 1 at line 3.
+(ysdbg) continue
+Breakpoint 1 hit at test/fibonacci.ys line 3.
+#0  test/fibonacci.ys:fibonacci() at test/fibonacci.ys:3  (ip 0x0026)
+>    3 | 	return fibonacci(n-1) + fibonacci(n-2)
+(ysdbg) print n
+n = 3
+(ysdbg) set n = 2
+n = 2
+(ysdbg) backtrace
+#0  test/fibonacci.ys:fibonacci() at test/fibonacci.ys:3
+#1  test/fibonacci.ys:__init__@0() at test/fibonacci.ys:7
+(ysdbg) next
+Stepped to test/fibonacci.ys line 7.
+```
+
+| Command | Action |
+|---|---|
+| `c`, `continue` | Resume execution |
+| `s`, `step` | Step into the next source line or callee |
+| `n`, `next` | Step over the next source line |
+| `o`, `out` | Run until the current function returns |
+| `b`, `break <line> [file]` | Add a line breakpoint, optionally scoped to a file |
+| `d`, `delete [id]` | Delete one breakpoint, or all when no id is given |
+| `bl`, `breakpoints` | List breakpoints |
+| `bt`, `backtrace` | Print the call stack (`#0` is innermost) |
+| `f`, `frame <n>` | Select a frame for locals/print/list |
+| `l`, `list [n]` | Show source around the selected frame |
+| `i`, `info locals\|args\|upvalues\|stack\|frame` | Inspect the selected frame or operand stack |
+| `p`, `print[/f] [name]` | Print a local/upvalue; `f` is one of `x d u o t c f s a` |
+| `set <name> = <literal>` | Assign a literal to a local or upvalue |
+| `dis`, `disasm [n]` | Disassemble around the current instruction pointer |
+| `q`, `quit` | Exit the debugger |
+| `<enter>` | Repeat the previous resume command; otherwise just re-prompt |
+
+Breakpoints and stepping are line based; the `disasm` command gives an
+instruction-level view of the same position.
+
+`print` accepts gdb-style formats: `p/x n` (hex), `p/t n` (binary),
+`p/o n` (octal), `p/u n` (unsigned), `p/d n` (signed decimal),
+`p/c n` (character), `p/f n` (float), `p/s s` (string), and
+`p/a obj` (raw address/reference). `p /x n` is accepted too, and `p/x`
+with no name prints all in-scope locals in hex.
+
+Under the hood, `YsVM` calls a `Debugger` hook before every YS instruction
+(`DebugContext` exposes the routine, call stack, and operand stack). Functions
+carry a `line_table` (IP → source line) plus an optional `debug_info` section
+(named locals with live ranges, and upvalue names). Compiled `.ybc` files embed
+that information in a trailing `YDBG` section; older bytecode without it still
+loads and debugs at slot granularity.
 
 ## Language Tour
 

@@ -2,6 +2,7 @@ mod assembler;
 mod builtin;
 mod codegen;
 mod compiler;
+mod debugger;
 mod disassembler;
 mod error;
 mod event;
@@ -103,6 +104,18 @@ enum Command {
         /// Path to the bytecode file (.ybc).
         file: PathBuf,
     },
+
+    /// Run a source or bytecode file under the interactive debugger.
+    Debug {
+        /// Path to the YS source (.ys) or bytecode (.ybc) file.
+        file: PathBuf,
+        /// Start running instead of stopping at the first instruction.
+        #[arg(long)]
+        no_stop: bool,
+        /// Add a line breakpoint before starting (may be repeated).
+        #[arg(short = 'b', long = "break", value_name = "LINE")]
+        break_at: Vec<u32>,
+    },
 }
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
@@ -115,6 +128,18 @@ fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
 /// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
     let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, true));
+    let code = vm.run(path);
+    std::process::exit(code as i32);
+}
+
+/// Run a `.ys` or `.ybc` file under the interactive CLI debugger.
+fn run_debug(path: &str, stop_on_entry: bool, break_at: &[u32]) {
+    let dbg: &'static debugger::CliDebugger = Box::leak(Box::new(
+        debugger::CliDebugger::new(stop_on_entry, Some(path.to_string()), break_at),
+    ));
+    let mut config = vm::YsVMConfig::new(false, true);
+    config.debugger = Some(dbg);
+    let vm = vm::YsVM::new(config);
     let code = vm.run(path);
     std::process::exit(code as i32);
 }
@@ -258,6 +283,13 @@ fn main() {
         }
         Some(Command::RunYs { file }) => {
             run_ys_file(&file.to_string_lossy(), debug);
+        }
+        Some(Command::Debug {
+            file,
+            no_stop,
+            break_at,
+        }) => {
+            run_debug(&file.to_string_lossy(), !*no_stop, break_at);
         }
         Some(Command::Disasm { file }) => {
             let file = file.to_string_lossy();

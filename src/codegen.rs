@@ -99,16 +99,20 @@ impl Scope {
 
     fn pop(&mut self, cg: &mut CodeGen) {
         let s = self.scopes.pop().unwrap();
+        let end = cg.bc.len() as u32;
+        for v in s.vars.values() {
+            cg.close_local(v.slot, end);
+        }
         if s.vars.is_empty() {
             return; // nothing to cleanup
         }
         s.emit_exit(cg);
     }
 
-    fn declare(&mut self, name: &str, is_const: bool) -> Result<usize, String> {
+    fn declare(&mut self, name: &str, is_const: bool, cg: &mut CodeGen) -> Result<usize, String> {
         if name == "_" {
             // _ means not caring about it
-            return self.declare_temp();
+            return self.declare_temp(cg);
         }
         if self.scopes.last().unwrap().vars.contains_key(name) {
             return Err(format!(
@@ -122,13 +126,14 @@ impl Scope {
             .unwrap()
             .vars
             .insert(name.to_string(), VarInfo { slot, is_const });
+        cg.record_local(name, slot);
         Ok(slot)
     }
 
     /// Declare an anonymous temporary variable (used by codegen for internal slots).
-    fn declare_temp(&mut self) -> Result<usize, String> {
+    fn declare_temp(&mut self, cg: &mut CodeGen) -> Result<usize, String> {
         let name = format!("__tmp_{}", self.next_slot());
-        self.declare(&name, false)
+        self.declare(&name, false, cg)
     }
 
     /// Look up a variable, returning whether it's a local slot or an upvalue index.
@@ -549,7 +554,8 @@ impl<'a> CaptureAnalyzer<'a> {
 
 use crate::assembler::ByteCodeBuilder;
 use crate::module::{
-    Constant, ExceptionEntry, ExceptionTable, FUNC_EXPORTED, Function, Module, ModuleBuilder,
+    Constant, DebugInfo, ExceptionEntry, ExceptionTable, FUNC_EXPORTED, LocalName,
+    ModuleBuilder,
 };
 use crate::opcodes::OpCode;
 
@@ -574,6 +580,10 @@ pub struct CodeGen<'a> {
     exn_entries: Vec<ExceptionEntry>,
     /// Current try-nesting depth inside the current function.
     try_depth: u32,
+    /// Named locals discovered while compiling the current function.
+    local_names: Vec<LocalName>,
+    /// Upvalue names (in index order) for the current function.
+    upvalue_names: Vec<String>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -588,6 +598,53 @@ impl<'a> CodeGen<'a> {
             labels: std::collections::HashMap::new(),
             exn_entries: Vec::new(),
             try_depth: 0,
+            local_names: Vec::new(),
+            upvalue_names: Vec::new(),
+        }
+    }
+
+    /// Record a named local starting at the current instruction pointer. The
+    /// live range is closed when the declaring block is popped (or, for
+    /// function-level bindings, when the function is finished).
+    fn record_local(&mut self, name: &str, slot: usize) {
+        if name.starts_with("__tmp_") {
+            return; // compiler-internal temporaries are not user variables
+        }
+        self.local_names.push(LocalName {
+            slot: slot as u32,
+            start_ip: self.bc.len() as u32,
+            end_ip: u32::MAX,
+            name: name.to_string(),
+        });
+    }
+
+    /// Close the live range of the most recent open local in `slot`.
+    fn close_local(&mut self, slot: usize, end_ip: u32) {
+        if let Some(l) = self
+            .local_names
+            .iter_mut()
+            .rev()
+            .find(|l| l.slot as usize == slot && l.end_ip == u32::MAX)
+        {
+            l.end_ip = end_ip;
+        }
+    }
+
+    /// Close every still-open local at the end of the current function.
+    fn finalize_locals(&mut self) {
+        let end = self.bc.len() as u32;
+        for l in &mut self.local_names {
+            if l.end_ip == u32::MAX {
+                l.end_ip = end;
+            }
+        }
+    }
+
+    /// Snapshot the current function's debug information.
+    fn take_debug_info(&mut self) -> DebugInfo {
+        DebugInfo {
+            locals: std::mem::take(&mut self.local_names),
+            upvalues: std::mem::take(&mut self.upvalue_names),
         }
     }
 
@@ -689,6 +746,8 @@ impl<'a> CodeGen<'a> {
         self.exn_entries.clear();
         self.try_depth = 0;
         self.label_counter = 0;
+        self.local_names.clear();
+        self.upvalue_names.clear();
     }
 
     pub fn extend_module(&mut self, stmts: &[Stmt], mut scope: Scope, new_idx: &mut usize) -> Result<Scope, String> {
@@ -723,7 +782,8 @@ impl<'a> CodeGen<'a> {
             self.emit_implicit_return();
             
             self.resolve_patches()?;
-            
+            self.finalize_locals();
+
             let exn_table = ExceptionTable {
                 entries: std::mem::take(&mut self.exn_entries),
             };
@@ -732,11 +792,15 @@ impl<'a> CodeGen<'a> {
             let idx = self.mb.add_function(format!("<REPL>{}", self.mb.module.functions.len()).as_str(), 0);
             *new_idx = idx;
 
-            self.mb.finish_function_with_lines(
+            let code = std::mem::take(&mut self.bc.code);
+            let lines = std::mem::take(&mut self.bc.line_entries);
+            let debug_info = self.take_debug_info();
+            self.mb.finish_function_with_debug(
                 idx,
-                std::mem::take(&mut self.bc.code),
+                code,
                 exn_table,
-                std::mem::take(&mut self.bc.line_entries),
+                lines,
+                debug_info,
             );
         }
 
@@ -807,22 +871,37 @@ impl<'a> CodeGen<'a> {
         };
 
         self.reset_for_function();
+        self.upvalue_names = a.captures.clone();
+        self.mb.module.functions[idx].num_args = params.len() as u32;
 
         let mut fs = Scope::with_params(params);
         fs.captures = a.captures.clone();
+        for (slot, param) in params.iter().enumerate() {
+            self.local_names.push(LocalName {
+                slot: slot as u32,
+                start_ip: 0,
+                end_ip: u32::MAX,
+                name: param.clone(),
+            });
+        }
         self.gen_stmts(body, &mut fs)?;
         self.emit_implicit_return();
 
         self.resolve_patches()?;
+        self.finalize_locals();
 
         let exn_table = ExceptionTable {
             entries: std::mem::take(&mut self.exn_entries),
         };
-        self.mb.finish_function_with_lines(
+        let code = std::mem::take(&mut self.bc.code);
+        let lines = std::mem::take(&mut self.bc.line_entries);
+        let debug_info = self.take_debug_info();
+        self.mb.finish_function_with_debug(
             idx,
-            std::mem::take(&mut self.bc.code),
+            code,
             exn_table,
-            std::mem::take(&mut self.bc.line_entries),
+            lines,
+            debug_info,
         );
 
         // Restore scope path
@@ -892,12 +971,12 @@ impl<'a> CodeGen<'a> {
         match stmt {
             Stmt::Let { name, value, .. } => {
                 self.gen_expr(value, scope)?;
-                let slot = scope.declare(name, false)? as u32;
+                let slot = scope.declare(name, false, self)? as u32;
                 self.bc.store(slot);
             }
             Stmt::Const { name, value, .. } => {
                 self.gen_expr(value, scope)?;
-                let slot = scope.declare(name, true)? as u32;
+                let slot = scope.declare(name, true, self)? as u32;
                 self.bc.store(slot);
             }
             Stmt::Assign { name, value, .. } => {
@@ -993,11 +1072,11 @@ impl<'a> CodeGen<'a> {
                 } else {
                     let v2 = if let Some(v) = var2 { v } else { "_" };
 
-                    let obj_slot = scope.declare_temp()? as u32;
-                    let it_slot = scope.declare_temp()? as u32;
-                    let item_slot = scope.declare_temp()? as u32;
-                    let v1_slot = scope.declare(var, false)? as u32;
-                    let v2_slot = scope.declare(v2, false)? as u32;
+                    let obj_slot = scope.declare_temp(self)? as u32;
+                    let it_slot = scope.declare_temp(self)? as u32;
+                    let item_slot = scope.declare_temp(self)? as u32;
+                    let v1_slot = scope.declare(var, false, self)? as u32;
+                    let v2_slot = scope.declare(v2, false, self)? as u32;
 
                     self.gen_expr(iterable, scope)?;
                     self.bc.dup();
@@ -1125,7 +1204,7 @@ impl<'a> CodeGen<'a> {
                 body: _,
                 ..
             } => {
-                let slot = scope.declare(name, true)? as u32;
+                let slot = scope.declare(name, true, self)? as u32;
                 self.gen_closure(name, scope)?;
                 self.bc.store(slot);
             }
@@ -1135,7 +1214,7 @@ impl<'a> CodeGen<'a> {
                 body: _,
                 ..
             } => {
-                let slot = scope.declare(name, true)? as u32;
+                let slot = scope.declare(name, true, self)? as u32;
                 self.gen_closure(name, scope)?;
                 self.bc.store(slot);
             }
@@ -1148,7 +1227,7 @@ impl<'a> CodeGen<'a> {
                     self.bc.dup();
                     self.emit_const(Constant::String(name.clone()));
                     self.bc.get_attr();
-                    let slot = scope.declare(name, true)? as u32;
+                    let slot = scope.declare(name, true, self)? as u32;
                     self.bc.store(slot);
                 }
                 self.bc.pop(); // pop the ModuleRef
@@ -1157,7 +1236,7 @@ impl<'a> CodeGen<'a> {
                 // import "path" as alias → LOAD_MODULE, store ModuleRef as local.
                 let module_name_idx = self.mb.add_constant(Constant::String(path.clone())) as u32;
                 self.bc.load_module(module_name_idx);
-                let slot = scope.declare(&alias, true)? as u32;
+                let slot = scope.declare(&alias, true, self)? as u32;
                 self.bc.store(slot);
             }
             Stmt::Try {
@@ -1208,7 +1287,7 @@ impl<'a> CodeGen<'a> {
                         fin_label: finally_label.clone(),
                     });
                     if let Some(n) = var_name {
-                        let slot = scope.declare(n, false)? as u32;
+                        let slot = scope.declare(n, false, self)? as u32;
                         self.bc.store(slot);
                     } else {
                         self.bc.pop();
@@ -1299,7 +1378,7 @@ impl<'a> CodeGen<'a> {
         scope: &mut Scope,
     ) -> Result<(), String> {
         scope.push(BlockScopeType::Match);
-        let subject_slot = scope.declare_temp()? as u32;
+        let subject_slot = scope.declare_temp(self)? as u32;
         self.gen_expr(value, scope)?;
         self.bc.store(subject_slot);
 
@@ -1326,7 +1405,7 @@ impl<'a> CodeGen<'a> {
                 match pattern {
                     MatchPattern::Wildcard => {}
                     MatchPattern::Binding(name) => {
-                        let slot = scope.declare(name, false)? as u32;
+                        let slot = scope.declare(name, false, self)? as u32;
                         self.bc.load(subject_slot);
                         self.bc.store(slot);
                     }
@@ -1695,7 +1774,7 @@ impl<'a> CodeGen<'a> {
             } => {
                 scope.push(BlockScopeType::Block);
                 self.bc.new_array(0);
-                let result_slot = scope.declare_temp()? as u32;
+                let result_slot = scope.declare_temp(self)? as u32;
                 self.bc.store(result_slot);
 
                 let loop_label = self.new_label("lc_loop_");
@@ -1708,11 +1787,11 @@ impl<'a> CodeGen<'a> {
 
                 let v2 = if let Some(v) = var2 { v } else { "_" };
 
-                let obj_slot = scope.declare_temp()? as u32;
-                let it_slot = scope.declare_temp()? as u32;
-                let item_slot = scope.declare_temp()? as u32;
-                let v1_slot = scope.declare(var, false)? as u32;
-                let v2_slot = scope.declare(v2, false)? as u32;
+                let obj_slot = scope.declare_temp(self)? as u32;
+                let it_slot = scope.declare_temp(self)? as u32;
+                let item_slot = scope.declare_temp(self)? as u32;
+                let v1_slot = scope.declare(var, false, self)? as u32;
+                let v2_slot = scope.declare(v2, false, self)? as u32;
 
                 // Evaluate the iterable first so a loop variable shadowing an
                 // outer name can't leak into the iterable expression.
@@ -1777,7 +1856,7 @@ impl<'a> CodeGen<'a> {
                 scope.push(BlockScopeType::Block);
                 // Create empty object
                 self.bc.new_obj();
-                let result_slot = scope.declare_temp()? as u32;
+                let result_slot = scope.declare_temp(self)? as u32;
                 self.bc.store(result_slot);
 
                 let loop_label = self.new_label("oc_loop_");
@@ -1790,11 +1869,11 @@ impl<'a> CodeGen<'a> {
 
                 let v2 = if let Some(v) = var2 { v } else { "_" };
 
-                let obj_slot = scope.declare_temp()? as u32;
-                let it_slot = scope.declare_temp()? as u32;
-                let item_slot = scope.declare_temp()? as u32;
-                let v1_slot = scope.declare(var, false)? as u32;
-                let v2_slot = scope.declare(v2, false)? as u32;
+                let obj_slot = scope.declare_temp(self)? as u32;
+                let it_slot = scope.declare_temp(self)? as u32;
+                let item_slot = scope.declare_temp(self)? as u32;
+                let v1_slot = scope.declare(var, false, self)? as u32;
+                let v2_slot = scope.declare(v2, false, self)? as u32;
 
                 // Evaluate the iterable first so a loop variable shadowing an
                 // outer name can't leak into the iterable expression.

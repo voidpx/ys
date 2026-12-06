@@ -128,6 +128,29 @@ pub fn format_module(module: &Module) -> String {
                 let _ = writeln!(out, ";     offset 0x{:04x} -> line {}", le.offset, le.line);
             }
         }
+
+        // Debug info (named locals and upvalues)
+        if !func.debug_info.locals.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n;   debug locals ({} entries):",
+                func.debug_info.locals.len()
+            );
+            for l in &func.debug_info.locals {
+                let _ = writeln!(
+                    out,
+                    ";     slot {}: {}  [0x{:04x}..0x{:04x})",
+                    l.slot, l.name, l.start_ip, l.end_ip
+                );
+            }
+        }
+        if !func.debug_info.upvalues.is_empty() {
+            let _ = writeln!(
+                out,
+                ";   debug upvalues: {}",
+                func.debug_info.upvalues.join(", ")
+            );
+        }
     }
 
     out
@@ -138,19 +161,19 @@ pub fn format_module(module: &Module) -> String {
 // ============================================================================
 
 /// One decoded instruction, rendered on a single line.
-struct Insn {
+pub struct DecodedInsn {
     /// Byte offset of the opcode inside the function's instruction stream.
-    offset: usize,
+    pub offset: usize,
     /// Raw instruction bytes (opcode + operands).
-    raw: Vec<u8>,
+    pub raw: Vec<u8>,
     /// Mnemonic and textual operands, e.g. `const 3` or `jmp 0x0010`.
-    text: String,
+    pub text: String,
     /// Optional trailing comment (resolved operands, e.g. constant value).
-    comment: Option<String>,
+    pub comment: Option<String>,
 }
 
-impl Insn {
-    fn line(&self, bytes_col: usize) -> String {
+impl DecodedInsn {
+    pub fn line(&self, bytes_col: usize) -> String {
         // Raw byte column: e.g. "04 00 00 00 00"
         let bytes: Vec<String> = self.raw.iter().map(|b| format!("{b:02x}")).collect();
         let bytes_str = bytes.join(" ");
@@ -170,7 +193,7 @@ impl Insn {
 /// Decoding is forgiving: it never panics on malformed data. An unrecognised
 /// opcode byte is shown as a `.byte` pseudo-instruction and decoding continues;
 /// a truncated instruction ends that function's listing.
-fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
+pub fn decode_instructions(module: &Module, func: &Function) -> Vec<DecodedInsn> {
     let code = &func.instructions;
     let mut out = Vec::new();
     let mut ip = 0usize;
@@ -183,7 +206,7 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
         let opcode = match OpCode::try_from(op_byte) {
             Ok(op) => op,
             Err(_) => {
-                out.push(Insn {
+                out.push(DecodedInsn {
                     offset: start,
                     raw: vec![op_byte],
                     text: format!(".byte 0x{op_byte:02x}"),
@@ -385,15 +408,15 @@ fn decode_instructions(module: &Module, func: &Function) -> Vec<Insn> {
         } else {
             code[start..].to_vec()
         };
-        out.push(Insn { offset: start, raw, text, comment });
+        out.push(DecodedInsn { offset: start, raw, text, comment });
     }
 
     out
 }
 
 /// Push a marker line for a truncated instruction and stop decoding.
-fn finish_truncated(mut out: Vec<Insn>, start: usize, code: &[u8]) -> Vec<Insn> {
-    out.push(Insn {
+fn finish_truncated(mut out: Vec<DecodedInsn>, start: usize, code: &[u8]) -> Vec<DecodedInsn> {
+    out.push(DecodedInsn {
         offset: start,
         raw: code[start..].to_vec(),
         text: "<truncated instruction>".to_string(),
@@ -704,6 +727,16 @@ mod tests {
         assert!(text.contains("closure of 'helper'"), "resolved closure comment missing");
         assert!(text.contains("load 0"), "load mnemonic missing");
         assert!(text.contains("slot 0"), "load comment missing");
+    }
+
+    /// Compiled functions carry named-local debug info, shown by the listing.
+    #[test]
+    fn test_disassemble_debug_info() {
+        let m = crate::compiler::compile_to_module("d.ys", "fn f(a) { let b = a; return b }").unwrap();
+        let text = format_module(&m);
+        assert!(text.contains("debug locals"), "debug locals header missing");
+        assert!(text.contains("slot 0: a"), "parameter name missing");
+        assert!(text.contains(": b  ["), "local name missing");
     }
 
     /// Every opcode must decode to its expected mnemonic (lock-step with the
