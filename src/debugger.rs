@@ -50,7 +50,7 @@ impl CliDebugger {
                 next_bp_id += 1;
                 Breakpoint {
                     id,
-                    line,
+                    kind: BpKind::Line(line),
                     module: None,
                 }
             })
@@ -103,7 +103,11 @@ impl Debugger for CliDebugger {
         } else if let Some(id) = bp {
             Some(StopReason::Breakpoint(id))
         } else if st.step_should_stop(ctx.yr.id, &site, depth, line) {
-            Some(StopReason::Step)
+            Some(if st.mode == Mode::StepInstruction {
+                StopReason::Instruction
+            } else {
+                StopReason::Step
+            })
         } else {
             None
         };
@@ -138,6 +142,7 @@ impl Debugger for CliDebugger {
 enum Mode {
     Continue,
     StepInto,
+    StepInstruction,
     StepOver,
     StepOut,
 }
@@ -164,10 +169,22 @@ struct Anchor {
     site: Site,
 }
 
+/// What a breakpoint matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BpKind {
+    /// A source line, optionally at statement granularity.
+    Line(u32),
+    /// The first instruction of a named function.
+    FuncEntry(String),
+    /// An instruction offset, optionally within a named function.
+    Addr { func: Option<String>, ip: u32 },
+}
+
 #[derive(Debug, Clone)]
 struct Breakpoint {
     id: u32,
-    line: u32,
+    kind: BpKind,
+    /// Optional module/file filter (substring match on the module name).
     module: Option<String>,
 }
 
@@ -176,6 +193,7 @@ enum StopReason {
     Entry,
     Breakpoint(u32),
     Step,
+    Instruction,
 }
 
 #[derive(Debug)]
@@ -202,11 +220,20 @@ impl State {
             {
                 return None;
             }
-            let at_line_start = func
-                .line_table
-                .iter()
-                .any(|e| e.offset == ip as u32 && e.line == bp.line);
-            at_line_start.then_some(bp.id)
+            let hit = match &bp.kind {
+                BpKind::Line(line) => func
+                    .line_table
+                    .iter()
+                    .any(|e| e.offset == ip as u32 && e.line == *line),
+                BpKind::FuncEntry(name) => ip == 0 && func_matches(name, &func.name),
+                BpKind::Addr { func: name, ip: addr } => {
+                    *addr as usize == ip
+                        && name
+                            .as_ref()
+                            .is_none_or(|n| func_matches(n, &func.name))
+                }
+            };
+            hit.then_some(bp.id)
         })
     }
 
@@ -232,6 +259,9 @@ impl State {
         };
         match self.mode {
             Mode::Continue => false,
+            // Instruction stepping stops at the very next instruction of this
+            // routine; the anchor only scopes it to the resuming routine.
+            Mode::StepInstruction => true,
             Mode::StepInto => depth != anchor.depth || changed_line,
             Mode::StepOver => {
                 if depth < anchor.depth {
@@ -446,6 +476,14 @@ impl CliDebugger {
             StopReason::Step => {
                 println!("Stepped to {} line {}.", f.module.name, line.unwrap_or(0))
             }
+            StopReason::Instruction => {
+                println!(
+                    "Stepped instruction at {} ip 0x{:04x} (line {}).",
+                    f.module.name,
+                    f.ip,
+                    line.unwrap_or(0)
+                )
+            }
         }
         println!(
             "#0  {} at {}:{}  (ip 0x{:04x})",
@@ -465,13 +503,16 @@ impl CliDebugger {
 Commands:
   c, continue              resume execution
   s, step                  step into the next source line / callee
+  si, stepi                step one VM instruction
   n, next                  step over the next source line
   o, out                   run until the current function returns
-  b, break <line> [file]   add a line breakpoint (optionally scoped to a file)
+  b, break <spec>          breakpoint: <line> | <file:line> | <func> |
+                           <func:0xADDR> | <func+0xADDR> | 0xADDR
   d, delete [id]           delete breakpoint <id>, or all when omitted
   bl, breakpoints          list breakpoints
   bt, backtrace            print the call stack (0 = innermost)
-  f, frame <n>             select frame n for locals/print/list
+  st, stack                examine the operand stack
+  f, frame [n]             select frame n (0 = innermost); no n shows the stack
   l, list [n]              show n lines of source around the selected frame
   i, info <what>           what = locals | args | upvalues | stack | frame
   p, print[/f] [name]      print a local/upvalue; f = x d u o t c f s a
@@ -482,16 +523,18 @@ Commands:
         );
     }
 
-    fn render_backtrace(ctx: &DebugContext<'_>) {
+    /// Print the stack once, marking the selected frame with `>`.
+    fn render_backtrace_marked(ctx: &DebugContext<'_>, selected: usize) {
         let frames = &ctx.call_stack.frames;
         let n = frames.len();
         for (i, cf) in frames.iter().enumerate().rev() {
             let idx = n - 1 - i;
+            let marker = if idx == selected { ">" } else { " " };
             match &cf.frame {
                 Frame::YsCallFrame(f) => {
                     let line = f.func.line_at(f.ip);
                     println!(
-                        "#{idx}  {} at {}:{}  (ip 0x{:04x})",
+                        "{marker}#{idx}  {} at {}:{}  (ip 0x{:04x})",
                         func_label(f),
                         f.module.name,
                         line.map(|l| l.to_string()).unwrap_or_else(|| "?".into()),
@@ -499,7 +542,7 @@ Commands:
                     );
                 }
                 Frame::NativeMethodFrame(f) => {
-                    println!("#{idx}  [native] {}", f.func_name);
+                    println!("{marker}#{idx}  [native] {}", f.func_name);
                 }
             }
         }
@@ -516,28 +559,60 @@ Commands:
         }
     }
 
+    /// `frame`/`f [n]`: with no argument, show the current frame plus the
+    /// stack; with a number, select that frame (0 = innermost, as in `bt`).
+    fn command_frame(st: &mut State, ctx: &DebugContext<'_>, rest: &str) {
+        if rest.trim().is_empty() {
+            // Show the stack exactly once; the selected frame is marked with
+            // `>`. Printing `render_frame` first would repeat that frame.
+            Self::render_backtrace_marked(ctx, st.selected_frame);
+            return;
+        }
+        let total = ctx.call_stack.frames.len();
+        match parse_frame_index(rest) {
+            Some(n) if n < total => {
+                st.selected_frame = n;
+                Self::render_frame(st, ctx);
+            }
+            Some(_) => println!(
+                "No frame {}; valid frames are 0..={}.",
+                rest.trim(),
+                total.saturating_sub(1)
+            ),
+            None => println!(
+                "Invalid frame '{}'; valid frames are 0..={}.",
+                rest.trim(),
+                total.saturating_sub(1)
+            ),
+        }
+    }
+
     fn render_frame(st: &State, ctx: &DebugContext<'_>) {
+        let total = ctx.call_stack.frames.len();
         let Some(vi) = st.selected(ctx) else {
             println!("No frame selected.");
             return;
         };
         let cf = &ctx.call_stack.frames[vi];
+        let range = format!("0..={}", total.saturating_sub(1));
         match &cf.frame {
             Frame::YsCallFrame(f) => {
                 let line = f.func.line_at(f.ip);
                 println!(
-                    "frame {} of {}: {} at {}:{} (ip 0x{:04x})",
+                    "#{}  {} at {}:{}  (ip 0x{:04x})   [frame {} of {}]",
                     st.selected_frame,
-                    ctx.call_stack.frames.len() - 1,
                     func_label(f),
                     f.module.name,
                     line.map(|l| l.to_string()).unwrap_or_else(|| "?".into()),
-                    f.ip
+                    f.ip,
+                    st.selected_frame,
+                    range,
                 );
             }
-            Frame::NativeMethodFrame(f) => {
-                println!("frame {}: [native] {}", st.selected_frame, f.func_name)
-            }
+            Frame::NativeMethodFrame(f) => println!(
+                "#{}  [native] {}   [frame {} of {}]",
+                st.selected_frame, f.func_name, st.selected_frame, range
+            ),
         }
     }
 
@@ -686,45 +761,31 @@ Commands:
     }
 
     fn add_breakpoint(st: &mut State, ctx: &DebugContext<'_>, rest: &str) {
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let Some(line) = parts.next().filter(|s| !s.is_empty()) else {
-            println!("usage: break <line> [file]");
-            return;
+        let spec = match parse_break_spec(rest) {
+            Ok(spec) => spec,
+            Err(msg) => {
+                println!("{msg}");
+                return;
+            }
         };
-        let Ok(line) = line.parse::<u32>() else {
-            println!("Invalid line number '{line}'.");
-            return;
+        let (kind, module) = match spec {
+            BreakSpec::Line { line, module } => (BpKind::Line(line), module),
+            BreakSpec::Func { name } => (BpKind::FuncEntry(name), None),
+            BreakSpec::Addr { func, ip } => {
+                // With no function given, scope the address to the frame the
+                // debugger is currently stopped in.
+                let func = func.or_else(|| current_func(ctx).map(|f| f.function_name.clone()));
+                (BpKind::Addr { func, ip }, None)
+            }
         };
-        let module = parts
-            .next()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let exists = {
-            let list = ctx.vm.modules.read().unwrap();
-            list.modules.iter().any(|lm| {
-                module
-                    .as_ref()
-                    .is_none_or(|f| lm.module.name.contains(f.as_str()))
-                    && lm
-                        .module
-                        .functions
-                        .iter()
-                        .any(|f| f.line_table.iter().any(|e| e.line == line))
-            })
-        };
-        if !exists {
-            println!(
-                "warning: no instruction mapped to line {line}{}; breakpoint may never hit.",
-                module
-                    .as_ref()
-                    .map(|m| format!(" in {m}"))
-                    .unwrap_or_default()
-            );
-        }
+        let warning = validate_breakpoint(ctx, &kind, module.as_deref());
         let id = st.next_bp_id;
         st.next_bp_id += 1;
-        st.breakpoints.push(Breakpoint { id, line, module });
-        println!("Breakpoint {id} at line {line}.");
+        println!("Breakpoint {id} {}.", describe_bp(&kind, module.as_deref()));
+        st.breakpoints.push(Breakpoint { id, kind, module });
+        if let Some(w) = warning {
+            println!("warning: {w}; breakpoint may never hit.");
+        }
     }
 
     fn delete_breakpoint(st: &mut State, rest: &str) {
@@ -753,10 +814,7 @@ Commands:
             return;
         }
         for b in &st.breakpoints {
-            match &b.module {
-                Some(m) => println!("  {}  line {}  {}", b.id, b.line, m),
-                None => println!("  {}  line {}", b.id, b.line),
-            }
+            println!("  {}  {}", b.id, describe_bp(&b.kind, b.module.as_deref()));
         }
     }
 
@@ -812,6 +870,162 @@ enum LocalsKind {
     Locals,
     Args,
     Upvalues,
+}
+
+/// Match a user-supplied function name against a compiled function's name.
+/// Accepts the exact name or the short name of a nested (`a$b`) function.
+fn func_matches(name: &str, actual: &str) -> bool {
+    name == actual || actual.rsplit('$').next() == Some(name)
+}
+
+/// Parse a `0x`-prefixed instruction address.
+fn parse_addr(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    u32::from_str_radix(&hex.replace('_', ""), 16).ok()
+}
+
+/// A parsed `break` argument.
+enum BreakSpec {
+    Line { line: u32, module: Option<String> },
+    Func { name: String },
+    Addr { func: Option<String>, ip: u32 },
+}
+
+/// Parse the many accepted `break` forms:
+///
+/// * `42`                     - line 42 in any module
+/// * `prog.ys:42`             - line 42 in the module matching `prog.ys`
+/// * `42 prog.ys`             - legacy `break <line> <file>` form
+/// * `fibonacci`              - entry of function `fibonacci`
+/// * `0x2a`, `*0x2a`          - instruction offset in the current function
+/// * `fibonacci:0x2a`, `fibonacci+0x2a` - offset within a named function
+fn parse_break_spec(rest: &str) -> Result<BreakSpec, String> {
+    let t = rest.trim();
+    let usage = "usage: break <line | file:line | func | func:0xADDR | 0xADDR>";
+    if t.is_empty() {
+        return Err(usage.to_string());
+    }
+
+    // Legacy two-token form: `<line> <file>`.
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.len() == 2
+        && let Ok(line) = words[0].parse::<u32>()
+    {
+        return Ok(BreakSpec::Line {
+            line,
+            module: Some(words[1].to_string()),
+        });
+    }
+
+    // `*0xADDR` — absolute instruction offset (gdb style).
+    if let Some(addr) = t.strip_prefix('*') {
+        return parse_addr(addr)
+            .map(|ip| BreakSpec::Addr { func: None, ip })
+            .ok_or_else(|| format!("invalid address '{addr}'"));
+    }
+
+    // `file:line` or `func:0xADDR`.
+    if let Some((left, right)) = t.rsplit_once(':') {
+        let (left, right) = (left.trim(), right.trim());
+        if left.is_empty() || right.is_empty() {
+            return Err(usage.to_string());
+        }
+        if let Some(ip) = parse_addr(right) {
+            return Ok(BreakSpec::Addr {
+                func: Some(left.to_string()),
+                ip,
+            });
+        }
+        if let Ok(line) = right.parse::<u32>() {
+            return Ok(BreakSpec::Line {
+                line,
+                module: Some(left.to_string()),
+            });
+        }
+        return Err(format!("invalid breakpoint '{t}'"));
+    }
+
+    // `func+0xADDR`.
+    if let Some((left, right)) = t.rsplit_once('+')
+        && let Some(ip) = parse_addr(right)
+    {
+        return Ok(BreakSpec::Addr {
+            func: Some(left.trim().to_string()),
+            ip,
+        });
+    }
+
+    // Bare `0xADDR`.
+    if let Some(ip) = parse_addr(t) {
+        return Ok(BreakSpec::Addr { func: None, ip });
+    }
+
+    // Bare line number.
+    if let Ok(line) = t.parse::<u32>() {
+        return Ok(BreakSpec::Line { line, module: None });
+    }
+
+    // Otherwise treat it as a function name.
+    if t.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '/' | '-' | '@'))
+    {
+        return Ok(BreakSpec::Func {
+            name: t.to_string(),
+        });
+    }
+    Err(format!("invalid breakpoint '{t}'"))
+}
+
+/// Human-readable description used when adding and listing breakpoints.
+fn describe_bp(kind: &BpKind, module: Option<&str>) -> String {
+    let base = match kind {
+        BpKind::Line(line) => format!("at line {line}"),
+        BpKind::FuncEntry(name) => format!("at function {name}() entry"),
+        BpKind::Addr { func: Some(name), ip } => format!("at {name}+0x{ip:x}"),
+        BpKind::Addr { func: None, ip } => format!("at ip 0x{ip:x}"),
+    };
+    match module {
+        Some(m) => format!("{base} in {m}"),
+        None => base,
+    }
+}
+
+/// Warn when a breakpoint cannot match any loaded instruction.
+fn validate_breakpoint(ctx: &DebugContext<'_>, kind: &BpKind, module: Option<&str>) -> Option<String> {
+    let list = ctx.vm.modules.read().unwrap();
+    let funcs = || {
+        list.modules
+            .iter()
+            .filter(|lm| module.is_none_or(|m| lm.module.name.contains(m)))
+            .flat_map(|lm| lm.module.functions.iter())
+    };
+    match kind {
+        BpKind::Line(line) => {
+            let found = funcs().any(|f| f.line_table.iter().any(|e| e.line == *line));
+            (!found).then(|| format!("no instruction mapped to line {line}"))
+        }
+        BpKind::FuncEntry(name) => {
+            let found = funcs().any(|f| func_matches(name, &f.name));
+            (!found).then(|| format!("no function named '{name}'"))
+        }
+        BpKind::Addr { func, ip } => {
+            let found = funcs().any(|f| {
+                func.as_ref().is_none_or(|n| func_matches(n, &f.name))
+                    && (*ip as usize) < f.instructions.len()
+            });
+            (!found).then(|| match func {
+                Some(name) => format!("no instruction at {name}+0x{ip:x}"),
+                None => format!("no instruction at ip 0x{ip:x}"),
+            })
+        }
+    }
+}
+
+/// Parse a frame index from user input, accepting `2`, `#2`, or ` 2 extra`.
+fn parse_frame_index(s: &str) -> Option<usize> {
+    let token = s.split_whitespace().next()?;
+    token.strip_prefix('#').unwrap_or(token).parse::<usize>().ok()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1015,25 +1229,21 @@ impl CliDebugger {
                 Outcome::Stay
             }
             "c" | "cont" | "continue" | "r" | "run" => Outcome::Resume(Mode::Continue),
-            "s" | "step" | "si" => Outcome::Resume(Mode::StepInto),
+            "s" | "step" => Outcome::Resume(Mode::StepInto),
+            "si" | "stepi" | "step-instr" => Outcome::Resume(Mode::StepInstruction),
             "n" | "next" | "so" => Outcome::Resume(Mode::StepOver),
             "o" | "out" | "finish" => Outcome::Resume(Mode::StepOut),
             "q" | "quit" | "exit" => Outcome::Quit,
             "bt" | "where" | "backtrace" => {
-                Self::render_backtrace(ctx);
+                Self::render_backtrace_marked(ctx, st.selected_frame);
+                Outcome::Stay
+            }
+            "st" | "stack" => {
+                Self::render_stack(ctx);
                 Outcome::Stay
             }
             "f" | "frame" => {
-                match rest.parse::<usize>() {
-                    Ok(n) if n < ctx.call_stack.frames.len() => {
-                        st.selected_frame = n;
-                        Self::render_frame(st, ctx);
-                    }
-                    _ => println!(
-                        "Invalid frame; valid frames are 0..={}.",
-                        ctx.call_stack.frames.len().saturating_sub(1)
-                    ),
-                }
+                Self::command_frame(st, ctx, rest);
                 Outcome::Stay
             }
             "l" | "list" => {
@@ -1168,7 +1378,7 @@ mod tests {
             anchor: None,
             breakpoints: vec![Breakpoint {
                 id: 1,
-                line: 2,
+                kind: BpKind::Line(2),
                 module: None,
             }],
             next_bp_id: 2,
@@ -1219,6 +1429,95 @@ mod tests {
             format_value(Value::string("hi".to_string()), PrintFormat::String),
             "hi"
         );
+    }
+
+    #[test]
+    fn break_spec_forms() {
+        assert!(matches!(
+            parse_break_spec("42"),
+            Ok(BreakSpec::Line { line: 42, module: None })
+        ));
+        match parse_break_spec("prog.ys:12") {
+            Ok(BreakSpec::Line { line: 12, module: Some(m) }) => assert_eq!(m, "prog.ys"),
+            other => panic!("unexpected: {:?}", other.is_ok()),
+        }
+        match parse_break_spec("42 prog.ys") {
+            Ok(BreakSpec::Line { line: 42, module: Some(m) }) => assert_eq!(m, "prog.ys"),
+            _ => panic!("legacy form failed"),
+        }
+        match parse_break_spec("fibonacci") {
+            Ok(BreakSpec::Func { name }) => assert_eq!(name, "fibonacci"),
+            _ => panic!("func form failed"),
+        }
+        match parse_break_spec("0x2a") {
+            Ok(BreakSpec::Addr { func: None, ip: 0x2a }) => {}
+            _ => panic!("bare addr failed"),
+        }
+        match parse_break_spec("*0x10") {
+            Ok(BreakSpec::Addr { func: None, ip: 0x10 }) => {}
+            _ => panic!("star addr failed"),
+        }
+        match parse_break_spec("fibonacci:0x2a") {
+            Ok(BreakSpec::Addr { func: Some(f), ip: 0x2a }) => assert_eq!(f, "fibonacci"),
+            _ => panic!("func:addr failed"),
+        }
+        match parse_break_spec("fibonacci+0x10") {
+            Ok(BreakSpec::Addr { func: Some(f), ip: 0x10 }) => assert_eq!(f, "fibonacci"),
+            _ => panic!("func+addr failed"),
+        }
+        assert!(parse_break_spec("").is_err());
+        assert!(parse_break_spec("a b c").is_err());
+    }
+
+    #[test]
+    fn breakpoint_matching_kinds() {
+        let f = func(); // name "f", RET at ip 0.., line table 0->1, 2->2, 4->3
+        let mut st = State {
+            mode: Mode::Continue,
+            last_resume: Mode::StepInto,
+            last_was_resume: true,
+            anchor: None,
+            breakpoints: vec![
+                Breakpoint { id: 1, kind: BpKind::FuncEntry("f".into()), module: None },
+                Breakpoint { id: 2, kind: BpKind::Addr { func: None, ip: 2 }, module: None },
+                Breakpoint {
+                    id: 3,
+                    kind: BpKind::Addr { func: Some("f".into()), ip: 4 },
+                    module: None,
+                },
+            ],
+            next_bp_id: 4,
+            stop_on_entry: true,
+            started: true,
+            selected_frame: 0,
+            source_cache: HashMap::new(),
+            entry_path: None,
+        };
+        // Function entry matches at ip 0 only.
+        assert_eq!(st.breakpoint_at("m", &f, 0), Some(1));
+        assert_eq!(st.breakpoint_at("m", &f, 1), None);
+        // Address breakpoint matches its ip regardless of function.
+        assert_eq!(st.breakpoint_at("m", &f, 2), Some(2));
+        // Named address matches only in that function.
+        assert_eq!(st.breakpoint_at("m", &f, 4), Some(3));
+        // A different function name doesn't match the named address.
+        let mut g = func();
+        g.name = "g".into();
+        assert_eq!(st.breakpoint_at("m", &g, 4), None);
+        // Module filter excludes everything.
+        st.breakpoints[0].module = Some("other".into());
+        assert_eq!(st.breakpoint_at("m", &f, 0), None);
+    }
+
+    #[test]
+    fn frame_index_parsing() {
+        assert_eq!(parse_frame_index("1"), Some(1));
+        assert_eq!(parse_frame_index("#2"), Some(2));
+        assert_eq!(parse_frame_index("  3 "), Some(3));
+        assert_eq!(parse_frame_index("2 extra"), Some(2));
+        assert_eq!(parse_frame_index("abc"), None);
+        assert_eq!(parse_frame_index(""), None);
+        assert_eq!(parse_frame_index("-1"), None);
     }
 
     #[test]

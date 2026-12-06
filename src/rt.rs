@@ -604,6 +604,12 @@ impl Value {
         self.is(VT_BOOL)
     }
 
+    /// A non-heap type that still owns a heap `this`/closure (bound method).
+    #[inline]
+    fn is_method_call(&self) -> bool {
+        matches!(self.get_type(), VT_YMCALL | VT_CMCALL | VT_NMCALL)
+    }
+
     pub fn get(&self) -> Value {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
@@ -613,23 +619,13 @@ impl Value {
                 // we must hold the ref, otherwise would be bug
                 m.get(&self.obj).unwrap().get();
             });
-        } else {
-            // handle heap objects wrapped in non-heap objects
-            let callable = self.get_callable();
-            if callable.is_ok() {
-                let c = callable.unwrap();
-                match c {
-                    // boound method object owns this and the method
-                    Callable::ObjectMeth(m) => {
-                        m.this.get();
-                        match m.method {
-                            MethodCallable::Closure(c) => {
-                                c.get();
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
+        } else if self.is_method_call() {
+            // Bound-method objects own `this` (and possibly a closure) even
+            // though their type tag is not a heap type.
+            if let Ok(Callable::ObjectMeth(m)) = self.get_callable() {
+                m.this.get();
+                if let MethodCallable::Closure(c) = m.method {
+                    c.get();
                 }
             }
         }
@@ -662,24 +658,16 @@ impl Value {
             let yr = cur_vm().ys_routines.do_read(|m| m.get(&self.obj).cloned());
             // may drop it, do it outside the lock
             yr.unwrap().put()
-        } else {
-            // handle heap objects wrapped in non-heap objects
-            let callable = self.get_callable();
-            if callable.is_ok() {
-                let c = callable.unwrap();
-                match c {
-                    Callable::ObjectMeth(m) => {
-                        m.this.put();
-                        match m.method {
-                            MethodCallable::Closure(c) => {
-                                c.put();
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
+        } else if self.is_method_call() {
+            // Bound-method objects own `this` (and possibly a closure).
+            if let Ok(Callable::ObjectMeth(m)) = self.get_callable() {
+                m.this.put();
+                if let MethodCallable::Closure(c) = m.method {
+                    c.put();
                 }
             }
+            0
+        } else {
             0
         }
     }
@@ -3286,5 +3274,22 @@ mod tests {
         // YsObjectType::<i64>::alloc_object(1i64, Box::leak(tp));
 
         // i.methods.get(k)
+    }
+
+    /// Scalar get/put used to call `get_callable()`, whose error path built a
+    /// full stack trace. They must work without a current routine/VM.
+    #[test]
+    fn scalar_get_put_do_not_require_a_vm() {
+        for v in [
+            Value::null(),
+            Value::int(42),
+            Value::float(1.5),
+            Value::bool(true),
+            Value::char('x'),
+            Value::string("hi".to_string()),
+        ] {
+            assert_eq!(v.get(), v);
+            assert_eq!(v.put(), 0);
+        }
     }
 }

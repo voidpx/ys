@@ -1,4 +1,5 @@
 mod assembler;
+mod bench;
 mod builtin;
 mod codegen;
 mod compiler;
@@ -103,6 +104,31 @@ enum Command {
     Disasm {
         /// Path to the bytecode file (.ybc).
         file: PathBuf,
+    },
+
+    /// Run built-in performance workloads and report timings.
+    Bench {
+        /// Measured iterations per workload.
+        #[arg(short, long, default_value_t = 3)]
+        iterations: u32,
+        /// Unmeasured warmup iterations per workload.
+        #[arg(long, default_value_t = 1)]
+        warmup: u32,
+        /// Only run workloads whose name contains this string.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Emit one JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// List workloads and exit.
+        #[arg(long)]
+        list: bool,
+        /// Fail when a workload's mean run time exceeds this many milliseconds.
+        #[arg(long)]
+        max_ms: Option<f64>,
+        /// Fail when the compile-stress mean exceeds this many milliseconds.
+        #[arg(long)]
+        max_compile_ms: Option<f64>,
     },
 
     /// Run a source or bytecode file under the interactive debugger.
@@ -283,6 +309,28 @@ fn main() {
         }
         Some(Command::RunYs { file }) => {
             run_ys_file(&file.to_string_lossy(), debug);
+        }
+        Some(Command::Bench {
+            iterations,
+            warmup,
+            filter,
+            json,
+            list,
+            max_ms,
+            max_compile_ms,
+        }) => {
+            if let Err(e) = bench::run(
+                *iterations,
+                *warmup,
+                filter.as_deref(),
+                *json,
+                *list,
+                *max_ms,
+                *max_compile_ms,
+            ) {
+                eprintln!("Benchmark error: {e}");
+                process::exit(1);
+            }
         }
         Some(Command::Debug {
             file,

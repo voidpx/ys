@@ -363,6 +363,9 @@ pub struct YsVMConfig {
     pub gc_threshold: u32,
     pub interactive: Option<&'static dyn InteractiveModule>,
     pub debugger: Option<&'static dyn Debugger>,
+    /// Start the background event-poller thread. Benchmarks disable it so a
+    /// fresh VM per iteration does not leak a polling thread.
+    pub event_poller: bool,
 }
 
 impl YsVMConfig {
@@ -374,6 +377,7 @@ impl YsVMConfig {
             gc_threshold: 100,
             interactive: None,
             debugger: None,
+            event_poller: true,
         }
     }
 }
@@ -758,9 +762,11 @@ impl YsVM {
             let mut l = self.workers.write().unwrap();
             l.insert(t.id(), t);
         }
-        start_event_poller(|f| {
-            self.new_thread(f, false);
-        });
+        if self.config.event_poller {
+            start_event_poller(|f| {
+                self.new_thread(f, false);
+            });
+        }
         self.register_std();
 
         native::register_native_modules(|m| {
