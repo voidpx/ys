@@ -1,14 +1,19 @@
 //! End-to-end test for `ys dap`: spawn the adapter and speak DAP over stdio.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
 
 use serde_json::{Value, json};
+
+/// How long a response may take before the adapter is considered hung.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Client {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Value>,
     seq: i64,
 }
 
@@ -22,11 +27,24 @@ impl Client {
             .spawn()
             .expect("spawn ys dap");
         let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        // Read frames on their own thread so a missing response fails the test
+        // instead of blocking it forever.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            loop {
+                let Some(msg) = read_frame(&mut stdout) else {
+                    return;
+                };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             child,
             stdin,
-            stdout,
+            rx,
             seq: 1,
         }
     }
@@ -41,31 +59,30 @@ impl Client {
     }
 
     fn recv(&mut self) -> Value {
-        let mut len = 0usize;
-        loop {
-            let mut line = String::new();
-            let n = self.stdout.read_line(&mut line).unwrap();
-            assert!(n > 0, "adapter closed the connection");
-            let t = line.trim_end_matches(['\r', '\n']);
-            if t.is_empty() {
-                break;
-            }
-            if let Some(v) = t.strip_prefix("Content-Length:") {
-                len = v.trim().parse().unwrap();
-            }
+        match self.rx.recv_timeout(RESPONSE_TIMEOUT) {
+            Ok(msg) => msg,
+            Err(RecvTimeoutError::Timeout) => panic!("timed out waiting for the adapter"),
+            Err(RecvTimeoutError::Disconnected) => panic!("adapter closed the connection"),
         }
-        let mut buf = vec![0u8; len];
-        self.stdout.read_exact(&mut buf).unwrap();
-        serde_json::from_slice(&buf).unwrap()
     }
 
     /// Send a request and wait for its response, buffering any events seen.
     fn request(&mut self, msg: Value) -> (Value, Vec<Value>) {
+        self.request_within(msg, RESPONSE_TIMEOUT)
+    }
+
+    fn request_within(&mut self, msg: Value, timeout: Duration) -> (Value, Vec<Value>) {
         let request_seq = self.seq;
         self.send(msg);
         let mut events = Vec::new();
         loop {
-            let m = self.recv();
+            let m = match self.rx.recv_timeout(timeout) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("no response to request {request_seq} within {timeout:?}")
+                }
+                Err(RecvTimeoutError::Disconnected) => panic!("adapter closed the connection"),
+            };
             if m["type"] == "response" && m["request_seq"] == json!(request_seq) {
                 return (m, events);
             }
@@ -84,6 +101,26 @@ impl Client {
             others.push(m);
         }
     }
+}
+
+fn read_frame(stdout: &mut BufReader<std::process::ChildStdout>) -> Option<Value> {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t.is_empty() {
+            break;
+        }
+        if let Some(v) = t.strip_prefix("Content-Length:") {
+            len = v.trim().parse().ok();
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    stdout.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
 }
 
 fn temp_program() -> std::path::PathBuf {
@@ -358,4 +395,170 @@ fn dap_unverified_breakpoint_past_end_of_source() {
     c.request(json!({"type":"request","command":"disconnect","arguments":{}}));
     let _ = c.child.wait();
     let _ = std::fs::remove_dir_all(program.parent().unwrap());
+}
+
+/// A blank Debug Console is ambiguous, so the adapter announces itself: this
+/// event is what tells the user (and us) that the session is attached.
+#[test]
+fn dap_announces_attachment() {
+    let program = temp_program();
+    let program_str = program.to_string_lossy().into_owned();
+    let cwd = program.parent().unwrap().to_string_lossy().into_owned();
+    let mut c = Client::start();
+    c.request(json!({"type":"request","command":"initialize","arguments":{}}));
+    c.request(json!({
+        "type":"request","command":"launch",
+        "arguments":{"program": program_str, "cwd": cwd}
+    }));
+    c.request(json!({"type":"request","command":"configurationDone","arguments":{}}));
+
+    let mut banner = String::new();
+    loop {
+        let m = c.recv();
+        if m["type"] == "event" && m["event"] == "output" && m["body"]["category"] == "console" {
+            banner.push_str(m["body"]["output"].as_str().unwrap_or(""));
+        }
+        if m["type"] == "event" && m["event"] == "terminated" {
+            break;
+        }
+    }
+    assert!(banner.contains("YS debugger attached"), "{banner:?}");
+    assert!(banner.contains("prog.ys"), "{banner:?}");
+
+    c.request(json!({"type":"request","command":"disconnect","arguments":{}}));
+    let _ = c.child.wait();
+    let _ = std::fs::remove_dir_all(program.parent().unwrap());
+}
+
+#[test]
+fn dap_answers_threads_before_launch() {
+    let mut c = Client::start();
+    c.request(json!({"type":"request","command":"initialize","arguments":{}}));
+    c.wait_event("initialized");
+
+    // Editors refresh the threads view as soon as `initialized` arrives, i.e.
+    // before `launch`; the request must not fail.
+    let (threads, _) = c.request(json!({"type":"request","command":"threads","arguments":{}}));
+    assert_eq!(threads["success"], true, "{threads}");
+    assert_eq!(threads["body"]["threads"][0]["id"], 1, "{threads}");
+
+    c.request(json!({"type":"request","command":"disconnect","arguments":{}}));
+    let _ = c.child.wait();
+}
+
+#[test]
+fn dap_reports_runtime_errors_to_the_client() {
+    let dir = std::env::temp_dir().join(format!("ys_dap_err_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("err.ys");
+    std::fs::write(&program, "println(\"hello\")\nthrow \"boom\"\n").unwrap();
+    let program_str = program.to_string_lossy().into_owned();
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let mut c = Client::start();
+    c.request(json!({"type":"request","command":"initialize","arguments":{}}));
+    c.request(json!({
+        "type":"request","command":"launch",
+        "arguments":{"program": program_str, "cwd": cwd}
+    }));
+    c.request(json!({"type":"request","command":"configurationDone","arguments":{}}));
+
+    let mut stderr_output = String::new();
+    loop {
+        let m = c.recv();
+        if m["type"] == "event" && m["event"] == "output" && m["body"]["category"] == "stderr" {
+            stderr_output.push_str(m["body"]["output"].as_str().unwrap_or(""));
+        }
+        if m["type"] == "event" && m["event"] == "terminated" {
+            break;
+        }
+    }
+    assert!(
+        stderr_output.contains("boom"),
+        "runtime error was not forwarded to the client: {stderr_output:?}"
+    );
+
+    c.request(json!({"type":"request","command":"disconnect","arguments":{}}));
+    let _ = c.child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dap_serves_requests_while_the_program_runs() {
+    let dir = std::env::temp_dir().join(format!("ys_dap_run_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("spin.ys");
+    std::fs::write(&program, "let n = 0\nfor {\n\tn = n + 1\n}\n").unwrap();
+    let program_str = program.to_string_lossy().into_owned();
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let mut c = Client::start();
+    c.request(json!({"type":"request","command":"initialize","arguments":{}}));
+    c.request(json!({
+        "type":"request","command":"launch",
+        "arguments":{"program": program_str, "cwd": cwd}
+    }));
+    c.request(json!({"type":"request","command":"configurationDone","arguments":{}}));
+
+    // The program loops forever; these requests must still be answered.
+    let (threads, _) = c.request_within(
+        json!({"type":"request","command":"threads","arguments":{}}),
+        Duration::from_secs(5),
+    );
+    assert_eq!(threads["success"], true, "{threads}");
+
+    let (pause, _) = c.request_within(
+        json!({"type":"request","command":"pause","arguments":{"threadId":1}}),
+        Duration::from_secs(5),
+    );
+    assert_eq!(pause["success"], true, "{pause}");
+    let (stopped, _) = c.wait_event("stopped");
+    assert_eq!(stopped["body"]["reason"], "pause", "{stopped}");
+
+    // Resuming and terminating also work while the loop keeps spinning.
+    c.request(json!({"type":"request","command":"continue","arguments":{"threadId":1}}));
+    let (dis, _) = c.request_within(
+        json!({"type":"request","command":"disconnect","arguments":{}}),
+        Duration::from_secs(5),
+    );
+    assert_eq!(dis["success"], true, "{dis}");
+    let _ = c.child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dap_routes_vm_dumps_to_the_client() {
+    let dir = std::env::temp_dir().join(format!("ys_dap_dump_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("dump.ys");
+    std::fs::write(&program, "let a = 1\nprintHeapDump()\nprintVmDump()\n").unwrap();
+    let program_str = program.to_string_lossy().into_owned();
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let mut c = Client::start();
+    c.request(json!({"type":"request","command":"initialize","arguments":{}}));
+    c.request(json!({
+        "type":"request","command":"launch",
+        "arguments":{"program": program_str, "cwd": cwd}
+    }));
+    c.request(json!({"type":"request","command":"configurationDone","arguments":{}}));
+
+    // The dumps used to be written straight to stdout, i.e. the protocol
+    // channel; now they must arrive as output events and keep the stream valid.
+    let mut output = String::new();
+    loop {
+        let m = c.recv();
+        if m["type"] == "event" && m["event"] == "output" {
+            output.push_str(m["body"]["output"].as_str().unwrap_or(""));
+        }
+        if m["type"] == "event" && m["event"] == "terminated" {
+            break;
+        }
+    }
+    assert!(output.contains("Number of heap objects"), "{output:?}");
+    assert!(output.contains("VM STATE"), "{output:?}");
+
+    c.request(json!({"type":"request","command":"disconnect","arguments":{}}));
+    let _ = c.child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
 }

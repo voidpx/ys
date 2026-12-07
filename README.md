@@ -159,9 +159,12 @@ with no name prints all in-scope locals in hex.
 `ys dap` implements a Debug Adapter Protocol server over stdin/stdout, driven by
 the same instruction hook. It supports launch, breakpoints, continue, next /
 step in / step out, call stacks, locals/upvalues and evaluate, and forwards
-`print`/`println` output to the client as `output` events. A VS Code extension
-that bundles this adapter lives in the sibling `ys-lsp/editors/vscode`
-project.
+`print`/`println` output to the client as `output` events. Interpreter errors
+are forwarded as `stderr` output events, so they appear in the editor's debug
+console instead of the adapter's (invisible) stderr. Requests such as `pause`,
+`setBreakpoints` and `disconnect` are answered while the program is running, not
+only when it stops. A VS Code extension that bundles this adapter lives in the
+sibling `ys-lsp/editors/vscode` project.
 
 Under the hood, `YsVM` calls a `Debugger` hook before every YS instruction
 (`DebugContext` exposes the routine, call stack, and operand stack). Functions

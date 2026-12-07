@@ -77,6 +77,11 @@ pub trait Debugger: Send + Sync + std::fmt::Debug {
 /// events (stdout is reserved for the protocol channel).
 pub trait OutputSink: Send + Sync + std::fmt::Debug {
     fn write(&self, text: &str, newline: bool);
+
+    /// Report an interpreter error (a runtime failure) to the user.
+    fn write_stderr(&self, text: &str) {
+        eprint!("{text}");
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -796,12 +801,16 @@ impl YsVM {
     }
 
     fn handle_mod_err(self: &Arc<Self>, e: YsError) {
-        eprintln!(
+        let msg = format!(
             "{}: {}. trace:\n{}",
             e.kind,
             e.message.as_deref().unwrap_or(""),
             e.stack_trace.format()
         );
+        match self.config.output_sink {
+            Some(sink) => sink.write_stderr(&format!("{msg}\n")),
+            None => eprintln!("{msg}"),
+        }
     }
 
     /// Find & load the module from mod_path and run

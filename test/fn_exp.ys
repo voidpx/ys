@@ -3,7 +3,7 @@ let a = (fn(a) {
 	print(x)
 
 
-	let lambda = () => 4;
+	let lambda = || 4;
 
 	return x})(4)
 

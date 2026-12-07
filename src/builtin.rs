@@ -104,30 +104,49 @@ impl Builtin {
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
 
-    #[native("printHeapDump")]
-    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
-        let c = vm.heap.len();
-        println!("Number of heap objects: {}", vm.heap.len());
+    /// Collect a heap listing. Buffered rather than printed so the text can be
+    /// routed through the output sink (stdout belongs to the DAP server).
+    fn __heap_dump(vm: &YsVM) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "Number of heap objects: {}", vm.heap.len());
+        let buf = std::cell::RefCell::new(out);
         vm.heap.visit(|o| {
             let t = o.get_type();
-            println!(
+            let _ = writeln!(
+                buf.borrow_mut(),
                 "  Heap Object: {}, RC: {}, marked: {}",
                 t.name(),
                 o.rc.load(Relaxed),
                 o.gc_marked
             );
         });
+        buf.into_inner()
+    }
+
+    #[native("printHeapDump")]
+    fn print_heap_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
+        let c = vm.heap.len();
+        let out = Self::__heap_dump(&vm);
+        Self::__emit(&vm, &out, false);
         Ok(CallResult::Return(Some(Value::int(c as i64))))
     }
 
     #[native("printVmDump")]
     fn print_vm_dump(vm: Arc<YsVM>, _args: &[Value]) -> YsResult<CallResult> {
-        println!("\n================ VM STATE ================");
-        println!("Number of workers:    {}", vm.workers.read().unwrap().len());
+        use std::cell::RefCell;
+        use std::fmt::Write as _;
+        let out = RefCell::new(String::new());
+        {
+            let mut o = out.borrow_mut();
+            let _ = writeln!(o, "\n================ VM STATE ================");
+            let _ = writeln!(o, "Number of workers:    {}", vm.workers.read().unwrap().len());
+        }
         vm.ys_routines.do_read(|m| {
-            println!("Number of Y routines: {}", m.len());
+            let mut o = out.borrow_mut();
+            let _ = writeln!(o, "Number of Y routines: {}", m.len());
             m.iter().for_each(|(k, v)| {
-                println!("  yr({}, {}), rc: {}", *k, v.name, v.get_ref_count());
+                let _ = writeln!(o, "  yr({}, {}), rc: {}", *k, v.name, v.get_ref_count());
             });
         });
         let cur_yr_id = cur_yr().map(|y| y.id).unwrap_or(0);
@@ -147,29 +166,28 @@ impl Builtin {
             } else {
                 sts = st.unwrap_err().to_string();
             }
-            println!("------------------------");
-            println!("yr: {}, call stack:\n{}", v.id, sts);
+            let mut o = out.borrow_mut();
+            let _ = writeln!(o, "------------------------");
+            let _ = writeln!(o, "yr: {}, call stack:\n{}", v.id, sts);
             let stack = &v.state().stack;
-            println!("  stack objects: {}", stack.len());
-            stack.data.iter().for_each(|o| {
-                println!("    {}({})", o.get_type_name().unwrap(), o);
+            let _ = writeln!(o, "  stack objects: {}", stack.len());
+            stack.data.iter().for_each(|item| {
+                let _ = writeln!(o, "    {}({})", item.get_type_name().unwrap(), item);
             });
-            println!("------------------------");
+            let _ = writeln!(o, "------------------------");
         });
 
-        println!("Number of heap objects: {}", vm.heap.len());
-        vm.heap.visit(|o| {
-            let t = o.get_type();
-            println!(
-                "  Heap Object: {}, RC: {}, marked: {}",
-                t.name(),
-                o.rc.load(Relaxed),
-                o.gc_marked
-            );
-        });
+        {
+            let mut o = out.borrow_mut();
+            o.push_str(&Self::__heap_dump(&vm));
+        }
+        {
+            let mut o = out.borrow_mut();
+            let _ = writeln!(o, "==========================================\n");
+        }
 
-        println!("==========================================\n");
-
+        let text = out.into_inner();
+        Self::__emit(&vm, &text, false);
         Ok(CallResult::Return(None))
     }
 

@@ -5,10 +5,11 @@
 //! execution reaches a breakpoint or a step completes, the hook sends a
 //! `stopped` event and reads DAP requests until the client resumes.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use serde_json::{Value as Json, json};
 
@@ -25,13 +26,14 @@ use crate::vm::{DebugContext, Debugger, OutputSink, YsVM, YsVMConfig};
 /// code.
 pub fn run(program_hint: Option<String>) -> i32 {
     let dap: &'static Dap = Box::leak(Box::new(Dap::new()));
+    dap.start_input_reader();
 
     let mut launch_hint = program_hint;
     let mut configured = false;
 
     // ---- pre-run: initialize / launch / setBreakpoints / configurationDone ----
     while !configured {
-        let Some(msg) = read_message() else {
+        let Some(msg) = dap.next_message() else {
             return 1;
         };
         if msg["type"] != "request" {
@@ -56,6 +58,7 @@ pub fn run(program_hint: Option<String>) -> i32 {
             "setExceptionBreakpoints" | "setFunctionBreakpoints" => {
                 dap.respond(seq, &command, true, json!({}))
             }
+            "threads" => dap.respond(seq, &command, true, json!({ "threads": main_thread() })),
             "configurationDone" => {
                 dap.respond(seq, &command, true, json!({}));
                 configured = true;
@@ -78,6 +81,23 @@ pub fn run(program_hint: Option<String>) -> i32 {
         return 0;
     };
 
+    // Prove the session attached: this line shows up in the Debug Console, so a
+    // blank console means the client is not talking to this adapter.
+    let (program, cwd) = {
+        let inner = dap.inner.lock().unwrap();
+        (inner.program.clone(), inner.cwd.clone())
+    };
+    if let Some(program) = &program {
+        let path = resolve_program(program, cwd.as_deref());
+        dap.event(
+            "output",
+            json!({
+                "category": "console",
+                "output": format!("YS debugger attached: {path}\n"),
+            }),
+        );
+    }
+
     let mut config = YsVMConfig::new(false, true);
     config.debugger = Some(dap as &'static dyn Debugger);
     config.output_sink = Some(dap as &'static dyn OutputSink);
@@ -88,7 +108,7 @@ pub fn run(program_hint: Option<String>) -> i32 {
     dap.event("terminated", json!({}));
 
     // ---- post-run: wait for the client to say goodbye ----
-    while let Some(msg) = read_message() {
+    while let Some(msg) = dap.next_message() {
         if msg["type"] != "request" {
             continue;
         }
@@ -99,6 +119,9 @@ pub fn run(program_hint: Option<String>) -> i32 {
                 dap.respond(seq, &command, true, json!({}));
                 break;
             }
+            // The threads view may refresh after the program ended; answer
+            // with an empty list instead of failing the request.
+            "threads" => dap.respond(seq, &command, true, json!({ "threads": [] })),
             _ => dap.error(seq, &command, "the program has terminated"),
         }
     }
@@ -148,6 +171,8 @@ struct Inner {
     anchor: Option<Anchor>,
     stop_on_entry: bool,
     started: bool,
+    /// Set by a `pause` request while the program is running.
+    pause_requested: bool,
 }
 
 struct Dap {
@@ -158,6 +183,12 @@ struct Dap {
     /// Other routines reaching a breakpoint wait here instead of emitting a
     /// second `stopped` event (and interleaving requests/answers).
     stop_gate: Mutex<()>,
+    /// Requests read from stdin by the reader thread. Holding them here lets
+    /// the adapter answer requests (`pause`, `setBreakpoints`, `disconnect`)
+    /// while the program is running, instead of only when it stops or exits.
+    inbox: Mutex<VecDeque<Json>>,
+    inbox_signal: Condvar,
+    input_closed: AtomicBool,
 }
 
 impl std::fmt::Debug for Dap {
@@ -180,13 +211,79 @@ impl Dap {
                 anchor: None,
                 stop_on_entry: false,
                 started: false,
+                pause_requested: false,
             }),
             stop_gate: Mutex::new(()),
+            inbox: Mutex::new(VecDeque::new()),
+            inbox_signal: Condvar::new(),
+            input_closed: AtomicBool::new(false),
         }
     }
 
     fn next_seq(&self) -> i64 {
         self.seq.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Read DAP messages on a background thread so the adapter can answer
+    /// requests (pause, breakpoints, terminate) while the VM is running: the
+    /// instruction hook drains [`Self::inbox`] instead of blocking on stdin.
+    fn start_input_reader(&'static self) {
+        std::thread::spawn(move || {
+            while let Some(msg) = read_message() {
+                self.inbox.lock().unwrap().push_back(msg);
+                self.inbox_signal.notify_all();
+            }
+            self.input_closed.store(true, Ordering::SeqCst);
+            self.inbox_signal.notify_all();
+        });
+    }
+
+    /// Block until the next message arrives (or the client disconnects).
+    fn next_message(&self) -> Option<Json> {
+        let mut inbox = self.inbox.lock().unwrap();
+        loop {
+            if let Some(msg) = inbox.pop_front() {
+                return Some(msg);
+            }
+            if self.input_closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            inbox = self.inbox_signal.wait(inbox).unwrap();
+        }
+    }
+
+    /// Take a queued message without blocking, if any.
+    fn try_next_message(&self) -> Option<Json> {
+        self.inbox.lock().unwrap().pop_front()
+    }
+
+    /// Service requests that arrive while the program runs. Only the routine
+    /// holding the stop gate may do this, so a running program cannot steal
+    /// requests that belong to a stopped routine.
+    fn drain_requests(&self) {
+        while let Some(msg) = self.try_next_message() {
+            if msg["type"] != "request" {
+                continue;
+            }
+            let seq = msg["seq"].as_i64().unwrap_or(0);
+            let command = msg["command"].as_str().unwrap_or("").to_string();
+            match command.as_str() {
+                "setBreakpoints" => self.set_breakpoints(seq, &msg["arguments"], &command),
+                "threads" => self.respond(seq, &command, true, json!({ "threads": main_thread() })),
+                "pause" => {
+                    self.inner.lock().unwrap().pause_requested = true;
+                    self.respond(seq, &command, true, json!({}));
+                }
+                "setExceptionBreakpoints" | "setFunctionBreakpoints" => {
+                    self.respond(seq, &command, true, json!({}))
+                }
+                "disconnect" | "terminate" => {
+                    self.respond(seq, &command, true, json!({}));
+                    std::process::exit(0);
+                }
+                _ => self.error(seq, &command, "the program is running"),
+            }
+        }
     }
 
     fn send(&self, msg: Json) {
@@ -306,7 +403,7 @@ impl Dap {
 
     fn serve_stopped(&self, ctx: &mut DebugContext<'_>, depth: usize, line: Option<u32>, site: &Site) {
         loop {
-            let Some(msg) = read_message() else {
+            let Some(msg) = self.next_message() else {
                 std::process::exit(0);
             };
             if msg["type"] != "request" {
@@ -357,12 +454,7 @@ impl Dap {
                     return;
                 }
                 "threads" => {
-                    self.respond(
-                        seq,
-                        &command,
-                        true,
-                        json!({ "threads": [{ "id": 1, "name": "main" }] }),
-                    );
+                    self.respond(seq, &command, true, json!({ "threads": main_thread() }));
                 }
                 "stackTrace" => self.stack_trace(ctx, seq),
                 "scopes" => self.scopes(ctx, seq, &msg["arguments"], &command),
@@ -542,6 +634,12 @@ impl Dap {
 
 impl Debugger for Dap {
     fn before_instruction(&self, mut ctx: DebugContext<'_>) {
+        // Answer queued requests while the program runs. Skipped while another
+        // routine is stopped so that routine keeps ownership of the client.
+        if let Ok(_gate) = self.stop_gate.try_lock() {
+            self.drain_requests();
+        }
+
         let Some((depth, line, site, module_name, yr, func, ip)) = ({
             let Some(f) = current_frame(&ctx) else {
                 return;
@@ -567,7 +665,9 @@ impl Debugger for Dap {
             let mut inner = self.inner.lock().unwrap();
             let first = !inner.started;
             inner.started = true;
-            if first && inner.stop_on_entry {
+            if std::mem::take(&mut inner.pause_requested) {
+                Some("pause")
+            } else if first && inner.stop_on_entry {
                 Some("entry")
             } else if inner.breakpoint_at(&module_name, func, ip) {
                 Some("breakpoint")
@@ -601,6 +701,15 @@ impl OutputSink for Dap {
             output.push('\n');
         }
         self.event("output", json!({ "category": "stdout", "output": output }));
+    }
+
+    /// Runtime errors go to the debug console instead of the adapter's stderr,
+    /// which editors do not surface.
+    fn write_stderr(&self, text: &str) {
+        self.event(
+            "output",
+            json!({ "category": "stderr", "output": text, "group": "start" }),
+        );
     }
 }
 
@@ -660,8 +769,12 @@ fn capabilities() -> Json {
     })
 }
 
-fn current_frame<'a>(ctx: &'a DebugContext<'_>) -> Option<&'a YsCallFrame> {
-    match &ctx.call_stack.frames.last()?.frame {
+/// The single DAP thread the adapter reports to the client.
+fn main_thread() -> Json {
+    json!([{ "id": 1, "name": "main" }])
+}
+
+fn current_frame<'a>(ctx: &'a DebugContext<'_>) -> Option<&'a YsCallFrame> {    match &ctx.call_stack.frames.last()?.frame {
         Frame::YsCallFrame(f) => Some(f),
         _ => None,
     }
@@ -802,6 +915,7 @@ mod tests {
             }),
             stop_on_entry: false,
             started: true,
+            pause_requested: false,
         };
         // Same line: keep going.
         assert!(!inner.step_should_stop(
