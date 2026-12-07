@@ -1,0 +1,7 @@
+// String concatenation and length.
+let s = ""
+for i in 0..1000 {
+    s += "ab"
+}
+if s.len() == 2000 { return 0 }
+return 1

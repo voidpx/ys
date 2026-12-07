@@ -1,0 +1,12 @@
+// try/catch and throw overhead.
+let s = 0
+for i in 0..10000 {
+    try {
+        if i % 2 == 0 { throw "even" }
+        s += 1
+    } catch (e) {
+        s += 2
+    }
+}
+if s == 15000 { return 0 }
+return 1

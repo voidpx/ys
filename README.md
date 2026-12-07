@@ -74,6 +74,8 @@ The binary is at `target/release/ys`.  Dependencies are `clap` (CLI),
 | `ys run-ys <src.ys>` | Compile and run a source file |
 | `ys disasm <file.ybc>` | Disassemble bytecode into readable assembly |
 | `ys debug <file>` | Run a source or bytecode file under the interactive debugger |
+| `ys dap` | Speak the Debug Adapter Protocol (used by the VS Code extension) |
+| `ys bench` | Run built-in performance workloads |
 | `-d`, `--debug` | Instruction tracing / GC prints (works with any command) |
 
 ## Debugger
@@ -113,13 +115,15 @@ Stepped to test/fibonacci.ys line 7.
 |---|---|
 | `c`, `continue` | Resume execution |
 | `s`, `step` | Step into the next source line or callee |
+| `si`, `stepi` | Step a single VM instruction |
 | `n`, `next` | Step over the next source line |
 | `o`, `out` | Run until the current function returns |
-| `b`, `break <line> [file]` | Add a line breakpoint, optionally scoped to a file |
+| `b`, `break <spec>` | Add a breakpoint; see the forms below |
 | `d`, `delete [id]` | Delete one breakpoint, or all when no id is given |
 | `bl`, `breakpoints` | List breakpoints |
 | `bt`, `backtrace` | Print the call stack (`#0` is innermost) |
-| `f`, `frame <n>` | Select a frame for locals/print/list |
+| `st`, `stack` | Examine the operand stack |
+| `f`, `frame [n]` | Select frame `n` (`0` = innermost); with no `n`, show the stack with the current frame marked `>` |
 | `l`, `list [n]` | Show source around the selected frame |
 | `i`, `info locals\|args\|upvalues\|stack\|frame` | Inspect the selected frame or operand stack |
 | `p`, `print[/f] [name]` | Print a local/upvalue; `f` is one of `x d u o t c f s a` |
@@ -128,8 +132,21 @@ Stepped to test/fibonacci.ys line 7.
 | `q`, `quit` | Exit the debugger |
 | `<enter>` | Repeat the previous resume command; otherwise just re-prompt |
 
-Breakpoints and stepping are line based; the `disasm` command gives an
-instruction-level view of the same position.
+Breakpoints accept several forms:
+
+| Spec | Breaks at |
+|---|---|
+| `42` | source line 42 (any module) |
+| `prog.ys:42` | line 42 in the module matching `prog.ys` |
+| `42 prog.ys` | legacy `break <line> <file>` form |
+| `fibonacci` | the first instruction of function `fibonacci` |
+| `0x2a`, `*0x2a` | instruction offset `0x2a` in the current function |
+| `fibonacci:0x2a`, `fibonacci+0x2a` | offset `0x2a` inside `fibonacci` |
+
+Source stepping (`s`/`n`/`o`) is line based; `si` steps one VM instruction,
+and `dis` shows the surrounding instructions. Address and function names are
+validated against the loaded modules, and a warning is printed when a
+breakpoint cannot match any instruction.
 
 `print` accepts gdb-style formats: `p/x n` (hex), `p/t n` (binary),
 `p/o n` (octal), `p/u n` (unsigned), `p/d n` (signed decimal),
@@ -137,12 +154,82 @@ instruction-level view of the same position.
 `p/a obj` (raw address/reference). `p /x n` is accepted too, and `p/x`
 with no name prints all in-scope locals in hex.
 
+### Debug Adapter Protocol
+
+`ys dap` implements a Debug Adapter Protocol server over stdin/stdout, driven by
+the same instruction hook. It supports launch, breakpoints, continue, next /
+step in / step out, call stacks, locals/upvalues and evaluate, and forwards
+`print`/`println` output to the client as `output` events. A VS Code extension
+that bundles this adapter lives in the sibling `ys-lsp/editors/vscode`
+project.
+
 Under the hood, `YsVM` calls a `Debugger` hook before every YS instruction
 (`DebugContext` exposes the routine, call stack, and operand stack). Functions
 carry a `line_table` (IP → source line) plus an optional `debug_info` section
 (named locals with live ranges, and upvalue names). Compiled `.ybc` files embed
 that information in a trailing `YDBG` section; older bytecode without it still
 loads and debugs at slot granularity.
+
+## Performance benchmarks
+
+`ys bench` runs a set of built-in YS workloads and reports compile and run
+timings. Use a release build for meaningful numbers:
+
+```bash
+cargo build --release
+./target/release/ys bench
+./target/release/ys bench --iterations 10 --filter array --json
+./target/release/ys bench --list
+```
+
+The workloads live in [`test/perf/`](test/perf) and can also be run directly:
+
+```bash
+./target/release/ys test/perf/fibonacci.ys
+```
+
+| Workload | Focus |
+|---|---|
+| `startup` | VM startup and module-load baseline |
+| `fibonacci` | recursion and call overhead |
+| `loop_sum` | tight arithmetic loop |
+| `array_sum` | array growth, push, and iteration |
+| `objects` | object allocation and attribute access |
+| `closures` | closure creation and upvalue access |
+| `match` | match arm dispatch |
+| `exceptions` | try/catch and throw |
+| `strings` | string concatenation |
+| `gc` | allocation followed by a collection |
+| `compile_stress` | compiling 400 generated functions |
+
+Every workload checks its own result and returns a non-zero exit code on a
+mismatch; `ys bench` fails if any workload is wrong. `--json` emits an array
+with `compile_ms`, `min_ms`, `mean_ms`, and `max_ms` per case.
+
+For regression gating, `--max-ms` and `--max-compile-ms` fail the run when a
+mean exceeds a budget (tune per machine):
+
+```bash
+./target/release/ys bench --max-ms 500 --max-compile-ms 20
+```
+
+### Comparison with CPython
+
+[`test/perf/compare_python.py`](test/perf/compare_python.py) runs the same
+algorithms in CPython and prints YS vs Python timings:
+
+```bash
+python3 test/perf/compare_python.py
+python3 test/perf/compare_python.py --iterations 5 --warmup 1
+python3 test/perf/compare_python.py --filter array --json
+```
+
+Both sides use the same iteration/warmup policy and report the minimum by
+default (`--metric min|mean|median`). The comparison is source-level: YS
+`for i in 0..n` goes through its general iterator protocol while Python's
+`range` is a built-in C iterator, and the `match` workload uses Python's
+`if/elif` chain as the closest equivalent. Use a release YS binary; the script
+warns when it finds a debug build.
 
 ## Language Tour
 

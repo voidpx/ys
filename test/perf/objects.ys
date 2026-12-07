@@ -1,0 +1,8 @@
+// Object allocation, attribute access, and heap traffic.
+let total = 0
+for i in 0..10000 {
+    let o = { a: i, b: i + 1 }
+    total += o.a
+}
+if total == 49995000 { return 0 }
+return 1

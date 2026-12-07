@@ -1,29 +1,8 @@
-mod assembler;
-mod bench;
-mod builtin;
-mod codegen;
-mod compiler;
-mod debugger;
-mod disassembler;
-mod error;
-mod event;
-mod file;
-mod heap;
-mod lexer;
-mod mloader;
-mod module;
-mod native;
-mod opcodes;
-mod parser;
-mod repl;
-mod rt;
-mod utility;
-mod vm;
-mod yr;
-mod gc;
-mod os;
-mod net;
-mod sync;
+use ys::{
+    assembler, bench, builtin, codegen, compiler, debugger, disassembler, error, event, file, gc,
+    heap, lexer, mloader, module, native, net, opcodes, os, parser, repl, rt, sync, utility, vm,
+    yr,
+};
 
 use std::collections::HashMap;
 // use std::os::unix::thread;
@@ -36,9 +15,9 @@ use std::process;
 use clap::{Parser, Subcommand};
 use rustyline::history::FileHistory;
 
-use crate::parser::Expr;
-use crate::rt::Value;
-use crate::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
+use ys::parser::Expr;
+use ys::rt::Value;
+use ys::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
@@ -104,6 +83,13 @@ enum Command {
     Disasm {
         /// Path to the bytecode file (.ybc).
         file: PathBuf,
+    },
+
+    /// Speak the Debug Adapter Protocol on stdin/stdout (used by editors).
+    Dap {
+        /// Optional program to launch when the client does not supply one.
+        #[arg(long)]
+        program: Option<PathBuf>,
     },
 
     /// Run built-in performance workloads and report timings.
@@ -310,6 +296,12 @@ fn main() {
         Some(Command::RunYs { file }) => {
             run_ys_file(&file.to_string_lossy(), debug);
         }
+        Some(Command::Dap { program }) => {
+            let hint = program
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            process::exit(ys::dap::run(hint));
+        }
         Some(Command::Bench {
             iterations,
             warmup,
@@ -450,7 +442,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
 
     /// Member names provided by the VM's built-in types (`.readAsString`, `.parseInt`, ...).
     static MEMBER_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-        let mut names: Vec<&'static str> = crate::rt::YS_TYPES
+        let mut names: Vec<&'static str> = ys::rt::YS_TYPES
             .iter()
             .flat_map(|ty| ty.methods_ref.keys().copied())
             .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
@@ -758,7 +750,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     #[derive(Debug)]
     struct Interaction<'a> {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
-        parser: crate::parser::Parser,
+        parser: ys::parser::Parser,
         init_file: Option<&'a str>,
         declared: Rc<RefCell<Vec<String>>>,
         members: Rc<RefCell<HashMap<String, Vec<String>>>>,
@@ -811,7 +803,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         ) -> Self {
             Self {
                 rl,
-                parser: crate::parser::Parser::new(Vec::new()),
+                parser: ys::parser::Parser::new(Vec::new()),
                 init_file: file,
                 declared,
                 members,
@@ -851,15 +843,15 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             self.compile(&src)
         }
 
-        fn parser(&mut self, tokens: Vec<(Token, usize)>) -> crate::parser::Parser {
+        fn parser(&mut self, tokens: Vec<(Token, usize)>) -> ys::parser::Parser {
             // manage some parser state
             let c = self.parser.lambda_counter;
-            let mut parser = crate::parser::Parser::new(tokens);
+            let mut parser = ys::parser::Parser::new(tokens);
             parser.lambda_counter = c;
             parser
         }
 
-        fn save_parser_state(&mut self, p: &crate::parser::Parser) {
+        fn save_parser_state(&mut self, p: &ys::parser::Parser) {
             self.parser.lambda_counter = p.lambda_counter;
         }
 

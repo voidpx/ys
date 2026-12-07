@@ -40,10 +40,7 @@ impl Builtin {
         Ok(CallResult::Return(Some(v)))
     }
 
-    fn __print<P>(_: Arc<YsVM>, args: &[Value], p: P) -> YsResult<CallResult>
-    where
-        P: FnOnce(&String),
-    {
+    fn __render(args: &[Value]) -> String {
         let parts: Vec<String> = args
             .iter()
             .map(|a| {
@@ -53,21 +50,34 @@ impl Builtin {
                     .unwrap_or_else(|e| e.to_string())
             })
             .collect();
-        p(&parts.join(" "));
-        Ok(CallResult::Return(None))
+        parts.join(" ")
+    }
+
+    fn __emit(vm: &Arc<YsVM>, text: &str, newline: bool) {
+        if let Some(sink) = vm.config.output_sink {
+            sink.write(text, newline);
+            return;
+        }
+        if newline {
+            println!("{text}");
+        } else {
+            print!("{text}");
+            stdout().flush().unwrap_or_default();
+        }
     }
 
     #[native]
     fn print(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
-        Self::__print(vm, args, |s| {
-            print!("{}", s);
-            stdout().flush().unwrap_or_default();
-        })
+        let s = Self::__render(args);
+        Self::__emit(&vm, &s, false);
+        Ok(CallResult::Return(None))
     }
 
     #[native("println")]
     fn print_ln(vm: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
-        Self::__print(vm, args, |s| println!("{}", s))
+        let s = Self::__render(args);
+        Self::__emit(&vm, &s, true);
+        Ok(CallResult::Return(None))
     }
 
     #[native]

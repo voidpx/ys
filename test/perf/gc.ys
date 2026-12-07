@@ -1,0 +1,9 @@
+// Allocation followed by a collection cycle.
+let n = 0
+for i in 0..5000 {
+    let o = { v: i }
+    n += o.v
+}
+gc()
+if n == 12497500 { return 0 }
+return 1

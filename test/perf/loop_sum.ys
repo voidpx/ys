@@ -1,0 +1,7 @@
+// Tight loop / arithmetic / local variable access.
+let s = 0
+for i in 0..100000 {
+    s += i
+}
+if s == 4999950000 { return 0 }
+return 1

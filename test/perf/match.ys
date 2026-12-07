@@ -1,0 +1,12 @@
+// Match dispatch: literal arms and a wildcard.
+let s = 0
+for i in 0..50000 {
+    match i % 4 {
+        0 => { s += 1 }
+        1 => { s += 2 }
+        2 => { s += 3 }
+        _ => { s += 4 }
+    }
+}
+if s == 125000 { return 0 }
+return 1

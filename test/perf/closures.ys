@@ -1,0 +1,11 @@
+// Closure creation and upvalue access.
+fn make(n) {
+    return |x| x + n
+}
+let s = 0
+for i in 0..10000 {
+    let f = make(i)
+    s += f(1)
+}
+if s == 50005000 { return 0 }
+return 1

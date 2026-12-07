@@ -1,0 +1,11 @@
+// Array growth, push, iteration, and integer addition.
+let a = []
+for i in 0..20000 {
+    a.push(i)
+}
+let s = 0
+for x in a {
+    s += x
+}
+if a.len() == 20000 && s == 199990000 { return 0 }
+return 1

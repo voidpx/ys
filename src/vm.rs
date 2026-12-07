@@ -71,6 +71,14 @@ pub trait Debugger: Send + Sync + std::fmt::Debug {
     fn before_instruction(&self, ctx: DebugContext<'_>);
 }
 
+/// Destination for the program's `print`/`println` output.
+///
+/// The CLI writes to stdout, while a debug adapter forwards output as protocol
+/// events (stdout is reserved for the protocol channel).
+pub trait OutputSink: Send + Sync + std::fmt::Debug {
+    fn write(&self, text: &str, newline: bool);
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedModule {
     pub module: &'static Module,
@@ -363,6 +371,8 @@ pub struct YsVMConfig {
     pub gc_threshold: u32,
     pub interactive: Option<&'static dyn InteractiveModule>,
     pub debugger: Option<&'static dyn Debugger>,
+    /// Redirect `print`/`println` here instead of stdout (used by `ys dap`).
+    pub output_sink: Option<&'static dyn OutputSink>,
     /// Start the background event-poller thread. Benchmarks disable it so a
     /// fresh VM per iteration does not leak a polling thread.
     pub event_poller: bool,
@@ -377,6 +387,7 @@ impl YsVMConfig {
             gc_threshold: 100,
             interactive: None,
             debugger: None,
+            output_sink: None,
             event_poller: true,
         }
     }
