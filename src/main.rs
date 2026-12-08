@@ -1,5 +1,5 @@
 use ys::{
-    assembler, bench, builtin, codegen, compiler, debugger, disassembler, error, event, file, gc,
+    assembler, bench, builtin, codegen, compiler, debug::debugger, disassembler, error, event, file, gc,
     heap, lexer, mloader, module, native, net, opcodes, os, parser, repl, rt, sync, utility, vm,
     yr,
 };
@@ -300,7 +300,7 @@ fn main() {
             let hint = program
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned());
-            process::exit(ys::dap::run(hint));
+            process::exit(ys::debug::dap::run(hint));
         }
         Some(Command::Bench {
             iterations,
