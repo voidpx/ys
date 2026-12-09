@@ -1,8 +1,9 @@
 mod dap;
 mod debugger;
 mod repl;
+mod bench;
 
-use ys_core::{assembler, bench, builtin, compiler, disassembler, vm};
+use ys_core::{assembler, builtin, compiler, disassembler, vm};
 
 use std::collections::HashMap;
 // use std::os::unix::thread;
@@ -53,7 +54,7 @@ enum Command {
     Compile {
         /// Path to the YS source file (.ys).
         file: PathBuf,
-        
+
         #[arg(short = 'o', long = "out", value_name = "Output file")]
         out: Option<PathBuf>,
     },

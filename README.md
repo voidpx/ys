@@ -1,6 +1,6 @@
 # Y script
 
-A lightweight scripting language inspired by JavaScript, Python, Rust, Go and more, running on
+A lightweight, dynamically typed scripting language inspired by JavaScript, Python, Rust, Go and more, running on
 a custom stack-based bytecode VM.
 
 ```js
@@ -15,6 +15,7 @@ println(fib(20))   // → 6765
 
 - **Familiar syntax** — `let`/`const`, `fn` and `|x|` lambdas, objects,
   arrays, `if`/`else`, `for`, ternary, `match` pattern matching
+- **First class functions** - functions are first class values, functional programming support
 - **First-class ranges and iterators** — `0..10`, `0..=10`, `.rev()`, plus
   lazy `map`/`filter` and eager `collect`/`forEach`
 - **Comprehensions** — list and object comprehensions with `if` guards and
@@ -28,9 +29,8 @@ println(fib(20))   // → 6765
   (`print`, `type`, `ByteArray`, `gc`, …)
 - **Y routines** — cooperative concurrency: `yr f(args)` starts a routine,
   `await` waits for its value
-- **Bytecode VM** — 56 opcodes, text-assembly tier, disassembler
-- **Garbage collector** — stop-the-world mark & sweep, triggered automatically
-  when the heap grows past a threshold
+- **Bytecode VM** — samll number of opcodes, text-assembly tier, disassembler
+- **Garbage collector** — ref counted GC plus optional stop-the-world mark & sweep that recycles cross referenced objects
 
 ## Quick Start
 
@@ -39,13 +39,13 @@ println(fib(20))   // → 6765
 cargo build --release
 
 # Run a YS file
-cargo run -- test/fibonacci.ys
+cargo run --bin ys -- test/fibonacci.ys
 
 # Start the REPL
-cargo run -- repl
+cargo run --bin ys -- repl
 
 # Run with VM instruction tracing
-cargo run -- test/fibonacci.ys --debug
+cargo run --bin ys -- test/fibonacci.ys --debug
 ```
 
 ## Installation
@@ -241,6 +241,8 @@ warns when it finds a debug build.
 `null`, `bool`, `i64`, `f64`, `char`, `string`, arrays `[1, 2, 3]`, objects
 `{ x: 10, y: 20 }`, ranges `0..10`, `ByteArray`, iterators, slices, closures,
 `YsRoutine` (from `yr`).  `type(v).name()` returns a value's type name.
+
+custom objects can be expressed with JavaScript style object: `let o = {}`
 
 ```js
 println(1, 1.5, "hi", 'c', true, null, [ 1, 2 ], { a: 1 }, 0..3)

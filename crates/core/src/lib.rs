@@ -5,7 +5,6 @@
 //! the lexer, parser, code generator, module format and VM.
 
 pub mod assembler;
-pub mod bench;
 pub mod builtin;
 pub mod codegen;
 pub mod compiler;
