@@ -37,7 +37,6 @@ pub fn compile_file(path: &str, out: Option<&str>) -> Result<String, String> {
     let ybc_file: PathBuf = if let Some(o) = out {
         o.into()
     } else {
-
         let parent = p
         .parent()
         .ok_or_else(|| format!("Unable to get parent directory: {}", path))?;

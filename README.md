@@ -1,6 +1,6 @@
 # Y script
 
-A lightweight scripting language inspired by JavaScript and Python, running on
+A lightweight scripting language inspired by JavaScript, Python, Rust, Go and more, running on
 a custom stack-based bytecode VM.
 
 ```js
