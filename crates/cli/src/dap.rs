@@ -13,10 +13,10 @@ use std::sync::{Condvar, Mutex};
 
 use serde_json::{Value as Json, json};
 
-use crate::compiler;
-use crate::module::{Function, Module};
-use crate::rt::{Frame, Value, YsCallFrame};
-use crate::vm::{DebugContext, Debugger, OutputSink, YsVM, YsVMConfig};
+use ys_core::compiler;
+use ys_core::module::{Function, Module};
+use ys_core::rt::{Frame, Value, YsCallFrame};
+use ys_core::vm::{DebugContext, Debugger, OutputSink, YsVM, YsVMConfig};
 
 // ============================================================================
 // Public entry point

@@ -1,0 +1,184 @@
+{
+  "name": "ys-lang",
+  "displayName": "YS",
+  "description": "YS language support: syntax highlighting and the ys-lsp language server",
+  "version": "0.1.1",
+  "publisher": "ys-lang",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/voidpx/ys.git",
+    "directory": "editors/vscode"
+  },
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:ys",
+    "onCommand:ys.restartServer",
+    "onCommand:ys.debugFile",
+    "onDebugResolve:ys",
+    "onDebugInitialConfigurations"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "ys",
+        "aliases": [
+          "YS",
+          "ys"
+        ],
+        "extensions": [
+          ".ys"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ys",
+        "scopeName": "source.ys",
+        "path": "./syntaxes/ys.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "ys.restartServer",
+        "title": "YS: Restart Language Server"
+      },
+      {
+        "command": "ys.debugFile",
+        "title": "YS: Debug Current File"
+      }
+    ],
+    "configuration": {
+      "title": "YS",
+      "properties": {
+        "ys.serverPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path to the `ys-lsp` binary. Leave empty to auto-detect from the workspace (`target/release/ys-lsp`, `ys-lsp/target/release/ys-lsp`, `../ys-lsp/...`) or `PATH`."
+        },
+        "ys.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Trace the communication between VS Code and the language server."
+        },
+        "ys.executablePath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path to the `ys` binary used as the debug adapter (`ys dap`). Leave empty to auto-detect from the workspace (`target/release/ys`, `ys/target/release/ys`, `../ys/target/release/ys`) or `PATH`."
+        },
+        "ys.trace.dap": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages"
+          ],
+          "default": "off",
+          "markdownDescription": "Log Debug Adapter Protocol traffic between VS Code and `ys dap` to the **YS Language Server** output channel. Use this when debugging a session shows no output or will not attach."
+        }
+      }
+    },
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "ys.debugFile",
+          "when": "resourceLangId == ys",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "ys.debugFile",
+          "when": "editorLangId == ys"
+        }
+      ]
+    },
+    "breakpoints": [
+      {
+        "language": "ys"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "ys",
+        "label": "YS",
+        "languages": [
+          "ys"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .ys file to debug",
+                "default": "${file}"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the program",
+                "default": "${workspaceFolder}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Break on the first instruction",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "ys",
+            "request": "launch",
+            "name": "Debug YS file",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "stopOnEntry": false
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "YS: Launch file",
+            "description": "Debug the current YS file",
+            "body": {
+              "type": "ys",
+              "request": "launch",
+              "name": "Debug YS file",
+              "program": "${file}",
+              "cwd": "${workspaceFolder}",
+              "stopOnEntry": false
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.82.0",
+    "@vscode/vsce": "^3.6.0",
+    "typescript": "^5.4.0"
+  }
+}

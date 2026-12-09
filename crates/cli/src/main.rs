@@ -1,6 +1,10 @@
-use ys::{
-    assembler, bench, builtin, codegen, compiler, debug::debugger, disassembler, error, event, file, gc,
-    heap, lexer, mloader, module, native, net, opcodes, os, parser, repl, rt, sync, utility, vm,
+mod repl;
+mod debugger;
+mod dap;
+
+use ys_core::{
+    assembler, bench, builtin, codegen, compiler, disassembler, error, event, file, gc,
+    heap, lexer, mloader, module, native, net, opcodes, os, parser, rt, sync, utility, vm,
     yr,
 };
 
@@ -15,9 +19,10 @@ use std::process;
 use clap::{Parser, Subcommand};
 use rustyline::history::FileHistory;
 
-use ys::parser::Expr;
-use ys::rt::Value;
-use ys::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}, repl::{Repl, ReplControl}, vm::YsVMConfig};
+use ys_core::parser::Expr;
+use ys_core::rt::Value;
+use ys_core::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}};
+use repl::{Repl, ReplControl};
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
@@ -85,13 +90,6 @@ enum Command {
         file: PathBuf,
     },
 
-    /// Speak the Debug Adapter Protocol on stdin/stdout (used by editors).
-    Dap {
-        /// Optional program to launch when the client does not supply one.
-        #[arg(long)]
-        program: Option<PathBuf>,
-    },
-
     /// Run built-in performance workloads and report timings.
     Bench {
         /// Measured iterations per workload.
@@ -127,6 +125,11 @@ enum Command {
         /// Add a line breakpoint before starting (may be repeated).
         #[arg(short = 'b', long = "break", value_name = "LINE")]
         break_at: Vec<u32>,
+    },
+
+    /// run as DAP
+    Dap {
+        file: Option<PathBuf>,
     },
 }
 
@@ -296,12 +299,6 @@ fn main() {
         Some(Command::RunYs { file }) => {
             run_ys_file(&file.to_string_lossy(), debug);
         }
-        Some(Command::Dap { program }) => {
-            let hint = program
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned());
-            process::exit(ys::debug::dap::run(hint));
-        }
         Some(Command::Bench {
             iterations,
             warmup,
@@ -330,6 +327,11 @@ fn main() {
             break_at,
         }) => {
             run_debug(&file.to_string_lossy(), !*no_stop, break_at);
+        }
+        Some(Command::Dap {
+            file,
+        }) => {
+            dap::run(file.as_ref().map(|p| p.to_string_lossy().to_string()));
         }
         Some(Command::Disasm { file }) => {
             let file = file.to_string_lossy();
@@ -442,7 +444,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
 
     /// Member names provided by the VM's built-in types (`.readAsString`, `.parseInt`, ...).
     static MEMBER_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-        let mut names: Vec<&'static str> = ys::rt::YS_TYPES
+        let mut names: Vec<&'static str> = ys_core::rt::YS_TYPES
             .iter()
             .flat_map(|ty| ty.methods_ref.keys().copied())
             .filter(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
@@ -750,7 +752,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
     #[derive(Debug)]
     struct Interaction<'a> {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
-        parser: ys::parser::Parser,
+        parser: ys_core::parser::Parser,
         init_file: Option<&'a str>,
         declared: Rc<RefCell<Vec<String>>>,
         members: Rc<RefCell<HashMap<String, Vec<String>>>>,
@@ -803,7 +805,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
         ) -> Self {
             Self {
                 rl,
-                parser: ys::parser::Parser::new(Vec::new()),
+                parser: ys_core::parser::Parser::new(Vec::new()),
                 init_file: file,
                 declared,
                 members,
@@ -843,15 +845,15 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             self.compile(&src)
         }
 
-        fn parser(&mut self, tokens: Vec<(Token, usize)>) -> ys::parser::Parser {
+        fn parser(&mut self, tokens: Vec<(Token, usize)>) -> ys_core::parser::Parser {
             // manage some parser state
             let c = self.parser.lambda_counter;
-            let mut parser = ys::parser::Parser::new(tokens);
+            let mut parser = ys_core::parser::Parser::new(tokens);
             parser.lambda_counter = c;
             parser
         }
 
-        fn save_parser_state(&mut self, p: &ys::parser::Parser) {
+        fn save_parser_state(&mut self, p: &ys_core::parser::Parser) {
             self.parser.lambda_counter = p.lambda_counter;
         }
 
