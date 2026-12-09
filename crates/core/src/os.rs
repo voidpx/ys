@@ -25,7 +25,7 @@ impl OS {
         v.push(std::ptr::null());
         let argv: &[*const c_char] = &v;
 
-        let r = f(CString::new(path).unwrap().as_ptr(), argv.as_ptr());
+        let _r = f(CString::new(path).unwrap().as_ptr(), argv.as_ptr());
         let e = std::io::Error::last_os_error();
         
         Err(runtime_error!("Error executing '{}': {}", path, e.to_string()))

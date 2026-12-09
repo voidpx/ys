@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::codegen::BlockScopeType::Else;
-use crate::parser::{self, BinOp, Expr, MatchArm, MatchPattern, Stmt, UnOp};
+use crate::parser::{BinOp, Expr, MatchArm, MatchPattern, Stmt, UnOp};
 
 #[derive(Debug, Clone, Copy)]
 enum VarRef {
@@ -199,7 +199,6 @@ fn record_capture(captures: &mut Vec<String>, name: &str) {
 type ScopeSet = std::collections::HashSet<String>;
 
 struct FuncRef<'a> {
-    name: &'a String,
     export: bool,
     params: &'a [String],
     body: &'a [Stmt],
@@ -326,7 +325,6 @@ impl<'a> CaptureAnalyzer<'a> {
                 self.captures.insert(
                     child_name,
                     FuncRef {
-                        name,
                         export,
                         params,
                         body,
@@ -515,7 +513,6 @@ impl<'a> CaptureAnalyzer<'a> {
                 self.captures.insert(
                     full_name,
                     FuncRef {
-                        name,
                         export: false,
                         params,
                         body,

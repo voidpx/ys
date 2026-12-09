@@ -3,9 +3,7 @@ mod debugger;
 mod dap;
 
 use ys_core::{
-    assembler, bench, builtin, codegen, compiler, disassembler, error, event, file, gc,
-    heap, lexer, mloader, module, native, net, opcodes, os, parser, rt, sync, utility, vm,
-    yr,
+    assembler, bench, builtin, compiler, disassembler, vm,
 };
 
 use std::collections::HashMap;
@@ -135,14 +133,14 @@ enum Command {
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
 fn execute_bytecode(bytecode: Vec<u8>, debug: bool) {
-    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, true));
+    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, false));
     let code = vm.run_bc(&bytecode);
     std::process::exit(code as i32);
 }
 
 /// Compile + run a YS source file using the direct bytecode path.
 fn run_ys_file(path: &str, debug: bool) {
-    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, true));
+    let vm = vm::YsVM::new(vm::YsVMConfig::new(debug, false));
     let code = vm.run(path);
     std::process::exit(code as i32);
 }
@@ -152,7 +150,7 @@ fn run_debug(path: &str, stop_on_entry: bool, break_at: &[u32]) {
     let dbg: &'static debugger::CliDebugger = Box::leak(Box::new(
         debugger::CliDebugger::new(stop_on_entry, Some(path.to_string()), break_at),
     ));
-    let mut config = vm::YsVMConfig::new(false, true);
+    let mut config = vm::YsVMConfig::new(false, false);
     config.debugger = Some(dbg);
     let vm = vm::YsVM::new(config);
     let code = vm.run(path);
@@ -353,7 +351,7 @@ fn main() {
     }
 }
 
-fn run_repl(debug: bool, file: Option<&'static str>) {
+fn run_repl(_debug: bool, file: Option<&'static str>) {
     use rustyline::Context;
     use rustyline::Helper;
     use rustyline::completion::{Completer, Pair};
@@ -872,15 +870,20 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
             }
         }
 
-        fn print_and_read(&mut self, ret: Option<Value>, error: Option<String>) -> Vec<Stmt> {
+        fn print_and_read(&mut self, ret: Result<Value, String>) -> Option<Vec<Stmt>> {
             let mut buffer = String::new(); // current multi-line input
             let prompt_normal = ">>>";
             let prompt_more = "...";
             let mut prompt = prompt_normal;
-            let mut err = error;
             let mut open_block = false; // previous line ended with `{`
-            if let Some(r) = ret && !r.is_null() {
-                println!("{}", r.format().unwrap_or_else(|e| e.to_string()));
+            
+            let mut err = None;
+            if let Ok(r) = ret {
+                if !r.is_null() {
+                    println!("{}", r.format().unwrap_or_else(|e| e.to_string()));
+                }
+            } else {
+                err = Some(ret.unwrap_err());
             }
             loop {
 
@@ -941,7 +944,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
                             }
                             self.save_parser_state(&p);
                             buffer.clear();
-                            return stmt;
+                            return Some(stmt);
                         }
                     }
                     Err(ReadlineError::Interrupted) => {
@@ -959,7 +962,7 @@ fn run_repl(debug: bool, file: Option<&'static str>) {
 
             }
             self.rl.save_history(".ys_history").unwrap();
-            process::exit(0);
+            None
         }
     }
 

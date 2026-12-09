@@ -1,16 +1,16 @@
 use std::cell::{Cell, UnsafeCell};
 
-use crate::{
+use ys_core::{
     codegen::{CodeGen, Scope},
-    error::YsError,
     module::ModuleBuilder,
     parser::Stmt,
     rt::Value,
-    vm::{InteractiveModule, YsVM, YsVMConfig},
+    vm::{EvalResult, FuncId, InteractiveModule, YsVM, YsVMConfig},
 };
 
 pub trait ReplControl: std::fmt::Debug + Send + Sync {
-    fn print_and_read(&mut self, ret: Option<Value>, error: Option<String>) -> Vec<Stmt>;
+    
+    fn print_and_read(&mut self, ret: Result<Value, String>) -> Option<Vec<Stmt>>;
 
     fn init_program(&mut self) -> Vec<Stmt>;
 }
@@ -35,10 +35,14 @@ impl<S: ReplControl> std::fmt::Debug for Repl<S> {
 }
 
 impl<S: ReplControl> InteractiveModule for Repl<S> {
-    fn done_eval(&self, ret: Option<Value>, error: Option<YsError>) -> usize {
-        let mut err = error.map_or(None, |e| Some(e.to_string()));
+    fn next(&self, ret: EvalResult) -> Option<FuncId> {
+        let mut r = ret.map_err(|e| e.to_string());
         loop {
-            let stmts = self.get_ss().print_and_read(ret, err);
+            let stmts = if let Some(s) = self.get_ss().print_and_read(r) {
+                s
+            } else {
+                return None;
+            };
 
             let mb = self.get_mb();
             let mut codegen = CodeGen::new(mb);
@@ -48,11 +52,11 @@ impl<S: ReplControl> InteractiveModule for Repl<S> {
             let mut new_fidx: usize = 0;
             let ctx = codegen.extend_module(&stmts, c.clone(), &mut new_fidx);
             if ctx.is_err() {
-                err = Some(ctx.unwrap_err());
+                r = Err(ctx.unwrap_err());
                 self.ctx.set(c); // restore in case of error
             } else {
                 self.ctx.set(ctx.unwrap());
-                return new_fidx;
+                return Some(new_fidx);
             }
         }
     }

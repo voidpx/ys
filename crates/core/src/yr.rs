@@ -1,14 +1,27 @@
-use std::{cell::UnsafeCell, collections::{LinkedList, VecDeque}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU64, Ordering::Relaxed}}};
+use std::{
+    cell::UnsafeCell,
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
 
-use crate::{error::YsError, rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult}, runtime_error, vm::{cur_vm, cur_yr}, yr::YrState::{Runnable, Waiting}};
+use crate::{
+    error::YsError,
+    rt::{CallStack, Stack, StackFrame, StackTrace, Value, YsResult},
+    runtime_error,
+    vm::{cur_vm, cur_yr},
+    yr::YrState::{Runnable, Waiting},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum YrState {
     Runnable, // on runq
-    Running, // executing, not on runq
-    Waiting, // waiting, not on runq
-    Stopped, // stopped, not on runq
+    Running,  // executing, not on runq
+    Waiting,  // waiting, not on runq
+    Stopped,  // stopped, not on runq
 }
 
 #[derive(Debug)]
@@ -44,7 +57,7 @@ impl YrExecState {
             callable,
             args,
 
-            lock: None
+            lock: None,
         }
     }
 }
@@ -68,8 +81,8 @@ impl YsRoutine {
     pub fn new(callable: Value, args: Vec<Value>) -> Self {
         Self {
             id: 0,
-            
-            name: cur_vm().ys_routines.do_read(|m|format!("yr{}", m.len())),
+
+            name: cur_vm().ys_routines.do_read(|m| format!("yr{}", m.len())),
 
             lock: Mutex::new(()),
             exec_state: UnsafeCell::new(YrExecState::new(callable, args)),
@@ -78,7 +91,7 @@ impl YsRoutine {
         }
     }
 
-    pub fn get(&self) -> &YsRoutine{
+    pub fn get(&self) -> &YsRoutine {
         self.rc.fetch_add(1, Relaxed);
         self
     }
@@ -89,7 +102,8 @@ impl YsRoutine {
 
     pub fn put(&self) -> u64 {
         let c = self.rc.fetch_sub(1, Relaxed);
-        if c == 1 { // we are the only one holding it
+        if c == 1 {
+            // we are the only one holding it
             cur_vm().remove_yr(self.id);
             0
         } else if c == 0 {
@@ -105,9 +119,7 @@ impl YsRoutine {
 
     pub fn lock_and_hold(&self) {
         let lock = self.lock.lock().unwrap();
-        self.state().lock = Some(unsafe {
-            std::mem::transmute(lock)   
-        });
+        self.state().lock = Some(unsafe { std::mem::transmute(lock) });
     }
 
     // pub fn unhold_lock(&self) -> MutexGuard<'_, ()> {
@@ -145,7 +157,7 @@ impl YsRoutine {
 
     pub fn wait(self: &Arc<Self>) -> YrWait {
         self.state().state = Waiting;
-        YrWait{yr: self.clone()}
+        YrWait { yr: self.clone() }
     }
 
     pub fn stack_trace(&self) -> YsResult<StackTrace> {
@@ -190,7 +202,6 @@ impl YsRoutine {
         }
         best
     }
-
 }
 
 pub struct YrWait {
@@ -233,15 +244,13 @@ impl YrWait {
 //     }
 // }
 
-
 pub struct WaitQueue {
-    q: VecDeque<YrWait>
-
+    q: VecDeque<YrWait>,
 }
 
 impl WaitQueue {
     pub fn new() -> Self {
-        Self {q: VecDeque::new()}
+        Self { q: VecDeque::new() }
     }
 
     /// add the current yr to the wait queue, waiting for someone else to wake it up

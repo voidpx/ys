@@ -25,10 +25,10 @@ impl ModuleLoader for YsModuleLoader {
 
     fn load_module(&self, bc: &mut dyn Read) -> Result<Module, YsError> {
         let mut v: Vec<u8> = Vec::new();
-        let r = bc.read_to_end(&mut v).map_err(|e| runtime_error!("{}", e.to_string()))?;
+        let _r = bc.read_to_end(&mut v).map_err(|e| runtime_error!("{}", e.to_string()))?;
         if v.starts_with(b"YS") {
             let m = Module::from_bytes(&v).map_err(
-                |e| runtime_error!("Not a valid Ys byte code module"))?;
+                |e| runtime_error!("Invalid YS byte code module: {}", e.to_string()))?;
             Ok(m)
         } else {
             Err(runtime_error!("Not a Ys byte code module"))

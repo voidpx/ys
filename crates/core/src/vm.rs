@@ -46,8 +46,16 @@ use crate::{
     },
 };
 
+pub type EvalResult = YsResult<Value>;
+pub type FuncId = usize;
+
+/// Pluggable module for the vm(e.g. to implement REPL), if one is configured, the vm will call the [`next`] function after finishing
+/// executing, next() should extend the module and return the next function index and the vm will continue
+/// executing that function, and go back again after finishing.
 pub trait InteractiveModule: Send + Sync + std::fmt::Debug {
-    fn done_eval(&self, ret: Option<Value>, error: Option<YsError>) -> usize;
+
+    /// Inform of the current result and returns the next function to execute
+    fn next(&self, ret: EvalResult) -> Option<FuncId>;
 }
 
 /// State handed to a [`Debugger`] before an instruction executes.
@@ -658,7 +666,7 @@ impl YsVM {
             self.workers_stopped();
 
             // notify gc
-            self.gc.gc_cond.do_mut(|c| {}, Notify::One);
+            self.gc.gc_cond.do_mut(|_| {}, Notify::One);
 
             // wait until gc is done
             self.gc.gc_done.wait_until(|c| *c);
@@ -796,7 +804,7 @@ impl YsVM {
             // TODO: register other native modules
         });
         if self.config.auto_gc {
-            // self.gc_thread();
+            self.gc_thread();
         }
     }
 
@@ -1046,25 +1054,34 @@ impl YsVM {
             && cs.len() == 1
             && self.config.interactive.is_some()
         {
-            let ret = if stack.is_empty() {
-                None
+            let ret = if let Some(e) = error {
+                Err(e)
             } else {
-                Some(stack.pop().unwrap())
+                let r = if stack.is_empty() {
+                    Value::null()
+                } else {
+                    stack.pop().unwrap()
+                };
+                Ok(r)
             };
             stack.clear();
             let im = self.config.interactive.unwrap();
-            let nfidx = im.done_eval(ret, error);
-            // resume: reset ip, module & function
-            let frame = cs.frames.last_mut().unwrap();
-            match &mut frame.frame {
-                Frame::YsCallFrame(f) => {
-                    f.ip = 0;
-                    f.func_index = nfidx;
-                    f.func = f.module.get_function(f.func_index).unwrap();
+            let nfidx = im.next(ret);
+            if let Some(fi) = nfidx {
+                // resume: reset ip, module & function
+                let frame = cs.frames.last_mut().unwrap();
+                match &mut frame.frame {
+                    Frame::YsCallFrame(f) => {
+                        f.ip = 0;
+                        f.func_index = fi;
+                        f.func = f.module.get_function(f.func_index).unwrap();
+                    }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
+                true
+            } else {
+                false
             }
-            true
         } else {
             false
         }
@@ -1378,7 +1395,7 @@ impl YsVM {
             OpCode::NOP => {}
             OpCode::HALT => {
                 // XXX: handle exit
-                let code = if frame.ip < func.instructions.len() {
+                let _code = if frame.ip < func.instructions.len() {
                     let c = func.instructions[frame.ip];
                     frame.ip += 1;
                     c as i64

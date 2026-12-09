@@ -79,7 +79,7 @@ impl std::fmt::Debug for Value {
 
 impl Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.format().map_err(|e| Error {})?)
+        write!(f, "{}", self.format().map_err(|_| Error {})?)
     }
 }
 
@@ -754,7 +754,6 @@ impl Value {
                 let c = self.get_callable()?;
                 match c {
                     Callable::Func(f) => {
-                        let f = self.get_func()?;
                         format!("Function({})", Self::format_func(f)?)
                     }
                     Callable::Closure(c) => {
@@ -786,7 +785,7 @@ impl Value {
                             let meth = t
                                 .methods_ref
                                 .iter()
-                                .find(|(n, i)| **i == f)
+                                .find(|(_, i)| **i == f)
                                 .map(|(n, _)| *n)
                                 .ok_or_else(|| vm_error!("Method not found: {}.{}", t.name, f))?;
 
@@ -1959,7 +1958,7 @@ impl BoolType {
     }
 
     #[method("asInt")]
-    pub fn as_int(this: Value, args: &[Value]) -> YsResult<CallResult> {
+    pub fn as_int(this: Value, _args: &[Value]) -> YsResult<CallResult> {
         Ok(CallResult::Return(Some(Value::int(if this.get_bool()? {
             1
         } else {
@@ -3244,16 +3243,11 @@ pub fn check_least_args(args: &[Value], expected: usize) -> YsResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::{
-        error::YsError,
-        rt::{Closure, INTEGERTYPE, Value, YsObject, YsObjectType},
+        rt::Value ,
     };
 
-    fn test_ctor(v: &[Value]) -> Result<Value, YsError> {
-        todo!()
-    }
     #[test]
     fn test_object_types() {
         // let mut tp = &*INTEGERTYPE;

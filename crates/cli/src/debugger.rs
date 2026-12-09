@@ -16,7 +16,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::{
+use ys_core::{
     disassembler,
     module::{Function, LocalName},
     rt::{CallFrame, Frame, VT_CHAR, VT_STR, VT_STRING, Value, YsCallFrame},
@@ -1313,7 +1313,7 @@ impl CliDebugger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::{DebugInfo, ExceptionTable, Function, LineEntry};
+    use ys_core::module::{DebugInfo, ExceptionTable, Function, LineEntry};
 
     fn func() -> Function {
         let mut f = Function::new(

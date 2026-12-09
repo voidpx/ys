@@ -231,7 +231,6 @@ unsafe impl Sync for Heap {}
 
 #[cfg(test)]
 mod tests {
-    use crate::heap::Heap;
 
     #[test]
     fn test_allocations() {

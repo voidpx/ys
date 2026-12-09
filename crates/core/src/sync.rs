@@ -1,11 +1,19 @@
 use std::{
-    cell::UnsafeCell, collections::{HashMap, VecDeque}, sync::{Arc, LazyLock, Mutex},
+    cell::UnsafeCell,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use ys_macros::{native_module, ys_type};
 
 use crate::{
-    module::{ExFunction, ExModule}, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, VT_OPAQUE, Value, YsObject, YsObjectType, YsResult, check_args, check_least_args}, runtime_error, utility::do_on_err, vm::YsVM, yr::WaitQueue,
+    module::{ExFunction, ExModule},
+    native::NATIVE_MODULE_INTERPRETER,
+    rt::{CallResult, VT_OPAQUE, Value, YsObject, YsObjectType, YsResult, check_args},
+    runtime_error,
+    utility::do_on_err,
+    vm::YsVM,
+    yr::WaitQueue,
 };
 
 pub struct Channel {
@@ -28,7 +36,7 @@ impl Channel {
             rwq: UnsafeCell::new(WaitQueue::new()),
             wwq: UnsafeCell::new(WaitQueue::new()),
             q: UnsafeCell::new(VecDeque::with_capacity(cap)),
-            closed: false
+            closed: false,
         }
     }
 
@@ -85,16 +93,12 @@ impl Channel {
 
     pub fn len(&self) -> usize {
         let _lock = self.lock.lock().unwrap();
-        unsafe {
-            &*self.q.get()
-        }.len()
+        unsafe { &*self.q.get() }.len()
     }
-
 }
 
 #[ys_type(Channel, "Channel")]
 impl ChannelType {
-
     #[method]
     fn send(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
@@ -102,7 +106,12 @@ impl ChannelType {
         if ch.closed {
             return Err(runtime_error!("Unable to send to closed channel"));
         }
-        let r = do_on_err(|| ch.enqueue(args[0].get()), || {args[0].put();})?;
+        let r = do_on_err(
+            || ch.enqueue(args[0].get()),
+            || {
+                args[0].put();
+            },
+        )?;
         if !r {
             return Ok(CallResult::Restart);
         }
@@ -153,14 +162,12 @@ impl ChannelType {
         o.close();
         size_of_val(&*b)
     }
-    
 }
 
 pub struct Sync;
 
 #[native_module]
 impl Sync {
-
     #[native("Channel")]
     fn new_channel(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
         let mut cap = 16usize;
@@ -172,4 +179,3 @@ impl Sync {
         Ok(CallResult::Return(Some(v)))
     }
 }
-
