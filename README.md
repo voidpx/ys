@@ -35,6 +35,13 @@ println(fib(20))   // → 6765
 ## Quick Start
 
 ```bash
+
+# build everything and the vscode extension(but not install)
+just build
+
+# build everything and install the vscode extension(LSP and DAP)
+just install-ext
+
 # Build
 cargo build --release
 
