@@ -4,7 +4,7 @@ default:
 
 ext_dir := "editors/vscode"
 
-bin_dap := "ys-dap"
+bin := "ys"
 bin_lsp := "ys-lsp"
 
 ext_name := "ys-lang"
@@ -12,7 +12,7 @@ ext_name := "ys-lang"
 rust:
     cargo build --release
     mkdir -p {{ext_dir}}/bin
-    cp target/release/{{bin_dap}} target/release/{{bin_lsp}} {{ext_dir}}/bin/
+    cp target/release/{{bin}} target/release/{{bin_lsp}} {{ext_dir}}/bin/
 
 # Install JS deps and compile the extension's TypeScript
 ext:

@@ -1,3 +1,4 @@
+import { log } from 'console';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -29,6 +30,7 @@ function serverCandidates(): string[] {
   const candidates: string[] = [];
   for (const root of roots) {
     for (const bin of binaries) {
+      candidates.push(path.join(root, 'bin', bin));
       candidates.push(path.join(root, 'target', 'release', bin));
       candidates.push(path.join(root, 'target', 'debug', bin));
       candidates.push(path.join(root, 'ys-lsp', 'target', 'release', bin));
@@ -50,6 +52,7 @@ function resolveServerPath(): string {
   for (const candidate of serverCandidates()) {
     try {
       if (fs.existsSync(candidate)) {
+        log(`Found ys-lsp executable: ${candidate} `);
         return candidate;
       }
     } catch {
@@ -74,6 +77,7 @@ function ysCandidates(): string[] {
   const candidates: string[] = [];
   for (const root of roots) {
     for (const bin of binaries) {
+      candidates.push(path.join(root, 'bin', bin));
       candidates.push(path.join(root, 'target', 'release', bin));
       candidates.push(path.join(root, 'target', 'debug', bin));
       candidates.push(path.join(root, 'ys', 'target', 'release', bin));
@@ -95,6 +99,7 @@ function resolveYsPath(): string {
   for (const candidate of ysCandidates()) {
     try {
       if (fs.existsSync(candidate)) {
+        log(`Found ys executable: ${candidate} `);
         return candidate;
       }
     } catch {
