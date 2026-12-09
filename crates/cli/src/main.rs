@@ -1,26 +1,27 @@
-mod repl;
-mod debugger;
 mod dap;
+mod debugger;
+mod repl;
 
-use ys_core::{
-    assembler, bench, builtin, compiler, disassembler, vm,
-};
+use ys_core::{assembler, bench, builtin, compiler, disassembler, vm};
 
 use std::collections::HashMap;
 // use std::os::unix::thread;
 // use std::thread::{sleep, spawn};
 // use std::time::Duration;
-use std::{fs, io::Read};
 use std::path::PathBuf;
 use std::process;
+use std::{fs, io::Read};
 
 use clap::{Parser, Subcommand};
 use rustyline::history::FileHistory;
 
+use repl::{Repl, ReplControl};
 use ys_core::parser::Expr;
 use ys_core::rt::Value;
-use ys_core::{lexer::{Lexer, Token}, parser::Stmt::{self, ExprStmt}};
-use repl::{Repl, ReplControl};
+use ys_core::{
+    lexer::{Lexer, Token},
+    parser::Stmt::{self, ExprStmt},
+};
 
 /// Y scripting language interpreter and toolchain.
 #[derive(Parser)]
@@ -46,14 +47,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start the interactive REPL.
-    Repl {
-        file: Option<PathBuf>
-    },
+    Repl { file: Option<PathBuf> },
 
     /// Compile a YS source file to textual assembly.
     Compile {
         /// Path to the YS source file (.ys).
         file: PathBuf,
+        
+        #[arg(short = 'o', long = "out", value_name = "Output file")]
+        out: Option<PathBuf>,
     },
 
     /// Assemble a textual assembly file into bytecode (.ybc).
@@ -126,9 +128,7 @@ enum Command {
     },
 
     /// run as DAP
-    Dap {
-        file: Option<PathBuf>,
-    },
+    Dap { file: Option<PathBuf> },
 }
 
 /// Shared VM execution: set up debug / GC threshold, run, print dump.
@@ -147,16 +147,17 @@ fn run_ys_file(path: &str, debug: bool) {
 
 /// Run a `.ys` or `.ybc` file under the interactive CLI debugger.
 fn run_debug(path: &str, stop_on_entry: bool, break_at: &[u32]) {
-    let dbg: &'static debugger::CliDebugger = Box::leak(Box::new(
-        debugger::CliDebugger::new(stop_on_entry, Some(path.to_string()), break_at),
-    ));
+    let dbg: &'static debugger::CliDebugger = Box::leak(Box::new(debugger::CliDebugger::new(
+        stop_on_entry,
+        Some(path.to_string()),
+        break_at,
+    )));
     let mut config = vm::YsVMConfig::new(false, false);
     config.debugger = Some(dbg);
     let vm = vm::YsVM::new(config);
     let code = vm.run(path);
     std::process::exit(code as i32);
 }
-
 
 // memory allocation debug
 
@@ -183,7 +184,6 @@ fn run_debug(path: &str, stop_on_entry: bool, break_at: &[u32]) {
 // static A: Counting = Counting;
 
 fn main() {
-
     // spawn(|| {
 
     //     loop {
@@ -193,7 +193,6 @@ fn main() {
     //         println!("memory allocated: {}, deallocated: {}, diff: {}", a, d, a-d);
     //     }
     // });
-
 
     let cli = Cli::parse();
     let debug = cli.debug;
@@ -216,8 +215,11 @@ fn main() {
             };
             run_repl(debug, f);
         }
-        Some(Command::Compile { file }) => {
-            match compiler::compile_file(&file.to_string_lossy()) {
+        Some(Command::Compile { file, out }) => {
+            let o = out.as_ref().map(|p| unsafe {
+                std::mem::transmute::<&str, &'static str>(&p.to_string_lossy())
+            });
+            match compiler::compile_file(&file.to_string_lossy(), o) {
                 Ok(_) => {
                     //println!("{}", assembly);
                 }
@@ -326,9 +328,7 @@ fn main() {
         }) => {
             run_debug(&file.to_string_lossy(), !*no_stop, break_at);
         }
-        Some(Command::Dap {
-            file,
-        }) => {
+        Some(Command::Dap { file }) => {
             dap::run(file.as_ref().map(|p| p.to_string_lossy().to_string()));
         }
         Some(Command::Disasm { file }) => {
@@ -503,11 +503,8 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
 
             // `obj.` / `obj.part` is member access and always completes.
             let member = prefix.ends_with('.');
-            let at_word_start = start == 0
-                || prefix
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
+            let at_word_start =
+                start == 0 || prefix.chars().next_back().is_some_and(char::is_whitespace);
             let at_word_end = line[pos.min(line.len())..]
                 .chars()
                 .next()
@@ -746,7 +743,7 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
     println!();
 
     // let mut source = String::new(); // persistent declarations
-    
+
     #[derive(Debug)]
     struct Interaction<'a> {
         rl: &'a mut rustyline::Editor<YsHelper, FileHistory>,
@@ -755,7 +752,7 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
         declared: Rc<RefCell<Vec<String>>>,
         members: Rc<RefCell<HashMap<String, Vec<String>>>>,
     }
-    
+
     unsafe impl<'a> Sync for Interaction<'a> {}
     unsafe impl<'a> Send for Interaction<'a> {}
 
@@ -766,7 +763,7 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
         let mut closed_brakets: u32 = 0;
         let mut open_parens: u32 = 0;
         let mut closed_parens: u32 = 0;
-        
+
         for t in tokens {
             match &t.0 {
                 Token::LBrace => open_braces += 1,
@@ -778,8 +775,9 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
                 _ => {}
             }
         }
-        open_braces == closed_braces && open_brakets == closed_brakets && open_parens == closed_parens
-
+        open_braces == closed_braces
+            && open_brakets == closed_brakets
+            && open_parens == closed_parens
     }
 
     /// Indentation for the next line of a multi-line entry: the previous
@@ -838,8 +836,10 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
 
         fn init_program(&mut self, f: &str) -> Result<Vec<Stmt>, String> {
             let mut src = String::new();
-            fs::File::open(f).map_err(|e| e.to_string())?
-            .read_to_string(&mut src).map_err(|e| e.to_string())?;
+            fs::File::open(f)
+                .map_err(|e| e.to_string())?
+                .read_to_string(&mut src)
+                .map_err(|e| e.to_string())?;
             self.compile(&src)
         }
 
@@ -854,11 +854,9 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
         fn save_parser_state(&mut self, p: &ys_core::parser::Parser) {
             self.parser.lambda_counter = p.lambda_counter;
         }
-
     }
-    
-    impl<'a> ReplControl for Interaction<'a> {
 
+    impl<'a> ReplControl for Interaction<'a> {
         fn init_program(&mut self) -> Vec<Stmt> {
             if let Some(f) = self.init_file {
                 self.init_program(f).unwrap_or_else(|e| {
@@ -876,7 +874,7 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
             let prompt_more = "...";
             let mut prompt = prompt_normal;
             let mut open_block = false; // previous line ended with `{`
-            
+
             let mut err = None;
             if let Ok(r) = ret {
                 if !r.is_null() {
@@ -886,7 +884,6 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
                 err = Some(ret.unwrap_err());
             }
             loop {
-
                 if let Some(e) = err.take() {
                     eprintln!("{}", e);
                     buffer.clear();
@@ -953,13 +950,14 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
                         prompt = prompt_normal;
                         continue;
                     }
-                    Err(ReadlineError::Eof) => {break;}
+                    Err(ReadlineError::Eof) => {
+                        break;
+                    }
                     Err(e) => {
                         eprintln!("read error: {}", e);
                         break;
                     }
                 };
-
             }
             self.rl.save_history(".ys_history").unwrap();
             None
@@ -973,7 +971,6 @@ fn run_repl(_debug: bool, file: Option<&'static str>) {
         members.clone(),
     ))));
     _ = repl.run();
-
 }
 
 /// Collect names declared by `stmts` (including nested blocks) for autocomplete,
@@ -990,7 +987,11 @@ fn collect_declared_names(
         }
     }
 
-    fn add_members(name: &str, fields: &[(Expr, Expr)], members: &mut HashMap<String, Vec<String>>) {
+    fn add_members(
+        name: &str,
+        fields: &[(Expr, Expr)],
+        members: &mut HashMap<String, Vec<String>>,
+    ) {
         let keys = members.entry(name.to_string()).or_default();
         for (key, _) in fields {
             if let Expr::Ident(k) = key {
@@ -1033,7 +1034,9 @@ fn collect_declared_names(
                     collect_declared_names(block, names, members);
                 }
             }
-            Stmt::For { var, var2, body, .. } => {
+            Stmt::For {
+                var, var2, body, ..
+            } => {
                 add(var, names);
                 if let Some(var2) = var2 {
                     add(var2, names);

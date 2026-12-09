@@ -38,7 +38,7 @@ impl ModuleLoader for YsModuleLoader {
     fn resolve(&self, path: &str) -> Result<Box<dyn Read>, YsError> {
         let p: String;
         if path.ends_with(".ys") {
-            p = compile_file(path).map_err(
+            p = compile_file(path, None).map_err(
                 |e| crate::compile_error!("{}", e.to_string()))?;
         } else {
             p = path.to_string();

@@ -1,5 +1,5 @@
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::lexer::{Lexer};
 use crate::parser::Parser ;
@@ -29,24 +29,26 @@ pub fn compile(name: &str, source: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn compile_file(path: &str) -> Result<String, String> {
+pub fn compile_file(path: &str, out: Option<&str>) -> Result<String, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;
     let bytes = compile(path, &source)?;
     let p = Path::new(path);
-    let parent = p
-    .parent()
-    .ok_or_else(|| format!("Unable to get parent directory: {}", path))?;
+    let ybc_file: PathBuf = if let Some(o) = out {
+        o.into()
+    } else {
 
-    let dir = parent.join("__ybc__");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Unable to create directory '{}': {}", dir.display(), e))?;
-
-    let stem = p
-        .file_stem()
-        .ok_or_else(|| format!("Unable to get file name: {}", path))?;
-
-    let ybc_file = dir.join(stem).with_extension("ybc");
+        let parent = p
+        .parent()
+        .ok_or_else(|| format!("Unable to get parent directory: {}", path))?;
+        let d = parent.join("__ybc__");
+        std::fs::create_dir_all(&d)
+            .map_err(|e| format!("Unable to create directory '{}': {}", d.display(), e))?;
+        let stem = p
+            .file_stem()
+            .ok_or_else(|| format!("Unable to get file name: {}", path))?;
+        d.join(stem).with_extension("ybc")
+    };
 
     std::fs::write(&ybc_file, bytes)
         .map_err(|e| {
