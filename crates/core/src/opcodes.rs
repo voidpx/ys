@@ -2,15 +2,15 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OpCode {
-    // ── Misc / Control ──
+    // -- Misc / Control --
     NOP = 0x00,
     HALT = 0x01,
 
-    // ── Stack ──
+    // -- Stack --
     POP = 0x02,
     DUP = 0x03,
 
-    // ── Constants & Variables ──
+    // -- Constants & Variables --
     CONST = 0x04,
     CONST_0 = 0x05,
     CONST_1 = 0x06,
@@ -30,24 +30,24 @@ pub enum OpCode {
 
     CONST_NULL = 0x12,
 
-    // ── load/store --
+    // -- load/store --
     LOAD = 0x13,
     STORE = 0x14,
     LOAD_UPVALUE = 0x15,
     STORE_UPVALUE = 0x16,
 
-    // ── Arithmetic ──
+    // -- Arithmetic --
     ADD = 0x17,
     SUB = 0x18,
     MUL = 0x19,
     DIV = 0x1A,
     MOD = 0x1B,
 
-    // ── Comparison ──
+    // -- Comparison --
     EQ = 0x1C,
     LT = 0x1D,
 
-    // ── Bitwise / Logical ──
+    // -- Bitwise / Logical --
     AND = 0x1E,
     OR = 0x1F,
     XOR = 0x20,
@@ -55,36 +55,36 @@ pub enum OpCode {
     SHL = 0x22,
     SHR = 0x23,
 
-    // ── Logical shift ──
+    // -- Logical shift --
     /// `>>>` logical (unsigned) shift right.
     LSHR = 0x24,
 
-    // ── Control Flow ──
+    // -- Control Flow --
     JMP = 0x25,
     JZ = 0x26,
     CALL = 0x27,
     RET = 0x28,
 
-    // ── Make closures ──
+    // -- Make closures --
     CLOSURE = 0x29,
 
-    // ── Objects ──
+    // -- Objects --
     NEW_OBJ = 0x2A,
     GET_ATTR = 0x2B,
     SET_ATTR = 0x2C,
 
     EXIT_BLOCK = 0x2D,
 
-    // ── Arrays ──
+    // -- Arrays --
     NEW_ARRAY = 0x2E,
 
-    // ── Exceptions ──
+    // -- Exceptions --
     THROW = 0x33,
     
     CALL_FINALLY = 0x34,
     EXIT_FINALLY = 0x35,
     
-    // ── Ranges & Iterators ──
+    // -- Ranges & Iterators --
     /// `a .. b` (exclusive): pop end, pop start, push RangeRef.
     RANGE = 0x36,
     /// Pop an iterable, push a fresh IteratorRef over it.
@@ -94,7 +94,7 @@ pub enum OpCode {
     // Y routine
     YR = 0x3B,
     AWAIT = 0x3C,
-    // ── Modules ──
+    // -- Modules --
     LOAD_MODULE = 0x40,
 
 }
@@ -169,13 +169,13 @@ impl TryFrom<u8> for OpCode {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            // ── Misc / Control ──
+            // -- Misc / Control --
             0x00 => Ok(OpCode::NOP),
             0x01 => Ok(OpCode::HALT),
-            // ── Stack ──
+            // -- Stack --
             0x02 => Ok(OpCode::POP),
             0x03 => Ok(OpCode::DUP),
-            // ── Constants & Variables ──
+            // -- Constants & Variables --
             0x04 => Ok(OpCode::CONST),
             0x05 => Ok(OpCode::CONST_0),
             0x06 => Ok(OpCode::CONST_1),
@@ -196,16 +196,16 @@ impl TryFrom<u8> for OpCode {
             0x14 => Ok(OpCode::STORE),
             0x15 => Ok(OpCode::LOAD_UPVALUE),
             0x16 => Ok(OpCode::STORE_UPVALUE),
-            // ── Arithmetic ──
+            // -- Arithmetic --
             0x17 => Ok(OpCode::ADD),
             0x18 => Ok(OpCode::SUB),
             0x19 => Ok(OpCode::MUL),
             0x1A => Ok(OpCode::DIV),
             0x1B => Ok(OpCode::MOD),
-            // ── Comparison ──
+            // -- Comparison --
             0x1C => Ok(OpCode::EQ),
             0x1D => Ok(OpCode::LT),
-            // ── Bitwise / Logical ──
+            // -- Bitwise / Logical --
             0x1E => Ok(OpCode::AND),
             0x1F => Ok(OpCode::OR),
             0x20 => Ok(OpCode::XOR),
@@ -214,27 +214,27 @@ impl TryFrom<u8> for OpCode {
             0x23 => Ok(OpCode::SHR),
             0x24 => Ok(OpCode::LSHR),
 
-            // ── Control Flow ──
+            // -- Control Flow --
             0x25 => Ok(OpCode::JMP),
             0x26 => Ok(OpCode::JZ),
             0x27 => Ok(OpCode::CALL),
             0x28 => Ok(OpCode::RET),
-            // ── Closures ──
+            // -- Closures --
             0x29 => Ok(OpCode::CLOSURE),
-            // ── Objects ──
+            // -- Objects --
             0x2A => Ok(OpCode::NEW_OBJ),
             0x2B => Ok(OpCode::GET_ATTR),
             0x2C => Ok(OpCode::SET_ATTR),
 
             0x2D => Ok(OpCode::EXIT_BLOCK),
 
-            // ── Arrays ──
+            // -- Arrays --
             0x2E => Ok(OpCode::NEW_ARRAY),
-            // ── Exceptions ──
+            // -- Exceptions --
             0x33 => Ok(OpCode::THROW),
             0x34 => Ok(OpCode::CALL_FINALLY),
             0x35 => Ok(OpCode::EXIT_FINALLY),
-            // ── Ranges & Iterators ──
+            // -- Ranges & Iterators --
             0x36 => Ok(OpCode::RANGE),
 
             0x39 => Ok(OpCode::ITER_NEW),
@@ -242,7 +242,7 @@ impl TryFrom<u8> for OpCode {
             // YR
             0x3B => Ok(OpCode::YR),
             0x3C => Ok(OpCode::AWAIT),
-            // ── Modules ──
+            // -- Modules --
             0x40 => Ok(OpCode::LOAD_MODULE),
             _ => Err(format!("Invalid opcode: 0x{:02X}", value)),
         }

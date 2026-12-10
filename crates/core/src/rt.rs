@@ -2056,6 +2056,7 @@ impl YrType {
 type Str = &'static str;
 #[ys_type(Str, "StringRef", VT_STR)]
 impl StrType {
+
     #[method("=")]
     pub fn equal(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;

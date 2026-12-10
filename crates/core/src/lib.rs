@@ -5,7 +5,6 @@
 //! the lexer, parser, code generator, module format and VM.
 
 pub mod assembler;
-pub mod builtin;
 pub mod codegen;
 pub mod compiler;
 pub mod disassembler;
@@ -18,12 +17,15 @@ pub mod lexer;
 pub mod mloader;
 pub mod module;
 pub mod native;
-pub mod net;
 pub mod opcodes;
-pub mod os;
 pub mod parser;
 pub mod rt;
 pub mod sync;
 pub mod utility;
 pub mod vm;
 pub mod yr;
+pub mod modules;
+pub use modules::builtin;
+pub use modules::os;
+pub use modules::net;
+pub use modules::json;
