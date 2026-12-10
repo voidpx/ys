@@ -8,7 +8,7 @@ use std::{
 use ys_macros::ys_type;
 
 use crate::{
-    argument_error, endofiter_error, error::YsError, gc, heap::Node, index_out_of_bounds_error, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, utility::do_after, vm::{YsVM, cur_vm, cur_yr}, vm_error, yr::YsRoutine,
+    argument_error, endofiter_error, error::YsError, gc, heap::Node, index_out_of_bounds_error, module::{Function, Module}, runtime_error, stack_underflow_error, type_error, utility::{do_after, do_on_err}, vm::{YsVM, cur_vm, cur_yr}, vm_error, yr::YsRoutine,
 };
 
 #[derive(Debug)]
@@ -1394,6 +1394,7 @@ pub enum Frame {
 
 #[derive(Debug, Clone)]
 pub struct CallFrame {
+    pub callable: Value,
     pub local_variables: Vec<(Value, Value)>,
     pub frame: Frame,
     pub stack_bp: usize,
@@ -1403,10 +1404,10 @@ impl CallFrame {
     /// consumes args & callable
     pub fn new(
         vm: &Arc<YsVM>,
+        callable: Value,
         args: Vec<Value>,
-        callable: Callable,
         stack_bp: usize,
-    ) -> Result<Self, YsError> {
+    ) -> YsResult<Self> {
         let mut loc = Vec::with_capacity(args.len());
         for v in &args {
             loc.push((*v, Value::null())); // not referenced by any inner closure initially
@@ -1418,7 +1419,14 @@ impl CallFrame {
             upvalues: Vec<Value>,
         }
 
-        let f = match callable {
+        let cleanup = || {
+            callable.put();
+            args.iter().for_each(|a| { a.put(); } );
+        };
+
+        let call = do_on_err(|| callable.get_callable(), || cleanup())?;
+
+        let f = match call {
             Callable::Func(f) => FrameInfo {
                 closure: None,
                 func: f,
@@ -1426,7 +1434,7 @@ impl CallFrame {
                 upvalues: Vec::new(),
             },
             Callable::Closure(c) => {
-                let closure = c.get_closure()?;
+                let closure = c.get_closure().unwrap();
                 FrameInfo {
                     closure: Some(c),
                     func: closure.func,
@@ -1444,7 +1452,7 @@ impl CallFrame {
                         upvalues: Vec::new(),
                     },
                     MethodCallable::Closure(c) => {
-                        let closure = c.get_closure()?;
+                        let closure = c.get_closure().unwrap();
                         FrameInfo {
                             closure: Some(c),
                             func: closure.func,
@@ -1463,7 +1471,7 @@ impl CallFrame {
                             .find(|(_, i)| **i == m)
                             .ok_or_else(|| {
                                 vm_error!("Method not found, index: {}, type: {}", m, t.name)
-                            })?
+                            }).unwrap()
                             .0;
                         let frame = Frame::NativeMethodFrame(NativeMethodFrame {
                             this,
@@ -1471,6 +1479,7 @@ impl CallFrame {
                             func_name: fname,
                         });
                         return Ok(Self {
+                            callable,
                             local_variables: loc,
                             frame,
                             stack_bp,
@@ -1483,7 +1492,7 @@ impl CallFrame {
             loc.insert(0, (v, Value::null()));
         }
 
-        let mut module = vm.get_module(f.func.module_idx as usize)?;
+        let mut module = vm.get_module(f.func.module_idx as usize).unwrap();
         let mut func = module
             .module
             .get_function(f.func.func_idx as usize)
@@ -1503,7 +1512,7 @@ impl CallFrame {
             let bm = m.0.module;
             let bf = bm
                 .load_function(&func.name)
-                .ok_or_else(|| runtime_error!("No builtin function found: {}", &func.name))?;
+                .ok_or_else(|| runtime_error!("No builtin function found: {}", &func.name)).unwrap();
             if bm.ex_module.is_none() {
                 return Err(vm_error!(
                     "No interpreter for native function: {}",
@@ -1517,6 +1526,7 @@ impl CallFrame {
         }
 
         Ok(CallFrame {
+            callable,
             local_variables: loc,
             frame: Frame::YsCallFrame(YsCallFrame {
                 closure: f.closure,

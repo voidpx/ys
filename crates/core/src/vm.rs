@@ -460,7 +460,7 @@ impl YsVM {
         r.state()
             .call_stack
             .frames
-            .push(CallFrame::new(self, args, c, 0)?);
+            .push(CallFrame::new(self, callable, args, 0)?);
         self.ys_routines.do_mut(
             |yl| {
                 yl.insert(id, r.clone());
@@ -930,6 +930,105 @@ impl YsVM {
         l.insert(t.id(), t.clone());
     }
 
+    // fn call_func0(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
+    //     let cr = cur_yr();
+    //     if cr.is_none() {
+    //         return self.call_func(callable, args);
+    //     }
+    //     let cr = cr.unwrap();
+
+    //     let cs = &mut cr.state().call_stack;
+    //     let bp = cr.state().stack.len();
+    //     let f = CallFrame::new(self, callable, args, bp)?;
+    //     cs.frames.push(f);
+
+
+    //     loop {
+    //         {
+    //             if self.gc.gc_requested.load(Relaxed) {
+    //                 // put it back into the runq, resume after gc completes
+    //                 self.runq.enqueue(yr.clone());
+    //                 return Ok(());
+    //             }
+    //             if let Some(d) = self.config.debugger
+    //                 && matches!(
+    //                     r.call_stack.get_current_frame(),
+    //                     Some(cf) if matches!(cf.frame, Frame::YsCallFrame(_))
+    //                 )
+    //             {
+    //                 d.before_instruction(DebugContext {
+    //                     vm: self,
+    //                     yr: &yr,
+    //                     call_stack: &mut r.call_stack,
+    //                     stack: &mut r.stack,
+    //                 });
+    //             }
+    //             let ret = self.step(&mut r.stack, &mut r.call_stack);
+    //             steps += 1;
+
+    //             if let Ok(b) = ret {
+    //                 match b {
+    //                     StepResult::Return => {
+    //                         if self.handle_interactive(&yr, &mut r.call_stack, &mut r.stack, None) {
+    //                             continue;
+    //                         }
+    //                         self.pop_frame(&mut r.call_stack, &mut r.stack, true);
+    //                         if r.call_stack.frames.is_empty() {
+    //                             self.exit_yr(&yr, r, None);
+    //                             return Ok(()); // routine completed
+    //                         }
+    //                     }
+    //                     StepResult::Yield => {
+    //                         // volentarily yielding, step() handles the wait state/requeue, just return here
+    //                         return Ok(()); // yield to next routine
+    //                     }
+    //                     _ => {}
+    //                 }
+    //             } else if let Err(e) = ret {
+    //                 if !self.handle_exception(&mut r.call_stack, &mut r.stack, e.clone()) {
+    //                     if self.handle_interactive(
+    //                         &yr,
+    //                         &mut r.call_stack,
+    //                         &mut r.stack,
+    //                         Some(e.clone()),
+    //                     ) {
+    //                         continue;
+    //                     }
+    //                     self.exit_yr(&yr, r, Some(e.clone()));
+    //                     return Err(e);
+    //                 }
+    //             }
+    //             if !no_yield && steps >= self.config.sched_quota && self.runq.yrs.load(Relaxed) > 0
+    //             {
+    //                 self.runq.enqueue(yr.clone());
+    //                 return Ok(()); // yield to next routine
+    //             }
+    //         }
+    //     }
+
+    //     loop {
+    //         let is_this = yr.id == id;
+    //         self.run_yr(yr.clone(), is_this)?;
+    //         if is_this {
+    //             let _r = yr.lock();
+    //             let s = yr.state();
+    //             if s.state == Stopped {
+    //                 let ret;
+    //                 if let Some(ref e) = s.error {
+    //                     ret = Err(e.clone());
+    //                 } else {
+    //                     ret = Ok(CallResult::Return(s.ret_value.map(|v| v.get())));
+    //                 }
+    //                 self.remove_yr(yr.id);
+    //                 return ret;
+    //             }
+    //         }
+    //         yr = self.runq.next_yr();
+    //     }
+
+    //     todo!()
+    // }
+
     pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let mut yr = self.new_yr(callable, args, false)?;
         let id = yr.id;
@@ -966,19 +1065,7 @@ impl YsVM {
     }
 
     pub fn remove_yr(&self, id: u64) {
-        let r = self.ys_routines.do_mut(|m| m.remove(&id), Notify::All);
-        if let Some(y) = r {
-            // we must be the only onwer here
-            let s = y.state();
-            s.callable.put();
-            s.callable = Value::null();
-            s.args.iter().for_each(|v| {
-                v.put();
-            });
-            if let Some(ret) = s.ret_value {
-                ret.put();
-            }
-        }
+        self.ys_routines.do_mut(|m| m.remove(&id), Notify::All);
     }
 
     fn exit_yr(&self, r: &Arc<YsRoutine>, s: &mut YrExecState, error: Option<YsError>) {
@@ -1039,6 +1126,7 @@ impl YsVM {
             && cs.len() == 1
             && self.config.interactive.is_some()
         {
+            let mut rh = Value::null();
             let ret = if let Some(e) = error {
                 Err(e)
             } else {
@@ -1047,11 +1135,15 @@ impl YsVM {
                 } else {
                     stack.pop().unwrap()
                 };
+                rh = r;
                 Ok(r)
             };
             stack.clear();
             let im = self.config.interactive.unwrap();
             let nfidx = im.next(ret);
+
+            rh.put(); // release
+
             if let Some(fi) = nfidx {
                 // resume: reset ip, module & function
                 let frame = cs.frames.last_mut().unwrap();
@@ -1592,7 +1684,7 @@ impl YsVM {
                     let r = self.new_yr(callable, args, true)?;
                     stack.push(Value::yr(r.id)); // one rc for the var, one for it's running lifetime
                 } else {
-                    let f = CallFrame::new(self, args, callable.get_callable()?, stack.len())?;
+                    let f = CallFrame::new(self, callable, args, stack.len())?;
                     call_stack.frames.push(f);
                 }
             }

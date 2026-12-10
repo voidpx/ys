@@ -74,6 +74,19 @@ pub struct YsRoutine {
     pub rc: AtomicU64,
 }
 
+impl Drop for YsRoutine {
+    fn drop(&mut self) {
+        let s = self.state();
+        s.callable.put();
+        s.args.iter().for_each(|v| {
+            v.put();
+        });
+        if let Some(ret) = s.ret_value {
+            ret.put();
+        }
+    }
+}
+
 unsafe impl Sync for YsRoutine {}
 unsafe impl Send for YsRoutine {}
 
