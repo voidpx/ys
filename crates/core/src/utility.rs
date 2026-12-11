@@ -175,13 +175,15 @@ pub fn do_with_cur_yr_unlocked<F, R>(f: F) -> R
 where F: FnOnce() -> R
 {
     let cyr = cur_yr();
-    if let Some(r) = cyr.as_ref() {
-        r.unlock(); // release lock so others can read
-    }
+    let was_locked = if let Some(r) = cyr.as_ref() {
+        r.unlock() // release lock so others can read
+    } else {
+        false
+    };
     let ret = f();
 
-    if let Some(r) = cyr {
-        r.lock_and_hold(); // release lock so others can read
+    if was_locked {
+        cyr.unwrap().lock_and_hold(); // release lock so others can read
     }
 
     ret

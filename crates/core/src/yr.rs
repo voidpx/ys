@@ -135,12 +135,9 @@ impl YsRoutine {
         self.state().lock = Some(unsafe { std::mem::transmute(lock) });
     }
 
-    // pub fn unhold_lock(&self) -> MutexGuard<'_, ()> {
-    //     self.state().lock.take().unwrap()
-    // }
-
-    pub fn unlock(&self) {
-        let _lock = self.state().lock.take().unwrap();
+    pub fn unlock(&self) -> bool {
+        let lock = self.state().lock.take();
+        lock.is_some()
         // drop
     }
 
@@ -158,7 +155,7 @@ impl YsRoutine {
             let _lock = self.lock();
             assert!(self.state().state == Waiting);
         }
-        cur_vm().runq.enqueue(self.clone());
+        cur_vm().enqueue(self.clone());
     }
 
     /// lock() was held when entering
@@ -223,7 +220,7 @@ pub struct YrWait {
 
 impl YrWait {
     pub fn wakeup(self) {
-        cur_vm().runq.enqueue(self.yr);
+        cur_vm().enqueue(self.yr);
     }
 }
 

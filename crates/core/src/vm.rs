@@ -1,6 +1,7 @@
 use std::{
     cell::{RefCell, UnsafeCell},
     collections::{HashMap, VecDeque},
+    num::NonZero,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock,
         atomic::{
@@ -13,17 +14,34 @@ use std::{
 };
 
 use crate::{
-    argument_error, builtin, error::{
+    argument_error, builtin,
+    error::{
         YsError,
         YsErrorKind::{CustomError, RuntimeError, VMError},
-    }, event::start_event_poller, file, gc, heap::Heap, json, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, net, opcodes::OpCode, os, rt::{
+    },
+    event::start_event_poller,
+    file, gc,
+    heap::Heap,
+    json,
+    mloader::{ModuleLoader, YS_MLOADER},
+    module::{Constant, ExceptionEntry, Function, Module},
+    native::{self, NATIVE_MODULE_LOADER},
+    net,
+    opcodes::OpCode,
+    os,
+    rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range,
         Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    }, runtime_error, sync, type_error, utility::{
+    },
+    runtime_error, sync, type_error,
+    utility::{
         Monitored,
         Notify::{self},
         do_after, do_on_err, do_with_cur_yr_unlocked,
-    }, vm::YsThreadState::{Parked, Running}, vm_error, yr::{
+    },
+    vm::YsThreadState::{Parked, Running},
+    vm_error,
+    yr::{
         YrExecState,
         YrState::{self, Runnable, Stopped, Waiting},
         YsRoutine,
@@ -37,7 +55,6 @@ pub type FuncId = usize;
 /// executing, next() should extend the module and return the next function index and the vm will continue
 /// executing that function, and go back again after finishing.
 pub trait InteractiveModule: Send + Sync + std::fmt::Debug {
-
     /// Inform of the current result and returns the next function to execute
     fn next(&self, ret: EvalResult) -> Option<FuncId>;
 }
@@ -272,7 +289,7 @@ pub fn set_cur_yr(yr: Option<Arc<YsRoutine>>) {
 pub struct RunQueue {
     q: Mutex<VecDeque<Arc<YsRoutine>>>,
     cond: Condvar,
-    yrs: AtomicU64,
+    count: AtomicU64,
     waiters: AtomicU32,
 }
 
@@ -281,7 +298,7 @@ impl RunQueue {
         RunQueue {
             q: Mutex::new(VecDeque::new()),
             cond: Condvar::new(),
-            yrs: AtomicU64::new(0),
+            count: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
         }
     }
@@ -305,7 +322,7 @@ impl RunQueue {
             });
             if let Some(i) = found {
                 let yr = l.remove(i).unwrap();
-                self.yrs.fetch_sub(1, Relaxed);
+                self.count.fetch_sub(1, Relaxed);
                 // println!("thread: {} picked yr: {}", ctid, yr.id);
                 return Some(yr);
             } else if !l.is_empty() {
@@ -334,7 +351,7 @@ impl RunQueue {
     }
 
     pub fn next_yr(&self) -> Arc<YsRoutine> {
-        do_with_cur_yr_unlocked(|| self.next_yr_timeout(None).unwrap())
+        self.next_yr_timeout(None).unwrap()
     }
 
     pub fn enqueue(&self, r: Arc<YsRoutine>) {
@@ -342,14 +359,23 @@ impl RunQueue {
         let mut l = self.q.lock().unwrap();
         // println!("enqueueing yr: {}", r.id);
         l.push_back(r);
-        self.yrs.fetch_add(1, Relaxed);
+        self.count.fetch_add(1, Relaxed);
         let vm = cur_vm();
-        if !vm.gc_requested()
-            && self.waiters.load(Acquire) == 0
-            && vm.workers.read().unwrap().len() < thread::available_parallelism().unwrap().get()
-        {
-            // no one is waiting
-            cur_vm().new_worker();
+        if !vm.gc_requested() && self.waiters.load(Acquire) == 0 {
+            // no one was waiting
+            let more_worker = if let Ok(w) = vm.workers.try_read()
+                && w.len()
+                    < thread::available_parallelism()
+                        .unwrap_or_else(|_| NonZero::new(2).unwrap())
+                        .get()
+            {
+                true
+            } else {
+                false
+            };
+            if more_worker {
+                cur_vm().new_worker();
+            }
         }
         self.cond.notify_one();
     }
@@ -396,6 +422,8 @@ enum StepResult {
     Return,   // function return
     Yield,    // yield to other routines
 }
+
+type FrameResult = Value;
 
 impl YsVM {
     pub fn new(config: YsVMConfig) -> Arc<YsVM> {
@@ -471,6 +499,7 @@ impl YsVM {
         if add_to_runq {
             self.runq.enqueue(r.clone());
         }
+
         Ok(r.clone())
     }
 
@@ -834,7 +863,7 @@ impl YsVM {
             }
             let ret = self.runq.next_yr_timeout(Some(Duration::from_millis(10)));
             if let Some(y) = ret {
-                _ = self.run_yr(y, false);
+                _ = self.run_yr(y);
             }
         }
         self.return_value(m.2)
@@ -920,8 +949,8 @@ impl YsVM {
                 do_with_cur_thread(|t| t.worker = true);
                 v.gc.running_workers.fetch_add(1, Relaxed); // one running worker
                 loop {
-                    let y = v.runq.next_yr();
-                    _ = v.run_yr(y, false);
+                    let y = v.next_runnable();
+                    _ = v.run_yr(y);
                 }
             },
             true,
@@ -930,106 +959,37 @@ impl YsVM {
         l.insert(t.id(), t.clone());
     }
 
-    // fn call_func0(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
-    //     let cr = cur_yr();
-    //     if cr.is_none() {
-    //         return self.call_func(callable, args);
-    //     }
-    //     let cr = cr.unwrap();
-
-    //     let cs = &mut cr.state().call_stack;
-    //     let bp = cr.state().stack.len();
-    //     let f = CallFrame::new(self, callable, args, bp)?;
-    //     cs.frames.push(f);
-
-
-    //     loop {
-    //         {
-    //             if self.gc.gc_requested.load(Relaxed) {
-    //                 // put it back into the runq, resume after gc completes
-    //                 self.runq.enqueue(yr.clone());
-    //                 return Ok(());
-    //             }
-    //             if let Some(d) = self.config.debugger
-    //                 && matches!(
-    //                     r.call_stack.get_current_frame(),
-    //                     Some(cf) if matches!(cf.frame, Frame::YsCallFrame(_))
-    //                 )
-    //             {
-    //                 d.before_instruction(DebugContext {
-    //                     vm: self,
-    //                     yr: &yr,
-    //                     call_stack: &mut r.call_stack,
-    //                     stack: &mut r.stack,
-    //                 });
-    //             }
-    //             let ret = self.step(&mut r.stack, &mut r.call_stack);
-    //             steps += 1;
-
-    //             if let Ok(b) = ret {
-    //                 match b {
-    //                     StepResult::Return => {
-    //                         if self.handle_interactive(&yr, &mut r.call_stack, &mut r.stack, None) {
-    //                             continue;
-    //                         }
-    //                         self.pop_frame(&mut r.call_stack, &mut r.stack, true);
-    //                         if r.call_stack.frames.is_empty() {
-    //                             self.exit_yr(&yr, r, None);
-    //                             return Ok(()); // routine completed
-    //                         }
-    //                     }
-    //                     StepResult::Yield => {
-    //                         // volentarily yielding, step() handles the wait state/requeue, just return here
-    //                         return Ok(()); // yield to next routine
-    //                     }
-    //                     _ => {}
-    //                 }
-    //             } else if let Err(e) = ret {
-    //                 if !self.handle_exception(&mut r.call_stack, &mut r.stack, e.clone()) {
-    //                     if self.handle_interactive(
-    //                         &yr,
-    //                         &mut r.call_stack,
-    //                         &mut r.stack,
-    //                         Some(e.clone()),
-    //                     ) {
-    //                         continue;
-    //                     }
-    //                     self.exit_yr(&yr, r, Some(e.clone()));
-    //                     return Err(e);
-    //                 }
-    //             }
-    //             if !no_yield && steps >= self.config.sched_quota && self.runq.yrs.load(Relaxed) > 0
-    //             {
-    //                 self.runq.enqueue(yr.clone());
-    //                 return Ok(()); // yield to next routine
-    //             }
-    //         }
-    //     }
-
-    //     loop {
-    //         let is_this = yr.id == id;
-    //         self.run_yr(yr.clone(), is_this)?;
-    //         if is_this {
-    //             let _r = yr.lock();
-    //             let s = yr.state();
-    //             if s.state == Stopped {
-    //                 let ret;
-    //                 if let Some(ref e) = s.error {
-    //                     ret = Err(e.clone());
-    //                 } else {
-    //                     ret = Ok(CallResult::Return(s.ret_value.map(|v| v.get())));
-    //                 }
-    //                 self.remove_yr(yr.id);
-    //                 return ret;
-    //             }
-    //         }
-    //         yr = self.runq.next_yr();
-    //     }
-
-    //     todo!()
-    // }
-
     pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
+        let cr = cur_yr();
+        if cr.is_none() {
+            return self.call_func0(callable, args);
+        }
+        let mut cr = cr.unwrap();
+
+        let cs = &mut cr.state().call_stack;
+        let bp = cr.state().stack.len();
+        let fi = cs.len();
+        let f = CallFrame::new(self, callable, args, bp)?;
+        cs.frames.push(f);
+
+        let cr_id = cr.id;
+        loop {
+            let is_this = cr_id == cr.id;
+            let ret = self.run_yr0(cr,  if is_this { Some(fi) } else {None});
+            if let Err(e) = ret {
+                return Err(e);
+            }
+            let r = ret.unwrap();
+            if r.is_none() {
+                cr = self.next_runnable();
+            } else {
+                return Ok(CallResult::Return(r));
+            }
+        }
+
+    }
+
+    pub fn call_func0(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let mut yr = self.new_yr(callable, args, false)?;
         let id = yr.id;
 
@@ -1045,9 +1005,9 @@ impl YsVM {
 
         loop {
             let is_this = yr.id == id;
-            self.run_yr(yr.clone(), is_this)?;
+            self.run_yr(yr.clone())?;
             if is_this {
-                let _r = yr.lock();
+                // no lock on yr here
                 let s = yr.state();
                 if s.state == Stopped {
                     let ret;
@@ -1060,7 +1020,7 @@ impl YsVM {
                     return ret;
                 }
             }
-            yr = self.runq.next_yr();
+            yr = self.next_runnable();
         }
     }
 
@@ -1091,8 +1051,23 @@ impl YsVM {
         Value::yr(r.id).put();
     }
 
-    // advances the ys routine until either it returns/yields or it's time to reschedule
-    pub fn run_yr(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
+    fn next_runnable(self: &Arc<Self>) -> Arc<YsRoutine> {
+        // unlock the current yr as runq.next_yr could block
+        let cyr = cur_yr();
+        if let Some(r) = cyr.as_ref() {
+            r.unlock();
+        }
+        self.runq.next_yr()
+    }
+
+    pub fn enqueue(self: &Arc<Self>, yr: Arc<YsRoutine>) {
+        yr.unlock();
+        self.runq.enqueue(yr);
+    }
+
+    /// advances the ys routine until either it returns/yields or it's time to reschedule
+    /// yr was already locked
+    pub fn run_yr(self: &Arc<Self>, yr: Arc<YsRoutine>) -> YsResult<()> {
         do_with_cur_yr_unlocked(|| {
             // save current yr (if any)
             let cyr = cur_yr();
@@ -1103,7 +1078,7 @@ impl YsVM {
             // lock
             r.lock_and_hold();
 
-            let ret = self.run_yr0(yr, no_yield);
+            let ret = self.run_yr0(yr, None);
 
             // unlock
             r.unlock();
@@ -1111,7 +1086,11 @@ impl YsVM {
             // restore previous yr
             set_cur_yr(cyr);
 
-            ret
+            if let Err(e) = ret {
+                Err(e)
+            } else {
+                Ok(())
+            }
         })
     }
 
@@ -1165,7 +1144,11 @@ impl YsVM {
     }
 
     // advances the ys routine until either it returns/yields or it's time to reschedule
-    fn run_yr0(self: &Arc<Self>, yr: Arc<YsRoutine>, no_yield: bool) -> YsResult<()> {
+    fn run_yr0(
+        self: &Arc<Self>,
+        yr: Arc<YsRoutine>,
+        return_at: Option<usize>,
+    ) -> YsResult<Option<FrameResult>> {
         let r = yr.state();
 
         r.state = YrState::Running;
@@ -1174,8 +1157,8 @@ impl YsVM {
             {
                 if self.gc.gc_requested.load(Relaxed) {
                     // put it back into the runq, resume after gc completes
-                    self.runq.enqueue(yr.clone());
-                    return Ok(());
+                    self.enqueue(yr.clone());
+                    return Ok(None);
                 }
                 if let Some(d) = self.config.debugger
                     && matches!(
@@ -1199,36 +1182,59 @@ impl YsVM {
                             if self.handle_interactive(&yr, &mut r.call_stack, &mut r.stack, None) {
                                 continue;
                             }
+
+                            let return_now = if let Some(f) = &return_at
+                                && *f == r.call_stack.get_current_frame_index().unwrap()
+                            {
+                                let frame = &r.call_stack.frames[*f];
+                                assert!(r.stack.len() == frame.stack_bp + 1); // function must return a value
+                                Some(r.stack.pop().unwrap())
+                            } else {
+                                None
+                            };
                             self.pop_frame(&mut r.call_stack, &mut r.stack, true);
                             if r.call_stack.frames.is_empty() {
                                 self.exit_yr(&yr, r, None);
-                                return Ok(()); // routine completed
+                                return Ok(None); // routine completed
+                            }
+                            if let Some(r) = return_now {
+                                return Ok(Some(r));
                             }
                         }
                         StepResult::Yield => {
                             // volentarily yielding, step() handles the wait state/requeue, just return here
-                            return Ok(()); // yield to next routine
+                            return Ok(None); // yield to next routine
                         }
                         _ => {}
                     }
                 } else if let Err(e) = ret {
-                    if !self.handle_exception(&mut r.call_stack, &mut r.stack, e.clone()) {
-                        if self.handle_interactive(
-                            &yr,
-                            &mut r.call_stack,
-                            &mut r.stack,
-                            Some(e.clone()),
-                        ) {
-                            continue;
+                    let eh = self.handle_exception(
+                        &mut r.call_stack,
+                        &mut r.stack,
+                        e.clone(),
+                        return_at,
+                    );
+                    if let Ok(ret) = eh
+                    {
+                        if !ret {
+                            if self.handle_interactive(
+                                &yr,
+                                &mut r.call_stack,
+                                &mut r.stack,
+                                Some(e.clone()),
+                            ) {
+                                continue;
+                            }
+                            self.exit_yr(&yr, r, Some(e.clone()));
+                            return Err(e);
                         }
-                        self.exit_yr(&yr, r, Some(e.clone()));
-                        return Err(e);
+                    } else {
+                        return Err(eh.unwrap_err()); // func call error
                     }
                 }
-                if !no_yield && steps >= self.config.sched_quota && self.runq.yrs.load(Relaxed) > 0
-                {
-                    self.runq.enqueue(yr.clone());
-                    return Ok(()); // yield to next routine
+                if steps >= self.config.sched_quota && self.runq.count.load(Relaxed) > 0 {
+                    self.enqueue(yr.clone());
+                    return Ok(None); // yield to next routine
                 }
             }
         }
@@ -1286,7 +1292,8 @@ impl YsVM {
         call_stack: &mut CallStack,
         stack: &mut Stack,
         error: YsError,
-    ) -> bool {
+        return_at: Option<usize>,
+    ) -> YsResult<bool> {
         call_stack.pending_rethrow = None;
         call_stack.current_exception = Some(error.clone());
 
@@ -1306,7 +1313,7 @@ impl YsVM {
                             // the normal-path jump after the catch body.
                             f.ip = catch_ip as usize;
                             stack.push(Value::error(error));
-                            return true;
+                            return Ok(true);
                         }
                         if let Some(finally_ip) = entry.finally_ip {
                             Self::cleanup_pending_finally(f, finally_ip.0);
@@ -1319,7 +1326,7 @@ impl YsVM {
                             // propagates the exception afterward.
                             call_stack.pending_rethrow = Some(error);
                             f.ip = finally_ip.0 as usize;
-                            return true;
+                            return Ok(true);
                         }
                         // Entry with neither catch nor finally — skip (shouldn't exist)
                     }
@@ -1328,13 +1335,23 @@ impl YsVM {
 
             // Pop frame if not caught here
             if call_stack.len() > 1 {
+                let return_now = if let Some(f) = &return_at
+                    && *f == call_stack.get_current_frame_index().unwrap()
+                {
+                    true
+                } else {
+                    false
+                };
                 self.pop_frame(call_stack, stack, false);
+                if return_now {
+                    return Err(error);
+                }
             } else {
                 break;
             }
         }
 
-        false
+        Ok(false)
     }
 
     pub fn get_module(&self, idx: usize) -> YsResult<LoadedModule> {
