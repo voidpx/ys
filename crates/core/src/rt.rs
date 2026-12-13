@@ -1166,12 +1166,11 @@ impl<T: Sized + 'static> YsObjectType<T> {
         vt: u8,
     ) -> &'static mut YsObjectType<T> {
         let mut t = Self::new0(name);
-        let has_to_string = methods.contains_key("toString");
         let mut copy = methods.clone();
         if !copy.contains_key("map") {
             copy.insert("map", Self::map);
         }
-        if !has_to_string {
+        if !methods.contains_key("toString") {
             copy.insert("toString", Self::to_string);
         }
 
@@ -3222,7 +3221,7 @@ impl SliceType {
                 false,
             ));
         }
-        let r = s.source.get_obj_type()?.get_attr.unwrap()(s.source, idx);
+        let r = s.source.get_obj_type().unwrap().get_attr.unwrap()(s.source, idx);
         idx.put(); // release the range
         r
     }

@@ -962,7 +962,7 @@ impl YsVM {
     pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let cr = cur_yr();
         if cr.is_none() {
-            return self.call_func0(callable, args);
+            return self.call_func_yr(callable, args);
         }
         let mut cr = cr.unwrap();
 
@@ -989,7 +989,7 @@ impl YsVM {
 
     }
 
-    pub fn call_func0(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
+    fn call_func_yr(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let mut yr = self.new_yr(callable, args, false)?;
         let id = yr.id;
 

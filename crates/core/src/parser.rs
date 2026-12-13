@@ -339,7 +339,7 @@ impl Parser {
         match self.peek().clone() {
             Token::Fn => Ok(vec![self.parse_fn_decl()?]),
             Token::Export => Ok(vec![self.parse_export()?]),
-            Token::Import => Ok(vec![self.parse_import()?]),
+            Token::Import => Ok(self.parse_import()?),
             Token::Let => self.parse_let(),
             Token::Const => self.parse_const(),
             Token::If => Ok(vec![self.parse_if()?]),
@@ -452,55 +452,71 @@ impl Parser {
         }
     }
 
-    fn parse_import(&mut self) -> Result<Stmt, String> {
+    fn parse_import(&mut self) -> Result<Vec<Stmt>, String> {
         let line = self.line();
         self.advance(); // consume `import`
 
-        if matches!(self.peek(), Token::StringLit(_)) {
-            // Peek ahead: if followed by `as`, it's module-as import.
-            let path = if let (Token::StringLit(s), _) = self.advance() {
-                s
-            } else {
-                unreachable!()
-            };
-            if *self.peek() == Token::As {
-                self.advance(); // consume `as`
-                let alias = self.expect_ident()?;
-                self.skip_semi();
-                return Ok(Stmt::ImportModule { path, alias, line });
-            }
-            // Fell through — string alone isn't valid; fall back to error below.
-            return Err(format!(
-                "Expected 'as' after module path on line {}",
-                self.line()
-            ));
-        } else if matches!(self.peek(), Token::Ident(_)) {
-            let (Token::Ident(n), _) = self.advance() else {
-                unreachable!()
-            };
-            let mut mn = n.clone();
-            let mut alias = n.clone();
-            while *self.peek() == Token::Dot {
-                self.advance();
-                if matches!(self.peek(), Token::Ident(_)) {
-                    let (Token::Ident(p), _) = self.advance() else {
-                        unreachable!()
-                    };
-                    mn.push('.');
-                    mn.push_str(&p);
-                    alias = p;
+        let mut imports = Vec::new();
+        loop {
+            if matches!(self.peek(), Token::StringLit(_)) {
+                // Peek ahead: if followed by `as`, it's module-as import.
+                let path = if let (Token::StringLit(s), _) = self.advance() {
+                    s
+                } else {
+                    unreachable!()
+                };
+                if *self.peek() == Token::As {
+                    self.advance(); // consume `as`
+                    let alias = self.expect_ident()?;
+                    imports.push(Stmt::ImportModule { path, alias, line });
+                    if matches!(self.peek(), Token::Comma) {
+                        self.advance();
+                        continue;
+                    }
+                    self.skip_semi();
+                    // return Ok(Stmt::ImportModule { path, alias, line });
+                } else {
+                    return Err(format!(
+                        "Expected 'as' after module path on line {}",
+                        self.line()
+                    ));
                 }
+            } else if matches!(self.peek(), Token::Ident(_)) {
+                let (Token::Ident(n), _) = self.advance() else {
+                    unreachable!()
+                };
+                let mut mn = n.clone();
+                let mut alias = n.clone();
+                while *self.peek() == Token::Dot {
+                    self.advance();
+                    if matches!(self.peek(), Token::Ident(_)) {
+                        let (Token::Ident(p), _) = self.advance() else {
+                            unreachable!()
+                        };
+                        mn.push('.');
+                        mn.push_str(&p);
+                        alias = p;
+                    }
+                }
+                if *self.peek() == Token::As {
+                    self.advance(); // consume `as`
+                    alias = self.expect_ident()?;
+                }
+                imports.push(Stmt::ImportModule {
+                    path: mn.clone(),
+                    alias,
+                    line,
+                });
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                    continue;
+                }
+                self.skip_semi();
             }
-            if *self.peek() == Token::As {
-                self.advance(); // consume `as`
-                alias = self.expect_ident()?;
+            if !imports.is_empty() {
+                return Ok(imports);
             }
-            self.skip_semi();
-            return Ok(Stmt::ImportModule {
-                path: mn.clone(),
-                alias,
-                line,
-            });
+            break;
         }
 
         // Original named-import syntax: import { names } from module
@@ -547,11 +563,11 @@ impl Parser {
             }
         };
         self.skip_semi();
-        Ok(Stmt::Import {
+        Ok(vec![Stmt::Import {
             names,
             module,
             line,
-        })
+        }])
     }
 
     fn parse_let(&mut self) -> Result<Vec<Stmt>, String> {
