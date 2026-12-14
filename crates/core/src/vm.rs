@@ -975,7 +975,7 @@ impl YsVM {
         let cr_id = cr.id;
         loop {
             let is_this = cr_id == cr.id;
-            let ret = self.run_yr0(cr,  if is_this { Some(fi) } else {None});
+            let ret = self.run_yr0(cr, if is_this { Some(fi) } else { None });
             if let Err(e) = ret {
                 return Err(e);
             }
@@ -986,7 +986,6 @@ impl YsVM {
                 return Ok(CallResult::Return(r));
             }
         }
-
     }
 
     fn call_func_yr(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
@@ -1086,11 +1085,7 @@ impl YsVM {
             // restore previous yr
             set_cur_yr(cyr);
 
-            if let Err(e) = ret {
-                Err(e)
-            } else {
-                Ok(())
-            }
+            if let Err(e) = ret { Err(e) } else { Ok(()) }
         })
     }
 
@@ -1214,8 +1209,7 @@ impl YsVM {
                         e.clone(),
                         return_at,
                     );
-                    if let Ok(ret) = eh
-                    {
+                    if let Ok(ret) = eh {
                         if !ret {
                             if self.handle_interactive(
                                 &yr,
@@ -1615,19 +1609,18 @@ impl YsVM {
                     };
 
                     let string_join = || -> YsResult<CallResult> {
-                        if opcode == OpCode::ADD && (a.get_str().is_ok() || b.get_str().is_ok()) {
+                        if opcode == OpCode::ADD && (a.is_str_compitible() || b.is_str_compitible())
+                        {
                             // try string join
                             let s1;
-                            let v2;
-                            if let Ok(s) = a.get_str() {
-                                s1 = s.to_string();
-                                v2 = b;
+                            let s2;
+                            if a.is_str_compitible() {
+                                s1 = a.get_str()?.to_string();
+                                s2 = b.get_obj_type().unwrap().obj_to_string(b)?;
                             } else {
-                                s1 = b.get_str().unwrap().to_string();
-                                v2 = a;
+                                s1 = a.get_obj_type().unwrap().obj_to_string(a)?;
+                                s2 = b.get_str().unwrap().to_string();
                             }
-                            let t = do_on_err(|| v2.get_obj_type(), || release_ref())?;
-                            let s2 = do_on_err(|| t.obj_to_string(v2), || release_ref())?;
                             let s = s1 + s2.as_str();
                             Ok(CallResult::Return(Some(Value::string(s))))
                         } else {

@@ -224,12 +224,28 @@ impl Dap {
         self.seq.fetch_add(1, Ordering::SeqCst)
     }
 
+    fn handle_terminate(&self, msg: &serde_json::Value) {
+        if msg["type"] == "request" {
+            let seq = msg["seq"].as_i64().unwrap_or(0);
+            let command = msg["command"].as_str().unwrap_or("").to_string();
+            match command.as_str() {
+                "disconnect" | "terminate" => { // process the terminate request immediately
+                    self.respond(seq, &command, true, json!({}));
+                    std::process::exit(0);
+                }
+                _ => {}
+            }
+        }
+
+    }
+
     /// Read DAP messages on a background thread so the adapter can answer
     /// requests (pause, breakpoints, terminate) while the VM is running: the
     /// instruction hook drains [`Self::inbox`] instead of blocking on stdin.
     fn start_input_reader(&'static self) {
         std::thread::spawn(move || {
             while let Some(msg) = read_message() {
+                self.handle_terminate(&msg);
                 self.inbox.lock().unwrap().push_back(msg);
                 self.inbox_signal.notify_all();
             }
