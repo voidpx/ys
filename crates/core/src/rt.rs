@@ -2664,15 +2664,50 @@ impl ArrayType {
     }
 
     #[method("toByteArray")]
-    fn to_byte_array(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+    fn to_byte_array(this: Value, args: &[Value]) -> YsResult<CallResult> {
         let a = this.get_array()?;
-        let mut arr = Vec::with_capacity(a.len());
-        for v in a {
+        let (start, end) = check_index(a, args)?;
+        let mut arr = Vec::with_capacity(end - start);
+        for v in &a[start..end] {
             let b = v.get_int()? as u8;
             arr.push(b);
         }
         Ok(CallResult::Return(Some(Value::byte_array(arr))))
     }
+}
+
+fn check_index<V>(vec: &Vec<V>, args: &[Value]) -> YsResult<(usize, usize)> {
+    let mut start = 0usize; 
+    let mut end = vec.len();
+    if args.len() == 1 {
+        let s;
+        let e;
+        if args[0].is(VT_RANGE) {
+            let r = args[0].get_range().unwrap();
+            s = r.start;
+            e = r.end;
+        } else {
+            s = args[0].get_int().unwrap();
+            if args.len() > 1 {
+                e = args[1].get_int()?;
+            } else {
+                e = vec.len() as i64;
+            }
+        }
+        if s < 0 || s as usize >= vec.len() {
+            return Err(index_out_of_bounds_error!("Start index out of bounds, len: {}, index: {}", vec.len(), s));
+        }
+        if e < 0 || e as usize > vec.len() {
+            return Err(index_out_of_bounds_error!("End index out of bounds, len: {}, index: {}", vec.len(), e));
+        }
+        start = s as usize;
+        end = e as usize;
+    }
+    if end < start {
+        end = start;
+    }
+    
+    Ok((start as usize, end as usize))
 }
 
 type ByteArray = Vec<u8>;
@@ -2843,9 +2878,11 @@ impl ByteArrayType {
     }
 
     #[method("asString")]
-    fn to_string_utf8(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+    fn to_string_utf8(this: Value, args: &[Value]) -> YsResult<CallResult> {
         let b = this.get_byte_array()?;
-        let s = String::from_utf8(b.clone()).map_err(|e| argument_error!("{}", e.to_string()))?;
+        let (start, end) = check_index(b, args)?;
+        let vec = (&b[start..end]).to_vec();
+        let s = String::from_utf8(vec).map_err(|e| argument_error!("{}", e.to_string()))?;
         Ok(CallResult::Return(Some(Value::string(s))))
     }
 
@@ -3374,6 +3411,7 @@ impl SliceType {
         
         Ok(CallResult::Return(Some(Value::array(ret))))
     }
+
 }
 
 #[inline]
