@@ -1168,8 +1168,15 @@ impl<T: Sized + 'static> YsObjectType<T> {
             match r {
                 CallResult::Return(v) => {
                     if let Some(s) = v {
-                        let copy = do_after(|| s.get_str(), || { s.put(); })?.to_string();
-                        return Ok(copy);
+                        let r = s.get_str();
+                        if let Ok(r) = r {
+                            let st = r.to_string();
+                            s.put();
+                            return Ok(st);
+                        }  else {
+                            s.put();
+                            return Err(r.unwrap_err());
+                        }
                     }
                 }
                 _ => {}

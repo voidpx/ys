@@ -4,3 +4,4 @@ pub mod os;
 pub mod json;
 pub mod file;
 pub mod sync;
+pub mod time;

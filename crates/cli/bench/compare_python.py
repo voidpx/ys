@@ -213,19 +213,21 @@ def find_ys(explicit: str | None) -> str:
 def run_ys(ys: str, iterations: int, warmup: int, filt: str | None) -> dict[str, dict]:
     cmd = [
         ys,
-        "bench",
-        "--iterations",
-        str(iterations),
-        "--warmup",
-        str(warmup),
-        "--json",
+        "crates/cli/bench/bench.ys"
+        # "bench",
+        # "--iterations",
+        # str(iterations),
+        # "--warmup",
+        # str(warmup),
+        # "--json",
     ]
     if filt:
         cmd += ["--filter", filt]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         sys.exit(f"ys bench failed ({proc.returncode}):\n{proc.stderr.strip()}")
-    return {item["case"]: item for item in json.loads(proc.stdout)}
+    s = proc.stdout
+    return {item["case"]: item for item in json.loads(s)}
 
 
 def main() -> None:

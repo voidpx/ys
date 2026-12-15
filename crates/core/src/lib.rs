@@ -29,3 +29,4 @@ pub use modules::net;
 pub use modules::json;
 pub use modules::file;
 pub use modules::sync;
+pub use modules::time;

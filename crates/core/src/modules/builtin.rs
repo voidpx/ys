@@ -1,21 +1,11 @@
 use std::{
-    collections::HashMap,
-    io::{Write, stdout},
-    sync::{Arc, LazyLock, atomic::Ordering::Relaxed},
-    time::Duration,
+    cmp::Ordering, collections::HashMap, io::{Write, stdout}, sync::{Arc, LazyLock, atomic::Ordering::Relaxed}, time::Duration,
 };
 
 use ys_macros::native_module;
 
 use crate::{
-    argument_error,
-    event::{EventHandler, EventManager, PollEvent, get_event_manager},
-    module::*,
-    native::NATIVE_MODULE_INTERPRETER,
-    rt::{CallResult, Value, YsResult, check_args},
-    runtime_error,
-    vm::{YsVM, cur_yr},
-    yr::{YrWait, YsRoutine},
+    argument_error, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args, check_least_args}, runtime_error, vm::{YsVM, cur_yr}, yr::{YrWait, YsRoutine},
 };
 
 pub struct Builtin;
@@ -235,5 +225,45 @@ impl Builtin {
             .map_err(|e| runtime_error!("{}", e.to_string()))?;
 
         Ok(CallResult::Yield)
+    }
+
+    #[native]
+    fn sort(_: Arc<YsVM>, args: &[Value]) -> YsResult<CallResult> {
+        check_least_args(args, 1)?;
+        let a = args[0].get_array()?;
+        let mut ret = a.clone();
+        ret.iter().for_each(|v| { v.get(); });
+        ret.sort_by(|a, b| {
+            if *a == *b {
+                return Ordering::Equal;
+            }
+
+            let call = |op: fn(Value, &[Value]) -> YsResult<CallResult>| -> Option<bool> {
+                let r = op(*a, &[*b]).unwrap();
+                if let CallResult::Return(r) = r {
+                    if r.unwrap().get_bool().unwrap() {
+                        return Some(true);
+                    }
+                }
+                return None;
+            };
+            if let Some(lt) = a.get_obj_type().unwrap().operators.lt {
+                if let Some(b) = call(lt) {
+                    if b {
+                        return Ordering::Less;
+                    }
+                }
+            }
+            if let Some(eq) = a.get_obj_type().unwrap().operators.eq {
+                if let Some(b) = call(eq) {
+                    if b {
+                        return Ordering::Equal;
+                    }
+                }
+            }
+            return Ordering::Greater
+        });
+
+        Ok(CallResult::Return(Some(Value::array(ret))))
     }
 }

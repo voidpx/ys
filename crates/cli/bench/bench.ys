@@ -1,0 +1,211 @@
+import time
+fn array_sum() {
+    // Array growth, push, iteration, and integer addition.
+    let a = (0..20000).toArray()
+    // for i in 0..20000 {
+    //     a.push(i)
+    // }
+    let s = 0
+    for x in a {
+        s += x
+    }
+    if a.len() == 20000 && s == 199990000 { return 0 }
+    return 1
+}
+
+fn closure() {
+    // Closure creation and upvalue access.
+    fn make(n) {
+        return |x| x + n
+    }
+    let s = 0
+    for i in 0..10000 {
+        let f = make(i)
+        s += f(1)
+    }
+    if s == 50005000 { return 0 }
+    return 1
+
+}
+
+fn exception() {
+    // try/catch and throw overhead.
+    let s = 0
+    for i in 0..10000 {
+        try {
+            if i % 2 == 0 { throw "even" }
+            s += 1
+        } catch (e) {
+            s += 2
+        }
+    }
+    if s == 15000 { return 0 }
+    return 1
+
+}
+
+fn fibonacci() {
+    // Recursive call overhead and integer arithmetic.
+    fn fib(n) {
+        if n < 2 { return n }
+        return fib(n - 1) + fib(n - 2)
+    }
+    if fib(20) == 6765 { return 0 }
+    return 1
+
+}
+
+fn gc_bench() {
+    // Allocation followed by a collection cycle.
+    let n = 0
+    for i in 0..5000 {
+        let o = { v: i }
+        n += o.v
+    }
+    gc()
+    if n == 12497500 { return 0 }
+    return 1
+
+}
+
+fn loop_sum() {
+    // Tight loop / arithmetic / local variable access.
+    let s = 0
+    for i in 0..100000 {
+        s += i
+    }
+    if s == 4999950000 { return 0 }
+    return 1
+
+}
+
+fn match_bench() {
+    // Match dispatch: literal arms and a wildcard.
+    let s = 0
+    for i in 0..50000 {
+        match i % 4 {
+            0 => { s += 1 }
+            1 => { s += 2 }
+            2 => { s += 3 }
+            _ => { s += 4 }
+        }
+    }
+    if s == 125000 { return 0 }
+    return 1
+
+}
+
+fn objects() {
+    // Object allocation, attribute access, and heap traffic.
+    let total = 0
+    for i in 0..10000 {
+        let o = { a: i, b: i + 1 }
+        total += o.a
+    }
+    if total == 49995000 { return 0 }
+    return 1
+
+}
+
+fn strings() {
+    // String concatenation and length.
+    let s = ""
+    for i in 0..1000 {
+        s += "ab"
+    }
+    if s.len() == 2000 { return 0 }
+    return 1
+
+}
+
+let benches = {
+    "fibonacci": fibonacci,
+    "loop_sum": loop_sum,
+    "array_sum": array_sum,
+    "objects": objects,
+    "closures": closure,
+    "match": match_bench,
+    "exceptions": exception,
+    "strings": strings,
+    "gc": gc_bench
+}
+
+fn measure(f, iterations, warmup) {
+    for _ in 0..iterations {
+        f()
+    }
+    let samples = []
+    for _ in 0..iterations {
+        gc()
+        let start = time.now()
+        f()
+        samples.push((time.now()- start).asFloat())
+    }
+    return samples
+
+}
+
+fn summarize(samples, metric) {
+    if (metric == "mean") {
+        return sum(samples) / samples.len()
+    }
+    if (metric == "median") {
+        let ordered = sort(samples)
+        return ordered[ordered.len() / 2]
+    }
+    return min(samples)
+}
+
+fn sum(values) {
+    let s = values.len() > 0 ? values[0] : null
+    for v in values {
+        s += v        
+    }
+    return s
+}
+
+fn min(values) {
+    return of_all(values, |a, b| a <= b ? a: b)
+}
+
+fn max(values) {
+    return of_all(values, |a, b| a >= b ? a: b)
+}
+
+fn of_all(values, mf) {
+    if values.len() == 0 return null
+    if values.len() == 1 return values[0]
+    let m = values[0]
+    for i in 1..values.len() {
+        m = mf(m, values[i])
+    }
+    return m
+}
+
+
+fn measure_all(iterations) {
+    let ret = []
+    for n, b in benches {
+        let s = measure(b, iterations, iterations)
+        let min = summarize(s, "min")
+        let mean = summarize(s, "mean")
+        let o = {}
+        o["case"] = n
+        o["kind"] = "run"
+        o["compile_ms"] = 0.0 // not measured
+        o["min_ms"] = min
+        o["mean_ms"] = mean
+        o["max_ms"] = mean // not measured
+        o["iterations"] = iterations
+        o["ok"] = true
+        ret.push(o)
+
+    }
+    return ret
+}
+
+let all = measure_all(3)
+import json
+println(json.toJson(all))
+
+

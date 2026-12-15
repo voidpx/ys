@@ -3,6 +3,9 @@ import  sync
 let ch = sync.Channel(1) 
 let ch2 = sync.Channel(1)
 
+let msg = "testing channel"
+println(msg)
+
 let y1 = yr (|| {
 	let n = currentYr().getName()
 	for i in 0..10 {

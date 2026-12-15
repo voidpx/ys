@@ -14,34 +14,17 @@ use std::{
 };
 
 use crate::{
-    argument_error, builtin,
-    error::{
+    argument_error, builtin, error::{
         YsError,
         YsErrorKind::{CustomError, RuntimeError, VMError},
-    },
-    event::start_event_poller,
-    file, gc,
-    heap::Heap,
-    json,
-    mloader::{ModuleLoader, YS_MLOADER},
-    module::{Constant, ExceptionEntry, Function, Module},
-    native::{self, NATIVE_MODULE_LOADER},
-    net,
-    opcodes::OpCode,
-    os,
-    rt::{
+    }, event::start_event_poller, file, gc, heap::Heap, json, mloader::{ModuleLoader, YS_MLOADER}, module::{Constant, ExceptionEntry, Function, Module}, native::{self, NATIVE_MODULE_LOADER}, net, opcodes::OpCode, os, rt::{
         CallFrame, CallResult, CallStack, Callable, Closure, Frame, Func, PendingFinally, Range,
         Stack, UpValue, VT_ERROR, VT_YR, Value, YsCallFrame, YsResult,
-    },
-    runtime_error, sync, type_error,
-    utility::{
+    }, runtime_error, sync, time, type_error, utility::{
         Monitored,
         Notify::{self},
         do_after, do_on_err, do_with_cur_yr_unlocked,
-    },
-    vm::YsThreadState::{Parked, Running},
-    vm_error,
-    yr::{
+    }, vm::YsThreadState::{Parked, Running}, vm_error, yr::{
         YrExecState,
         YrState::{self, Runnable, Stopped, Waiting},
         YsRoutine,
@@ -815,6 +798,7 @@ impl YsVM {
             net::Udp::register(m);
             sync::Sync::register(m);
             json::Json::register(m);
+            time::Time::register(m);
             // TODO: register other native modules
         });
         if self.config.auto_gc {
