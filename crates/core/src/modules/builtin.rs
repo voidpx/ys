@@ -136,7 +136,7 @@ impl Builtin {
             let mut o = out.borrow_mut();
             let _ = writeln!(o, "Number of Y routines: {}", m.len());
             m.iter().for_each(|(k, v)| {
-                let _ = writeln!(o, "  yr({}, {}), rc: {}", *k, v.name, v.get_ref_count());
+                let _ = writeln!(o, "  yr({}, {}), rc: {}, state: {:?}", *k, v.name, v.get_ref_count(), v.state().state);
             });
         });
         let cur_yr_id = cur_yr().map(|y| y.id).unwrap_or(0);

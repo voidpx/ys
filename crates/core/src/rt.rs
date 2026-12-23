@@ -681,7 +681,13 @@ impl Value {
             // special for yr
             let yr = cur_vm().ys_routines.do_read(|m| m.get(&self.obj).cloned());
             // may drop it, do it outside the lock
-            yr.unwrap().put()
+            // yr.unwrap().put()
+
+            if let Some(r) = yr {
+                r.put()
+            } else {
+                0
+            }
         } else if self.is_method_call() {
             // Bound-method objects own `this` (and possibly a closure).
             if let Ok(Callable::ObjectMeth(m)) = self.get_callable() {

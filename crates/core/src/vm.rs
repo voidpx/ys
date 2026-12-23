@@ -120,6 +120,9 @@ impl ModuleList {
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Unique (non-zero) ids for [`YsVM::call_func`] continuations.
+static NEXT_CALL_CTX: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum YsThreadState {
     Running,
@@ -286,7 +289,11 @@ impl RunQueue {
         }
     }
 
-    pub fn next_yr_timeout(&self, d: Option<Duration>) -> Option<Arc<YsRoutine>> {
+    /// Pop the next runnable routine this caller may run. `ctx` is 0 for
+    /// top-level workers; for a [`YsVM::call_func`] loop it is that call's
+    /// continuation id, which is the only context allowed to resume routines
+    /// suspended inside that call.
+    pub fn next_yr_timeout(&self, d: Option<Duration>, ctx: u64) -> Option<Arc<YsRoutine>> {
         let ctid = cur_thread_id();
         let vm = cur_vm();
         let mut l: MutexGuard<'_, VecDeque<Arc<YsRoutine>>> = self.q.lock().unwrap();
@@ -299,9 +306,10 @@ impl RunQueue {
                 l,
             );
             let found: Option<usize> = l.iter().position(|r| {
-                Some(r.state().exec_thread_id)
-                    .filter(|&tid| tid < 0 || tid as u64 == ctid)
-                    .is_some()
+                let st = r.state();
+                let thread_ok = st.exec_thread_id < 0 || st.exec_thread_id as u64 == ctid;
+                let ctx_ok = st.resume_ctx == 0 || st.resume_ctx == ctx;
+                thread_ok && ctx_ok
             });
             if let Some(i) = found {
                 let yr = l.remove(i).unwrap();
@@ -309,7 +317,8 @@ impl RunQueue {
                 // println!("thread: {} picked yr: {}", ctid, yr.id);
                 return Some(yr);
             } else if !l.is_empty() {
-                // there are tasks in the queue, but they all belong to other threads, wake up one
+                // there are tasks in the queue, but they belong to other threads
+                // or other call contexts, wake up one of them
                 self.cond.notify_one();
             }
 
@@ -333,8 +342,8 @@ impl RunQueue {
         }
     }
 
-    pub fn next_yr(&self) -> Arc<YsRoutine> {
-        self.next_yr_timeout(None).unwrap()
+    pub fn next_yr(&self, ctx: u64) -> Arc<YsRoutine> {
+        self.next_yr_timeout(None, ctx).unwrap()
     }
 
     pub fn enqueue(&self, r: Arc<YsRoutine>) {
@@ -759,7 +768,7 @@ impl YsVM {
                 loop {
                     // println!("gc thread: waiting");
                     vm.gc.gc_needed.wait_until(|n| *n);
-                    // println!("gc thread: starting");
+                    // println!("g cthread: starting");
                     vm.gc();
                     // println!("gc thread: done");
                     vm.gc.gc_needed.do_mut(|n| *n = false, Notify::None);
@@ -845,7 +854,7 @@ impl YsVM {
             if all_stopped {
                 break;
             }
-            let ret = self.runq.next_yr_timeout(Some(Duration::from_millis(10)));
+            let ret = self.runq.next_yr_timeout(Some(Duration::from_millis(10)), 0);
             if let Some(y) = ret {
                 _ = self.run_yr(y);
             }
@@ -933,7 +942,7 @@ impl YsVM {
                 do_with_cur_thread(|t| t.worker = true);
                 v.gc.running_workers.fetch_add(1, Relaxed); // one running worker
                 loop {
-                    let y = v.next_runnable();
+                    let y = v.next_runnable(0);
                     _ = v.run_yr(y);
                 }
             },
@@ -944,11 +953,9 @@ impl YsVM {
     }
 
     pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
-        let cr = cur_yr();
-        if cr.is_none() {
+        let Some(cr) = cur_yr() else {
             return self.call_func_yr(callable, args);
-        }
-        let mut cr = cr.unwrap();
+        };
 
         let cs = &mut cr.state().call_stack;
         let bp = cr.state().stack.len();
@@ -956,19 +963,52 @@ impl YsVM {
         let f = CallFrame::new(self, callable, args, bp)?;
         cs.frames.push(f);
 
+        // A routine suspended inside this call can only be resumed here, where
+        // the return frame (`fi`) is known. Tag it so other scheduler loops
+        // leave it in the run queue instead of running it without `return_at`.
+        let ctx = NEXT_CALL_CTX.fetch_add(1, Relaxed) + 1;
+        let prev_ctx = cr.state().resume_ctx;
+        cr.state().resume_ctx = ctx;
+
+        let restore_ctx = || cr.state().resume_ctx = prev_ctx;
         let cr_id = cr.id;
+        // The lock is held by the `run_yr` that entered this routine; once we
+        // park in `next_runnable` we have to take it again when we resume.
+        let mut needs_lock = false;
         loop {
-            let is_this = cr_id == cr.id;
-            let ret = self.run_yr0(cr, if is_this { Some(fi) } else { None });
-            if let Err(e) = ret {
-                return Err(e);
-            }
-            let r = ret.unwrap();
-            if r.is_none() {
-                cr = self.next_runnable();
+            let current = if needs_lock {
+                self.next_runnable(ctx)
             } else {
-                return Ok(CallResult::Return(r));
+                cr.clone()
+            };
+            if current.id != cr_id {
+                // The queue handed us another routine. Give it a proper turn of
+                // its own: `run_yr` switches `cur_yr` and takes its lock. Running
+                // it with our `cur_yr`/lock would make its `sleep`, nested
+                // `call_func`, etc. operate on `cr`'s call stack instead.
+                let _ = self.run_yr(current);
+                continue;
             }
+            if needs_lock {
+                current.lock_and_hold();
+            }
+            match self.run_yr0(current, Some(fi)) {
+                Err(e) => {
+                    restore_ctx();
+                    return Err(e);
+                }
+                Ok(Some(r)) => {
+                    restore_ctx();
+                    return Ok(CallResult::Return(Some(r)));
+                }
+                Ok(None) => {
+                    if cr.state().state == Stopped {
+                        restore_ctx();
+                        return Ok(CallResult::Return(None));
+                    }
+                }
+            }
+            needs_lock = true;
         }
     }
 
@@ -1003,11 +1043,12 @@ impl YsVM {
                     return ret;
                 }
             }
-            yr = self.next_runnable();
+            yr = self.next_runnable(0);
         }
     }
 
     pub fn remove_yr(&self, id: u64) {
+        // eprintln!("removing yr: {}", id);
         self.ys_routines.do_mut(|m| m.remove(&id), Notify::All);
     }
 
@@ -1034,13 +1075,14 @@ impl YsVM {
         Value::yr(r.id).put();
     }
 
-    fn next_runnable(self: &Arc<Self>) -> Arc<YsRoutine> {
+    /// Wait for the next routine this caller may run (see [`RunQueue::next_yr_timeout`]).
+    fn next_runnable(self: &Arc<Self>, ctx: u64) -> Arc<YsRoutine> {
         // unlock the current yr as runq.next_yr could block
         let cyr = cur_yr();
         if let Some(r) = cyr.as_ref() {
             r.unlock();
         }
-        self.runq.next_yr()
+        self.runq.next_yr(ctx)
     }
 
     pub fn enqueue(self: &Arc<Self>, yr: Arc<YsRoutine>) {
