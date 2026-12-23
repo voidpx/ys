@@ -37,10 +37,6 @@ pub struct YrExecState {
 
     pub exec_thread_id: i64, // -1 means any thread can execute this
     pub watchers: Vec<Arc<YsRoutine>>,
-    /// Identifier of the `call_func` continuation that suspended this routine
-    /// (0 = none). Only that continuation can resume it, since it knows the
-    /// call-stack frame to stop at.
-    pub resume_ctx: u64,
 
     // lock holder
     lock: Option<MutexGuard<'static, ()>>,
@@ -57,7 +53,6 @@ impl YrExecState {
             // stack_trace: Vec::new(),
             exec_thread_id: -1,
             watchers: Vec::new(),
-            resume_ctx: 0,
 
             callable,
             args,
@@ -225,7 +220,6 @@ pub struct YrWait {
 
 impl YrWait {
     pub fn wakeup(self) {
-        // eprintln!("waking up {}", self.yr.id);
         cur_vm().enqueue(self.yr);
     }
 }
