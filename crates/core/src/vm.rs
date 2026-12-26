@@ -286,7 +286,7 @@ impl RunQueue {
         }
     }
 
-    pub fn next_yr_timeout(&self, d: Option<Duration>) -> Option<Arc<YsRoutine>> {
+    pub fn next_yr_timeout(&self, d: Option<Duration>, yr_id: Option<u64>) -> Option<Arc<YsRoutine>> {
         let ctid = cur_thread_id();
         let vm = cur_vm();
         let mut l: MutexGuard<'_, VecDeque<Arc<YsRoutine>>> = self.q.lock().unwrap();
@@ -299,6 +299,7 @@ impl RunQueue {
                 l,
             );
             let found: Option<usize> = l.iter().position(|r| {
+                (yr_id.is_none() || r.id == yr_id.unwrap()) &&
                 Some(r.state().exec_thread_id)
                     .filter(|&tid| tid < 0 || tid as u64 == ctid)
                     .is_some()
@@ -333,8 +334,8 @@ impl RunQueue {
         }
     }
 
-    pub fn next_yr(&self) -> Arc<YsRoutine> {
-        self.next_yr_timeout(None).unwrap()
+    pub fn next_yr(&self, yr_id: Option<u64>) -> Arc<YsRoutine> {
+        self.next_yr_timeout(None, yr_id).unwrap()
     }
 
     pub fn enqueue(&self, r: Arc<YsRoutine>) {
@@ -845,7 +846,7 @@ impl YsVM {
             if all_stopped {
                 break;
             }
-            let ret = self.runq.next_yr_timeout(Some(Duration::from_millis(10)));
+            let ret = self.runq.next_yr_timeout(Some(Duration::from_millis(10)), None);
             if let Some(y) = ret {
                 _ = self.run_yr(y);
             }
@@ -933,7 +934,7 @@ impl YsVM {
                 do_with_cur_thread(|t| t.worker = true);
                 v.gc.running_workers.fetch_add(1, Relaxed); // one running worker
                 loop {
-                    let y = v.next_runnable();
+                    let y = v.next_runnable(None);
                     _ = v.run_yr(y);
                 }
             },
@@ -942,6 +943,22 @@ impl YsVM {
         let mut l = self.workers.write().unwrap();
         l.insert(t.id(), t.clone());
     }
+
+    // fn push_func_call() -> (i64, i64) {
+    //     let (cid, ocid) = do_with_cur_thread(|t| {
+    //         let ocid = t.func_call_id;
+    //         t.func_call_id += 1;
+    //         (t.func_call_id, ocid)
+    //     });
+    //     (cid, ocid)
+    // }
+
+    // fn pop_func_call(cid: i64, ocid: i64) {
+    //     do_with_cur_thread(|t| {
+    //         assert!(cid == t.func_call_id);
+    //         t.func_call_id = ocid;
+    //     });
+    // }
 
     pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let cr = cur_yr();
@@ -956,19 +973,23 @@ impl YsVM {
         let f = CallFrame::new(self, callable, args, bp)?;
         cs.frames.push(f);
 
-        let cr_id = cr.id;
+        let old_tid = cr.state().exec_thread_id; // bind to current thread
+        cr.state().exec_thread_id = cur_thread_id() as i64;
+        
+        // only runs this yr, TODO: fix this
         loop {
-            let is_this = cr_id == cr.id;
-            let ret = self.run_yr0(cr, if is_this { Some(fi) } else { None });
+            let ret = self.run_yr_locked(cr.clone(), Some(fi));
             if let Err(e) = ret {
+                cr.state().exec_thread_id = old_tid;
                 return Err(e);
-            }
-            let r = ret.unwrap();
-            if r.is_none() {
-                cr = self.next_runnable();
             } else {
-                return Ok(CallResult::Return(r));
+                let r = ret.unwrap();
+                if r.is_some() {
+                    cr.state().exec_thread_id = old_tid;
+                    return Ok(CallResult::Return(r));
+                }
             }
+            cr = self.next_runnable(Some(cr.id));
         }
     }
 
@@ -987,23 +1008,20 @@ impl YsVM {
         }
 
         loop {
-            let is_this = yr.id == id;
             self.run_yr(yr.clone())?;
-            if is_this {
-                // no lock on yr here
-                let s = yr.state();
-                if s.state == Stopped {
-                    let ret;
-                    if let Some(ref e) = s.error {
-                        ret = Err(e.clone());
-                    } else {
-                        ret = Ok(CallResult::Return(s.ret_value.map(|v| v.get())));
-                    }
-                    self.remove_yr(yr.id);
-                    return ret;
+            // no lock on yr here
+            let s = yr.state();
+            if s.state == Stopped {
+                let ret;
+                if let Some(ref e) = s.error {
+                    ret = Err(e.clone());
+                } else {
+                    ret = Ok(CallResult::Return(s.ret_value.map(|v| v.get())));
                 }
+                self.remove_yr(yr.id);
+                return ret;
             }
-            yr = self.next_runnable();
+            yr = self.next_runnable(Some(id));
         }
     }
 
@@ -1034,13 +1052,13 @@ impl YsVM {
         Value::yr(r.id).put();
     }
 
-    fn next_runnable(self: &Arc<Self>) -> Arc<YsRoutine> {
+    fn next_runnable(self: &Arc<Self>, yr_id: Option<u64>) -> Arc<YsRoutine> {
         // unlock the current yr as runq.next_yr could block
         let cyr = cur_yr();
         if let Some(r) = cyr.as_ref() {
             r.unlock();
         }
-        self.runq.next_yr()
+        self.runq.next_yr(yr_id)
     }
 
     pub fn enqueue(self: &Arc<Self>, yr: Arc<YsRoutine>) {
@@ -1048,9 +1066,7 @@ impl YsVM {
         self.runq.enqueue(yr);
     }
 
-    /// advances the ys routine until either it returns/yields or it's time to reschedule
-    /// yr was already locked
-    pub fn run_yr(self: &Arc<Self>, yr: Arc<YsRoutine>) -> YsResult<()> {
+    fn run_yr_locked(self: &Arc<Self>, yr: Arc<YsRoutine>, return_at: Option<usize>) -> YsResult<Option<Value>> {
         do_with_cur_yr_unlocked(|| {
             // save current yr (if any)
             let cyr = cur_yr();
@@ -1061,7 +1077,7 @@ impl YsVM {
             // lock
             r.lock_and_hold();
 
-            let ret = self.run_yr0(yr, None);
+            let ret = self.run_yr0(yr, return_at);
 
             // unlock
             r.unlock();
@@ -1069,8 +1085,15 @@ impl YsVM {
             // restore previous yr
             set_cur_yr(cyr);
 
-            if let Err(e) = ret { Err(e) } else { Ok(()) }
+            ret
         })
+    }
+
+    /// advances the ys routine until either it returns/yields or it's time to reschedule
+    /// yr was already locked
+    pub fn run_yr(self: &Arc<Self>, yr: Arc<YsRoutine>) -> YsResult<()> {
+        let _r = self.run_yr_locked(yr, None)?;
+        Ok(())
     }
 
     fn handle_interactive(
