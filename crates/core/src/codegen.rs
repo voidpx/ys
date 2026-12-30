@@ -1118,7 +1118,7 @@ impl<'a> CodeGen<'a> {
 
                     let obj_slot = scope.declare_temp(self)? as u32;
                     let it_slot = scope.declare_temp(self)? as u32;
-                    let item_slot = scope.declare_temp(self)? as u32;
+                    // let item_slot = scope.declare_temp(self)? as u32;
                     let it_next_slot = scope.declare_temp(self)? as u32;
                     let v1_slot = scope.declare(var, false, self)? as u32;
                     let v2_slot = scope.declare(v2, false, self)? as u32;
@@ -1137,18 +1137,23 @@ impl<'a> CodeGen<'a> {
                     self.emit_label(&start_label);
                     self.bc.load(it_next_slot);
                     self.bc.call(0, false);
-                    self.bc.store(item_slot);
-                    self.bc.load(item_slot);
+                    // stack: exhausted indicator followed by pos/key & value
                     self.emit_jz(&end_label);
 
-                    self.bc.load(item_slot);
-                    self.emit_const(Constant::Integer(0));
-                    self.bc.get_attr();
+
+                    // self.bc.store(item_slot);
+                    // self.bc.load(item_slot);
+                    // self.emit_jz(&end_label);
+
+                    // self.bc.load(item_slot);
+                    // self.emit_const(Constant::Integer(0));
+                    // self.bc.get_attr();
+
                     self.bc.store(v1_slot);
 
-                    self.bc.load(item_slot);
-                    self.emit_const(Constant::Integer(1));
-                    self.bc.get_attr();
+                    // self.bc.load(item_slot);
+                    // self.emit_const(Constant::Integer(1));
+                    // self.bc.get_attr();
                     self.bc.store(v2_slot);
 
                     self.gen_stmts(body, scope)?;
@@ -1842,7 +1847,8 @@ impl<'a> CodeGen<'a> {
 
                 let obj_slot = scope.declare_temp(self)? as u32;
                 let it_slot = scope.declare_temp(self)? as u32;
-                let item_slot = scope.declare_temp(self)? as u32;
+                let it_next_slot = scope.declare_temp(self)? as u32;
+                // let item_slot = scope.declare_temp(self)? as u32;
                 let v1_slot = scope.declare(var, false, self)? as u32;
                 let v2_slot = scope.declare(v2, false, self)? as u32;
 
@@ -1853,25 +1859,31 @@ impl<'a> CodeGen<'a> {
                 self.bc.store(obj_slot);
                 self.bc.iter_new();
                 self.bc.store(it_slot);
-
-                self.emit_label(&loop_label);
+                
                 self.bc.load(it_slot);
-
                 self.emit_const(Constant::String("$next".to_string())); //iterator.$next()
                 self.bc.get_attr();
+                self.bc.store(it_next_slot);
+
+                self.emit_label(&loop_label);
+                self.bc.load(it_next_slot);
                 self.bc.call(0, false);
-                self.bc.store(item_slot);
-                self.bc.load(item_slot);
+
+
+                // self.bc.store(item_slot);
+                // self.bc.load(item_slot);
                 self.emit_jz(&end_label);
 
-                self.bc.load(item_slot);
-                self.emit_const(Constant::Integer(0));
-                self.bc.get_attr();
+
+
+                // self.bc.load(item_slot);
+                // self.emit_const(Constant::Integer(0));
+                // self.bc.get_attr();
                 self.bc.store(v1_slot);
 
-                self.bc.load(item_slot);
-                self.emit_const(Constant::Integer(1));
-                self.bc.get_attr();
+                // self.bc.load(item_slot);
+                // self.emit_const(Constant::Integer(1));
+                // self.bc.get_attr();
                 self.bc.store(v2_slot);
 
                 if let Some(cond) = condition {
@@ -1924,7 +1936,8 @@ impl<'a> CodeGen<'a> {
 
                 let obj_slot = scope.declare_temp(self)? as u32;
                 let it_slot = scope.declare_temp(self)? as u32;
-                let item_slot = scope.declare_temp(self)? as u32;
+                let it_next_slot = scope.declare_temp(self)? as u32;
+                // let item_slot = scope.declare_temp(self)? as u32;
                 let v1_slot = scope.declare(var, false, self)? as u32;
                 let v2_slot = scope.declare(v2, false, self)? as u32;
 
@@ -1936,23 +1949,29 @@ impl<'a> CodeGen<'a> {
                 self.bc.iter_new();
                 self.bc.store(it_slot);
 
-                self.emit_label(&loop_label);
                 self.bc.load(it_slot);
                 self.emit_const(Constant::String("$next".to_string())); //iterator.$next()
                 self.bc.get_attr();
+                self.bc.store(it_next_slot);
+
+                self.emit_label(&loop_label);
+                self.bc.load(it_next_slot);
+                // self.emit_const(Constant::String("$next".to_string())); //iterator.$next()
+                // self.bc.get_attr();
                 self.bc.call(0, false);
-                self.bc.store(item_slot);
-                self.bc.load(item_slot);
+
+                // self.bc.store(item_slot);
+                // self.bc.load(item_slot);
                 self.emit_jz(&end_label);
 
-                self.bc.load(item_slot);
-                self.emit_const(Constant::Integer(0));
-                self.bc.get_attr();
+                // self.bc.load(item_slot);
+                // self.emit_const(Constant::Integer(0));
+                // self.bc.get_attr();
                 self.bc.store(v1_slot);
 
-                self.bc.load(item_slot);
-                self.emit_const(Constant::Integer(1));
-                self.bc.get_attr();
+                // self.bc.load(item_slot);
+                // self.emit_const(Constant::Integer(1));
+                // self.bc.get_attr();
                 self.bc.store(v2_slot);
 
                 if let Some(cond) = condition {

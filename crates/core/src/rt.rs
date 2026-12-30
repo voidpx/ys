@@ -31,6 +31,7 @@ pub enum CallResult {
     Return(Option<Value>),
     Restart, // restart the call when it's ready next time
     Yield,   // continue with next instructions when it's ready next time
+    Continue,
 }
 
 pub type YsResult<T> = Result<T, YsError>;
@@ -729,7 +730,7 @@ impl Value {
             VT_INTEGER => self.get_int()?.to_string(),
             VT_FLOAT => self.get_float()?.to_string(),
             VT_BOOL => self.get_bool()?.to_string(),
-            VT_CHAR => format!("{}", self.get_char()?),
+            VT_CHAR => format!("'{}'", self.get_char()?),
             VT_STR | VT_STRING => format!("\"{}\"", self.get_str()?.to_string()),
             VT_ARRAY => {
                 let mut parts = Vec::new();
@@ -917,9 +918,7 @@ pub struct IterState {
 
 impl IterState {
     pub fn get_state<T>(&self) -> &mut T {
-        let r = unsafe {
-            &mut *(self.state as *mut T)
-        };
+        let r = unsafe { &mut *(self.state as *mut T) };
         r
     }
 }
@@ -1137,10 +1136,14 @@ impl<T: Sized + 'static> YsObjectType<T> {
 
     pub fn load_method(&self, obj: Value, key: Value) -> YsResult<Option<Value>> {
         let k = key.get_str()?;
+        self.load_method_by_name(obj, k)
+    }
+
+    pub fn load_method_by_name(&self, obj: Value, key: &str) -> YsResult<Option<Value>> {
         let a = self
             .methods_ref
-            .get(k)
-            .ok_or_else(|| argument_error!("Attribute not found: {}.{}", self.name, k))?;
+            .get(key)
+            .ok_or_else(|| argument_error!("Attribute not found: {}.{}", self.name, key))?;
         let c = Callable::ObjectMeth(ObjectMethodCall {
             this: obj.get(),
             method: MethodCallable::Method(*a),
@@ -1173,7 +1176,7 @@ impl<T: Sized + 'static> YsObjectType<T> {
                             let st = r.to_string();
                             s.put();
                             return Ok(st);
-                        }  else {
+                        } else {
                             s.put();
                             return Err(r.unwrap_err());
                         }
@@ -1195,13 +1198,19 @@ impl<T: Sized + 'static> YsObjectType<T> {
         check_args(args, 1)?;
         args[0].get_callable()?;
         let a = vec![v.get()];
-        let ret = cur_vm().call_func(args[0].get(), a)?;
-        match ret {
-            CallResult::Return(mr) => {
-                return Ok(CallResult::Return(mr));
-            }
-            _ => unreachable!(), // call_func doesn't return other values
-        }
+
+        let vm = cur_vm();
+        let cr = cur_yr().unwrap();
+        let s = cr.state();
+        let stack = &mut s.stack;
+        let cs = &mut s.call_stack;
+
+        // replace the current frame (map())
+        vm.pop_frame(cs, stack, false);
+
+        let f = CallFrame::new(&cur_vm(), args[0].get(), a, s.stack.len())?;
+        cs.frames.push(f);
+        Ok(CallResult::Continue)
     }
 
     pub fn new(
@@ -2225,7 +2234,9 @@ impl StrType {
 
     #[method("toString")]
     fn to_string(v: Value, _args: &[Value]) -> YsResult<CallResult> {
-        Ok(CallResult::Return(Some(Value::string(v.get_str()?.to_string()))))
+        Ok(CallResult::Return(Some(Value::string(
+            v.get_str()?.to_string(),
+        ))))
     }
 }
 
@@ -2291,7 +2302,7 @@ impl StringType {
         let b = unsafe { Box::from_raw(o as *mut YsObject<String>) };
         size_of_val(&*b)
     }
-    
+
     #[method("toString")]
     fn to_string(v: Value, _args: &[Value]) -> YsResult<CallResult> {
         Ok(CallResult::Return(Some(v.get())))
@@ -2469,16 +2480,13 @@ struct IndexState {
 }
 
 impl IndexState {
-
     fn new(pos: usize, start: usize, end: usize) -> &'static mut Self {
-        let s = Self {pos, start, end};
+        let s = Self { pos, start, end };
         Box::leak(Box::new(s))
     }
 
     fn destruct(i: &IterState) {
-        let _s = unsafe {
-            Box::from_raw(&mut *(i.state as *const Self as *mut Self))
-        };
+        let _s = unsafe { Box::from_raw(&mut *(i.state as *const Self as *mut Self)) };
     }
 }
 
@@ -2653,13 +2661,17 @@ impl ArrayType {
         let arr = it.source.get_array()?;
         let pos = it.state.state as usize;
         if pos >= arr.len() {
-            return Ok(CallResult::Return(None)); // end of iterator
+            return Ok(CallResult::Return(Some(Value::bool(false)))); // end of iterator
         }
-        let mut ret = Vec::with_capacity(2);
-        ret.push(arr[pos].get()); // 1. value
-        ret.push(Value::int(pos as i64)); // 2. position
+        let yr = cur_yr().unwrap();
+        let s = &mut yr.state().stack;
+        s.push(Value::int(pos as i64)); // 1. value
+        s.push(arr[pos].get()); // 2. position
+
+        // let mut ret = Vec::with_capacity(2);
+        // ret.push(arr[pos].get()); // 1. value
         it.state.state = (pos + 1) as *const ();
-        Ok(CallResult::Return(Some(Value::array(ret))))
+        Ok(CallResult::Return(Some(Value::bool(true))))
     }
 
     #[method("=")]
@@ -2684,7 +2696,7 @@ impl ArrayType {
 }
 
 fn check_index<V>(vec: &Vec<V>, args: &[Value]) -> YsResult<(usize, usize)> {
-    let mut start = 0usize; 
+    let mut start = 0usize;
     let mut end = vec.len();
     if args.len() == 1 {
         let s;
@@ -2702,10 +2714,18 @@ fn check_index<V>(vec: &Vec<V>, args: &[Value]) -> YsResult<(usize, usize)> {
             }
         }
         if s < 0 || s as usize >= vec.len() {
-            return Err(index_out_of_bounds_error!("Start index out of bounds, len: {}, index: {}", vec.len(), s));
+            return Err(index_out_of_bounds_error!(
+                "Start index out of bounds, len: {}, index: {}",
+                vec.len(),
+                s
+            ));
         }
         if e < 0 || e as usize > vec.len() {
-            return Err(index_out_of_bounds_error!("End index out of bounds, len: {}, index: {}", vec.len(), e));
+            return Err(index_out_of_bounds_error!(
+                "End index out of bounds, len: {}, index: {}",
+                vec.len(),
+                e
+            ));
         }
         start = s as usize;
         end = e as usize;
@@ -2713,7 +2733,7 @@ fn check_index<V>(vec: &Vec<V>, args: &[Value]) -> YsResult<(usize, usize)> {
     if end < start {
         end = start;
     }
-    
+
     Ok((start as usize, end as usize))
 }
 
@@ -2910,6 +2930,46 @@ impl ByteArrayType {
 
 #[ys_type(Iterator, "Iterator", VT_ITERATOR)]
 impl IteratorType {
+    fn call_filter(iter: Value, filter: Value, v1: Value, v2: Value) -> YsResult<CallResult> {
+        let vm = cur_vm();
+        let yr = cur_yr().unwrap();
+
+        Self::push_iter_method(&vm, &yr, iter, "$filter_return", vec![v1, v2], true)?;
+        vm.push_func_call(&yr, filter, vec![v1, v2], false)
+    }
+
+    #[method("$filter_return")]
+    fn filter_return(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let vm = cur_vm();
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        let v = stack.pop()?.get_bool()?;
+        if v {
+            stack.push(args[1].get());
+            stack.push(args[0].get());
+            Ok(CallResult::Return(Some(Value::bool(true))))
+        } else {
+            Self::push_iter_method(&vm, &yr, this, "$next", args.to_vec(), true)
+        }
+    }
+
+    #[method("$map_return")]
+    fn map_return(_this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        let r = stack.pop()?;
+        stack.push(args[0]);
+        stack.push(r);
+        Ok(CallResult::Return(Some(Value::bool(true))))
+    }
+
+    fn call_map(this: Value, map: Value, v1: Value, v2: Value) -> YsResult<CallResult> {
+        let vm = cur_vm();
+        let yr = cur_yr().unwrap();
+        Self::push_iter_method(&vm, &yr, this, "$map_return", vec![v2], true)?;
+        vm.push_func_call(&yr, map, vec![v1, v2], false)
+    }
+
     #[iter_next]
     fn iter_next(this: Value) -> YsResult<CallResult> {
         let i = this.get_iterator()?;
@@ -2917,61 +2977,43 @@ impl IteratorType {
             .source
             .get_obj_type()?
             .iter_next
-            .ok_or_else(|| vm_error!("{} is not an itarable!", this))?;
-        let vm = &cur_vm();
-        loop {
-            let v = n(if i.source.is(VT_ITERATOR) {
-                i.source
-            } else {
-                this
-            })?;
-            if let Some(f) = &i.func {
-                match v {
-                    CallResult::Return(r) => {
-                        if let Some(val) = r {
-                            let args;
-                            if val.is(VT_ARRAY) {
-                                args = val.get_array()?.clone().iter().map(|v| v.get()).collect();
-                            } else {
-                                args = vec![val.get()];
-                            }
-                            match f {
-                                IterFunc::Map(m) => {
-                                    val.put(); // release
-                                    let ret = vm.call_func(m.get(), args)?;
-                                    match ret {
-                                        CallResult::Return(mr) => {
-                                            return Ok(CallResult::Return(mr));
-                                        }
-                                        _ => unreachable!(), // call_func doesn't return other values
-                                    }
-                                }
-                                IterFunc::Filter(m) => {
-                                    i.filter_ctx = Some(val); // hold temporarily for gc
-                                    let ret = vm.call_func(m.get(), args)?;
-                                    match ret {
-                                        CallResult::Return(fv) => {
-                                            if fv.is_none()
-                                                || !fv.unwrap().is_bool()
-                                                || !fv.unwrap().get_bool().unwrap()
-                                            {
-                                                i.filter_ctx.take().unwrap().put(); // discard filtered out value
-                                                continue;
-                                            }
-                                            i.filter_ctx = None;
-                                        }
-                                        _ => unreachable!(), // call_func doesn't return other values
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            .ok_or_else(|| vm_error!("{} is not an iterable!", this))?;
+        let v = n(if i.source.is(VT_ITERATOR) {
+            i.source
+        } else {
+            this
+        })?;
 
-            return Ok(v);
+        if let Some(f) = &i.func {
+            match v {
+                CallResult::Return(r) => {
+                    if let Some(val) = r {
+                        let b = val.get_bool()?;
+                        if !b {
+                            return Ok(v);
+                        }
+                        let yr = cur_yr().unwrap();
+                        let stack = &mut yr.state().stack;
+                        let v1 = stack.pop()?;
+                        let v2 = stack.pop()?;
+
+                        let ret = match f {
+                            IterFunc::Map(m) => {
+                                Self::call_map(this, *m, v1, v2)
+                            }
+                            IterFunc::Filter(m) => {
+                                Self::call_filter(this, *m, v1, v2)
+                            }
+                        };
+                        val.put(); // release
+                        return ret;
+                    }
+                }
+                _ => {}
+            }
         }
+
+        Ok(v)
     }
 
     #[method("$next")]
@@ -3050,81 +3092,108 @@ impl IteratorType {
         }
     }
 
+     #[method("$collector_return_next")]
+    fn collector_return_next(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        stack.pop()?.put(); // discard the return value from the collector
+        Self::__next(this, args)
+
+    }
+
+    #[method("$reduce")]
+    fn __reduce(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let ctx = args[0];
+        let collector = args[1];
+        let vm = cur_vm();
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        let ok = stack.pop()?.get_bool()?;
+        if !ok {
+            // exhausted
+            return Ok(CallResult::Return(Some(ctx)));
+        } else {
+            // pop the values first, as the current frame will be destroyed by the following statement
+            let v1 = stack.pop()?;
+            let v2 = stack.pop()?;
+            Self::push_iter_method(&vm, &yr, this, "$reduce", args.to_vec(), true)?;
+            Self::push_iter_method(&vm, &yr, this, "$collector_return_next", vec![], false)?;
+            vm.push_func_call(&yr, collector, vec![ctx, v1, v2], false)?;
+        }
+        Ok(CallResult::Continue)
+    }
+
+    #[method("$default_collect")]
+    fn default_collect(_this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let ctx = args[0];
+        let v1 = args[1];
+        let v2 = args[2];
+        let tp = ctx.get_obj_type()?;
+        if tp.name() == OBJECTTYPE.name() {
+            ctx.get_obj_type()?.set_attr.unwrap()(ctx, v1, v2)?;
+        } else {
+            ctx.get_array()?.push(v1);
+        }
+        Ok(CallResult::Return(Some(ctx.get())))
+    }
+
+    fn push_iter_method(vm: &Arc<YsVM>, yr: &Arc<YsRoutine>, this: Value, method: &str, args: Vec<Value>, replace_cur: bool) -> YsResult<CallResult> {
+        let m = ITERATORTYPE
+            .load_method_by_name(this, method)
+            .unwrap()
+            .unwrap();
+        do_after(|| vm.push_func_call(&yr, m, args, replace_cur), || { m.put(); })
+    }
+
+    #[method("$collect")]
+    fn __collect(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let vm = cur_vm();
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        let ctx;
+        let a;
+        if args.len() == 2 {
+            ctx = args[0];
+            a = vec![ctx.get(), args[1]];
+        } else {
+            ctx = stack.pop().unwrap();
+            a = vec![ctx, args[0]];
+        }
+        Self::push_iter_method(&vm, &yr, this, "$reduce", a, true)?;
+        Self::push_iter_method(&vm, &yr, this, "$next", vec![], false)
+
+    }
+
+    fn setup_collect(this: Value, collector: Option<(Value, Value)>) -> YsResult<CallResult> {
+        let vm = cur_vm();
+        let yr = cur_yr().unwrap();
+        let ct = ITERATORTYPE.load_method_by_name(this, "$collect").unwrap().unwrap();
+        if let Some((i, c)) = collector {
+            do_after(|| vm.push_func_call(&yr, ct, vec![c], true), || { ct.put(); })?;
+            vm.push_func_call(&yr, i, vec![], false)?;
+
+        } else {
+            let a = Value::array(Vec::new());
+            let m = ITERATORTYPE
+            .load_method_by_name(this, "$default_collect")
+            .unwrap()
+            .unwrap();
+            do_after(|| vm.push_func_call(&yr, ct, vec![a, m], true), || { a.put(); m.put(); ct.put(); } )?;
+        }
+        
+        Ok(CallResult::Continue)
+
+    }
+
     #[method]
     fn collect(this: Value, args: &[Value]) -> YsResult<CallResult> {
         if args.len() == 0 {
-            // collect as a list
-            let mut vec = vec![];
-            loop {
-                let n = Self::iter_next(this)?;
-                match n {
-                    CallResult::Return(r) => {
-                        if let Some(ret) = r {
-                            vec.push(ret);
-                        } else {
-                            let ret = Value::array(vec);
-                            return Ok(CallResult::Return(Some(ret)));
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            Self::setup_collect(this, None)
         } else {
             check_args(args, 2)?;
             args[0].get_callable()?; // initial context
             args[1].get_callable()?;
-            let vm = &cur_vm();
-            let ctx = vm.call_func(args[0].get(), vec![])?;
-            let i = this.get_iterator()?;
-            i.collect_ctx = match ctx {
-                CallResult::Return(c) => {
-                    if c.is_some() {
-                        c
-                    } else {
-                        return Err(argument_error!(
-                            "First argument for the collect() method must be a callable returning the initial context"
-                        ));
-                    }
-                }
-                _ => unreachable!(),
-            };
-
-            loop {
-                let n = Self::iter_next(this)?;
-                match n {
-                    CallResult::Return(r) => {
-                        if let Some(val) = r {
-                            let mut a = vec![i.collect_ctx.unwrap().get()];
-                            if val.is(VT_ARRAY) {
-                                val.get_array()?.iter().for_each(|v| a.push(v.get()));
-                            } else {
-                                a.push(val.get());
-                            }
-                            val.put(); // release
-                            let ret = vm.call_func(args[1].get(), a)?;
-                            let out = match ret {
-                                CallResult::Return(ret_val) => {
-                                    if let Some(o) = ret_val {
-                                        o
-                                    } else {
-                                        return Err(argument_error!(
-                                            "Accumulator didn't return a result"
-                                        ));
-                                    }
-                                }
-                                _ => unreachable!(),
-                            };
-                            if !out.is_null() {
-                                i.collect_ctx.unwrap().put();
-                                i.collect_ctx.replace(out);
-                            }
-                        } else {
-                            return Ok(CallResult::Return(Some(i.collect_ctx.take().unwrap())));
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            return Self::setup_collect(this, Some((args[0], args[1])))
         }
     }
 
@@ -3134,19 +3203,18 @@ impl IteratorType {
         match r {
             CallResult::Return(v) => match v {
                 Some(r) => {
-                    let ret;
-                    if r.is(VT_ARRAY) {
-                        let arr = r.get_array()?;
-                        ret = arr[0].get();
-                        r.put();
+                    let b = r.get_bool()?;
+                    if b {
+                        let yr = cur_yr().unwrap();
+                        let stack = &mut yr.state().stack;
+                        let ret = stack.pop()?;
+                        stack.pop()?; // discard
+                        return Ok(CallResult::Return(Some(ret)));
                     } else {
-                        ret = r;
+                        return Err(endofiter_error!("EOI"));
                     }
-                    return Ok(CallResult::Return(Some(ret)));
                 }
-                None => {
-                    return Err(endofiter_error!("EOI"));
-                }
+                _ => unreachable!()
             },
             _ => {
                 return Ok(r);
@@ -3411,14 +3479,17 @@ impl SliceType {
         }
         let mut ret = Vec::with_capacity(2);
         let idx = slice.range.start as usize + pos;
-        let v = slice.source.get_obj_type().unwrap().get_attr.unwrap()(slice.source, Value::int(idx as i64))?.unwrap();
+        let v = slice.source.get_obj_type().unwrap().get_attr.unwrap()(
+            slice.source,
+            Value::int(idx as i64),
+        )?
+        .unwrap();
         ret.push(v); // 1. value
         ret.push(Value::int((pos - state.start) as i64)); // 2. position
         state.pos += 1;
-        
+
         Ok(CallResult::Return(Some(Value::array(ret))))
     }
-
 }
 
 #[inline]

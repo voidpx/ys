@@ -944,21 +944,25 @@ impl YsVM {
         l.insert(t.id(), t.clone());
     }
 
-    // fn push_func_call() -> (i64, i64) {
-    //     let (cid, ocid) = do_with_cur_thread(|t| {
-    //         let ocid = t.func_call_id;
-    //         t.func_call_id += 1;
-    //         (t.func_call_id, ocid)
-    //     });
-    //     (cid, ocid)
-    // }
+    /// make a funciton call from a native function
+    pub fn push_func_call(self: &Arc<Self>, yr: &Arc<YsRoutine>, callable: Value, args: Vec<Value>, replace_cur: bool) -> YsResult<CallResult> {
+        let s = yr.state();
+        let stack = &mut s.stack;
+        let cs = &mut s.call_stack;
+        
+        // do it be fore poping up the current frame
+        args.iter().for_each(|v| { v.get(); });
 
-    // fn pop_func_call(cid: i64, ocid: i64) {
-    //     do_with_cur_thread(|t| {
-    //         assert!(cid == t.func_call_id);
-    //         t.func_call_id = ocid;
-    //     });
-    // }
+        if replace_cur {
+            // replace the current frame
+            self.pop_frame(cs, stack, false);
+        }
+
+
+        let f = CallFrame::new(self, callable.get(), args, s.stack.len())?;
+        cs.frames.push(f);
+        Ok(CallResult::Continue)
+    }
 
     pub fn call_func(self: &Arc<Self>, callable: Value, args: Vec<Value>) -> YsResult<CallResult> {
         let cr = cur_yr();
@@ -1363,18 +1367,18 @@ impl YsVM {
         Ok(m)
     }
 
-    fn pop_frame(&self, call_stack: &mut CallStack, stack: &mut Stack, fn_return: bool) {
+    pub fn pop_frame(&self, call_stack: &mut CallStack, stack: &mut Stack, fn_return: bool) {
         let frame = call_stack.frames.last_mut().unwrap();
         // keep the return value in case of normal return, which is at bp + 1, for the calling frame
-        let start = if fn_return {
-            frame.stack_bp + 1
-        } else {
-            frame.stack_bp
-        };
-        for _ in start..stack.len() {
-            let r = &mut stack.pop().unwrap();
-            r.put();
+        // properly compiled programs should always have a clean stack
+        if !fn_return {
+            // only called on error return path from function
+            for _ in frame.stack_bp..stack.len() {
+                let r = &mut stack.pop().unwrap();
+                r.put();
+            }
         }
+
         frame.done();
 
         // pop the frame at the end
@@ -1436,6 +1440,9 @@ impl YsVM {
                 CallResult::Restart => {
                     // frame stays the same as it has to be restarted next time
                     return Ok(StepResult::Yield);
+                }
+                CallResult::Continue => {
+                    return Ok(StepResult::Continue);
                 }
             }
         };
