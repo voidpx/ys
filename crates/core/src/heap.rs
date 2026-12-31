@@ -1,11 +1,18 @@
 use std::{
-    cell::{Cell, UnsafeCell}, collections::HashSet, mem::offset_of, sync::{RwLock, atomic::Ordering::{Acquire, Release}}, vec,
+    cell::{Cell, UnsafeCell},
+    collections::HashSet,
+    mem::offset_of,
+    sync::{
+        RwLock,
+        atomic::Ordering::{Acquire, Release},
+    },
+    vec,
 };
 
-use crate::{rt::{
-        YsObject, YsObjectType,
-    }, vm::{YsVMConfig, cur_vm}}
-;
+use crate::{
+    rt::{YsObject, YsObjectType},
+    vm::{YsVMConfig, cur_vm},
+};
 
 #[derive(Debug)]
 pub struct Node {
@@ -15,7 +22,10 @@ pub struct Node {
 
 impl Node {
     pub fn new() -> Self {
-        Self {prev: std::ptr::null(), next: std::ptr::null()}
+        Self {
+            prev: std::ptr::null(),
+            next: std::ptr::null(),
+        }
     }
 }
 
@@ -27,16 +37,17 @@ pub struct LinkedList {
 }
 
 impl LinkedList {
-
     pub fn new() -> Self {
         let h = Box::leak(Box::new(Node::new())) as *const Node;
-        Self {head: h, tail: h, len: 0}
+        Self {
+            head: h,
+            tail: h,
+            len: 0,
+        }
     }
 
     pub fn add(&mut self, n: &mut Node) {
-        let t = unsafe {
-            &mut *(self.tail as *mut Node) 
-        };
+        let t = unsafe { &mut *(self.tail as *mut Node) };
         t.next = n as *const Node;
         n.prev = t as *const Node;
         n.next = std::ptr::null();
@@ -46,15 +57,10 @@ impl LinkedList {
 
     pub fn remove(&mut self, n: &mut Node) {
         if !n.prev.is_null() {
-            let p = unsafe {
-                &mut *(
-                    n.prev as *mut Node)
-            };
+            let p = unsafe { &mut *(n.prev as *mut Node) };
             p.next = n.next;
             if !p.next.is_null() {
-                let next = unsafe {
-                    &mut *(p.next as *mut Node)
-                };
+                let next = unsafe { &mut *(p.next as *mut Node) };
                 next.prev = n.prev;
             }
             if std::ptr::eq(self.tail, n as *const Node) {
@@ -83,18 +89,13 @@ pub struct Heap {
 }
 
 impl Heap {
-
     pub fn swipe(&self) {
         // run in a single thread with all other threads waiting.
         // let _lock = self.lock.write().unwrap();
         self.swiping.set(true);
-        let l = unsafe {
-            &*(self.objects.get() as *const LinkedList)
-        };
+        let l = unsafe { &*(self.objects.get() as *const LinkedList) };
         let mut collect = vec![];
-        let mut p = unsafe {
-            &*l.head
-        }.next;
+        let mut p = unsafe { &*l.head }.next;
         while !p.is_null() {
             let off = offset_of!(YsObject<()>, node);
             let o = unsafe { p.cast::<u8>().sub(off).cast::<YsObject<()>>() };
@@ -107,43 +108,40 @@ impl Heap {
         while !collect.is_empty() {
             let r = collect.pop().unwrap();
 
-            let s = unsafe {
-                &mut *self.swiped.get()   
-            };
+            let s = unsafe { &mut *self.swiped.get() };
             if !s.contains(&(r as *const YsObject<()> as usize)) {
                 s.insert(r as *const YsObject<()> as usize);
                 self.free(r);
             }
         }
-       
-        unsafe {
-            &mut *self.swiped.get()   
-        }.clear();
+
+        unsafe { &mut *self.swiped.get() }.clear();
         self.swiping.set(false);
-        
+
         // clear the mark flag
-        let mut p = unsafe {
-            &*l.head
-        }.next;
+        let mut p = unsafe { &*l.head }.next;
         while !p.is_null() {
-            let o = unsafe { p.cast::<u8>().sub(offset_of!(YsObject<()>, node)).cast::<YsObject<()>>() };
+            let o = unsafe {
+                p.cast::<u8>()
+                    .sub(offset_of!(YsObject<()>, node))
+                    .cast::<YsObject<()>>()
+            };
             let r = unsafe { &mut *(o as *mut YsObject<()>) };
             r.gc_marked = false;
             p = unsafe { &*p }.next;
-            
         }
     }
 
     pub fn visit(&self, f: impl Fn(&YsObject<()>)) {
         let _lock = self.lock.read().unwrap();
-        let l = unsafe {
-            &*(self.objects.get() as *const LinkedList)
-        };
-        let mut p = unsafe {
-            &*l.head
-        }.next;
+        let l = unsafe { &*(self.objects.get() as *const LinkedList) };
+        let mut p = unsafe { &*l.head }.next;
         while !p.is_null() {
-            let o = unsafe { p.cast::<u8>().sub(offset_of!(YsObject<()>, node)).cast::<YsObject<()>>() };
+            let o = unsafe {
+                p.cast::<u8>()
+                    .sub(offset_of!(YsObject<()>, node))
+                    .cast::<YsObject<()>>()
+            };
             let r = unsafe { &*o };
             f(r);
             p = unsafe { &*p }.next;
@@ -156,27 +154,23 @@ impl Heap {
             objects: UnsafeCell::new(LinkedList::new()),
             swiping: Cell::new(false),
             swiped: UnsafeCell::new(HashSet::new()),
-            gc_threshold: config.gc_threshold
+            gc_threshold: config.gc_threshold,
         }
     }
 
     pub fn len(&self) -> usize {
-        let l = unsafe {
-            &*(self.objects.get() as *const LinkedList)
-        };
+        let l = unsafe { &*(self.objects.get() as *const LinkedList) };
         l.len
     }
 
-    pub fn alloc<T>(&self, v :T, tp: &'static YsObjectType<T>) -> &'static mut YsObject<T> {
+    pub fn alloc<T>(&self, v: T, tp: &'static YsObjectType<T>) -> &'static mut YsObject<T> {
         if self.len() > self.gc_threshold as usize {
             cur_vm().kick_gc();
         }
         let ret = {
             let _lock = self.lock.write().unwrap();
             let r = tp.alloc_object(v);
-            let l = unsafe {
-              &mut *self.objects.get()  
-            };
+            let l = unsafe { &mut *self.objects.get() };
             // println!("allocated heap object: {:?}, type: {}", r as *const YsObject<T> as usize, tp.name());
             l.add(&mut r.node);
             r
@@ -187,9 +181,7 @@ impl Heap {
     pub fn free<T>(&self, o: &mut YsObject<T>) {
         {
             let _lock = self.lock.write().unwrap();
-            let l = unsafe {
-              &mut *self.objects.get()  
-            };
+            let l = unsafe { &mut *self.objects.get() };
             l.remove(&mut o.node);
         }
         let tp = o.get_type();
@@ -203,13 +195,11 @@ impl Heap {
     }
 
     pub fn put<T>(&self, o: &mut YsObject<T>) -> u64 {
-        let s = unsafe {
-            &mut *self.swiped.get()   
-        };
-        if self.swiping.get() && s.contains(&(o as *const YsObject<T> as usize)){
+        let s = unsafe { &mut *self.swiped.get() };
+        if self.swiping.get() && s.contains(&(o as *const YsObject<T> as usize)) {
             // already swiped
             return 0;
-}
+        }
         // caller holds a &self, so RC must be > 0, otherwise there is a bug in the caller.
         let c = o.rc.fetch_sub(1, Release);
         assert!(c > 0);
@@ -222,9 +212,7 @@ impl Heap {
         }
         c - 1 // return the current ref count, 0 means the object is released.
     }
-   
 }
-
 
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
@@ -239,7 +227,5 @@ mod tests {
         // let a = h.alloc_array(Vec::new());
         // let b = h.alloc_string("test".to_string());
         // assert_eq!(h.len(), 2);
-        
     }
-
 }

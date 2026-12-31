@@ -5,7 +5,7 @@ use std::{
 use ys_macros::native_module;
 
 use crate::{
-    argument_error, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsResult, check_args, check_least_args}, runtime_error, vm::{YsVM, cur_yr}, yr::{YrWait, YsRoutine},
+    argument_error, event::{EventHandler, EventManager, PollEvent, get_event_manager}, module::*, native::NATIVE_MODULE_INTERPRETER, rt::{CallResult, Value, YsObject, YsResult, check_args, check_least_args}, runtime_error, vm::{YsVM, cur_yr}, yr::{YrWait, YsRoutine},
 };
 
 pub struct Builtin;
@@ -105,7 +105,8 @@ impl Builtin {
             let t = o.get_type();
             let _ = writeln!(
                 buf.borrow_mut(),
-                "  Heap Object: {}, RC: {}, marked: {}",
+                "  Heap Object ({:#x}): {}, RC: {}, marked: {}",
+                o as *const YsObject<()> as usize,
                 t.name(),
                 o.rc.load(Relaxed),
                 o.gc_marked

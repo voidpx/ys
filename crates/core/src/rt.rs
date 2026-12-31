@@ -636,6 +636,9 @@ impl Value {
     pub fn get(&self) -> Value {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
+            // if self.is(VT_ARRAY) {
+            //     println!("{:x} ARRAY GET", o as *const YsObject<()> as usize);
+            // }
             o.get();
         } else if self.is(VT_YR) {
             // special for yr
@@ -677,6 +680,9 @@ impl Value {
     pub fn put(&self) -> u64 {
         if self.is_heap_obj() {
             let o: &mut YsObject<()> = self.get_heap_obj().unwrap();
+            // if self.is(VT_ARRAY) {
+            //     println!("{:x} ARRAY PUT", o as *const YsObject<()> as usize);
+            // }
             o.put()
         } else if self.is(VT_YR) {
             // special for yr
@@ -928,8 +934,6 @@ pub struct Iterator {
     pub source: Value,
     pub state: IterState,
     pub func: Option<IterFunc>,
-    pub collect_ctx: Option<Value>, // hold the temporary context
-    pub filter_ctx: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -1544,7 +1548,7 @@ impl CallFrame {
             }
         };
         if let Some(v) = f.this {
-            loc.insert(0, (v, Value::null()));
+            loc.insert(0, (v.get(), Value::null()));
         }
 
         let mut module = vm.get_module(f.func.module_idx as usize).unwrap();
@@ -2197,8 +2201,6 @@ impl StrType {
                 destructor: Some(drop_chars_iter),
             },
             func: None,
-            collect_ctx: None,
-            filter_ctx: None,
         };
         // allocate the iterator first, so short strings have a memory address lives long enough
         let vit = Value::iterator(it);
@@ -2222,13 +2224,14 @@ impl StrType {
         let it = this.get_iterator()?;
         let cit = unsafe { &mut *(it.state.state as *mut (Chars, usize)) };
         if let Some(c) = cit.0.next() {
-            let mut ret = Vec::with_capacity(2);
-            ret.push(Value::char(c));
-            ret.push(Value::int(cit.1 as i64));
+            let yr = cur_yr().unwrap();
+            let stack = &mut yr.state().stack;
+            stack.push(Value::int(cit.1 as i64));
+            stack.push(Value::char(c));
             cit.1 += 1;
-            Ok(CallResult::Return(Some(Value::array(ret))))
+            Ok(CallResult::Return(Some(Value::bool(true))))
         } else {
-            Ok(CallResult::Return(None))
+            Ok(CallResult::Return(Some(Value::bool(false))))
         }
     }
 
@@ -2389,8 +2392,6 @@ impl ObjectType {
                 destructor: Some(drop_obj_iter),
             },
             func: None,
-            collect_ctx: None,
-            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2406,12 +2407,13 @@ impl ObjectType {
         let it = this.get_iterator()?;
         let state = unsafe { &mut *(it.state.state as *mut Iter<String, Value>) };
         if let Some(e) = state.next() {
-            let mut ret = Vec::with_capacity(2);
-            ret.push(Value::string(e.0.clone()));
-            ret.push(e.1.get());
-            Ok(CallResult::Return(Some(Value::array(ret))))
+            let yr = cur_yr().unwrap();
+            let stack = &mut yr.state().stack;
+            stack.push(e.1.get());
+            stack.push(Value::string(e.0.clone()));
+            Ok(CallResult::Return(Some(Value::bool(true))))
         } else {
-            Ok(CallResult::Return(None))
+            Ok(CallResult::Return(Some(Value::bool(false))))
         }
     }
 }
@@ -2643,8 +2645,6 @@ impl ArrayType {
                 destructor: None,
             },
             func: None,
-            collect_ctx: None,
-            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2877,8 +2877,6 @@ impl ByteArrayType {
                 destructor: None,
             },
             func: None,
-            collect_ctx: None,
-            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -2895,13 +2893,15 @@ impl ByteArrayType {
         let arr = it.source.get_byte_array()?;
         let pos = it.state.state as usize;
         if pos >= arr.len() {
-            return Ok(CallResult::Return(None));
+            return Ok(CallResult::Return(Some(Value::bool(false))));
         }
-        let mut ret = Vec::with_capacity(2);
-        ret.push(Value::int(arr[pos] as i64));
-        ret.push(Value::int(pos as i64));
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+
+        stack.push(Value::int(pos as i64));
+        stack.push(Value::int(arr[pos] as i64));
         it.state.state = (pos + 1) as *const ();
-        Ok(CallResult::Return(Some(Value::array(ret))))
+        Ok(CallResult::Return(Some(Value::bool(true))))
     }
 
     #[method("asString")]
@@ -2958,7 +2958,7 @@ impl IteratorType {
         let yr = cur_yr().unwrap();
         let stack = &mut yr.state().stack;
         let r = stack.pop()?;
-        stack.push(args[0]);
+        stack.push(args[0].get());
         stack.push(r);
         Ok(CallResult::Return(Some(Value::bool(true))))
     }
@@ -2970,50 +2970,55 @@ impl IteratorType {
         vm.push_func_call(&yr, map, vec![v1, v2], false)
     }
 
-    #[iter_next]
-    fn iter_next(this: Value) -> YsResult<CallResult> {
+    #[method("$fetch_next")]
+    fn fetch_next(this: Value, _args: &[Value]) -> YsResult<CallResult> {
         let i = this.get_iterator()?;
         let n = i
             .source
             .get_obj_type()?
             .iter_next
             .ok_or_else(|| vm_error!("{} is not an iterable!", this))?;
-        let v = n(if i.source.is(VT_ITERATOR) {
+        n(if i.source.is(VT_ITERATOR) {
             i.source
         } else {
-            this
-        })?;
+            this // the iterable expects the iterator itself, not the source
+        })
+    }
 
-        if let Some(f) = &i.func {
-            match v {
-                CallResult::Return(r) => {
-                    if let Some(val) = r {
-                        let b = val.get_bool()?;
-                        if !b {
-                            return Ok(v);
-                        }
-                        let yr = cur_yr().unwrap();
-                        let stack = &mut yr.state().stack;
-                        let v1 = stack.pop()?;
-                        let v2 = stack.pop()?;
-
-                        let ret = match f {
-                            IterFunc::Map(m) => {
-                                Self::call_map(this, *m, v1, v2)
-                            }
-                            IterFunc::Filter(m) => {
-                                Self::call_filter(this, *m, v1, v2)
-                            }
-                        };
-                        val.put(); // release
-                        return ret;
-                    }
-                }
-                _ => {}
+    #[method("$fetch_next_return_map_filter")]
+    fn fetch_next_return_map_filter(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let it = this.get_iterator()?;
+        let yr = &cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        let r = stack.pop()?.get_bool()?;
+        if !r {
+            return Ok(CallResult::Return(Some(Value::bool(false))));
+        }
+        let v1 = stack.pop()?;
+        let v2 = stack.pop()?;
+        let func = it.func.as_ref().unwrap();
+        match func {
+            IterFunc::Map(m) => {
+                do_after(|| Self::call_map(this, *m, v1, v2), || { v1.put(); v2.put(); })
+            }
+            IterFunc::Filter(m) => {
+                do_after(|| Self::call_filter(this, *m, v1, v2), || { v1.put(); v2.put(); })
             }
         }
+    }
+    
 
-        Ok(v)
+    #[iter_next]
+    fn iter_next(this: Value) -> YsResult<CallResult> {
+        let i = this.get_iterator()?;
+        let vm = &cur_vm();
+        let yr = &cur_yr().unwrap();
+        if i.func.is_some() {
+            Self::push_iter_method(vm, yr, this, "$fetch_next_return_map_filter", vec![], true)?;
+            Self::push_iter_method(vm, yr, this, "$fetch_next", vec![], false)
+        } else {
+            Self::push_iter_method(vm, yr, this, "$fetch_next", vec![], true)
+        }
     }
 
     #[method("$next")]
@@ -3025,36 +3030,51 @@ impl IteratorType {
     fn map(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
         args[0].get_callable()?;
-        let ret = Iterator {
-            source: this.get(),
-            state: IterState {
-                state: std::ptr::null(),
-                destructor: None,
-            },
-            func: Some(IterFunc::Map(args[0].get())),
-            collect_ctx: None,
-            filter_ctx: None,
-        };
-        let v = Value::iterator(ret);
-        return Ok(CallResult::Return(Some(v)));
+        Self::iter_func(this, IterFunc::Map(args[0].get()))
     }
 
     #[method]
     fn filter(this: Value, args: &[Value]) -> YsResult<CallResult> {
         check_args(args, 1)?;
         args[0].get_callable()?;
+        Self::iter_func(this, IterFunc::Filter(args[0].get()))
+    }
+
+    fn iter_func(this: Value, func: IterFunc) -> YsResult<CallResult> {
         let ret = Iterator {
             source: this.get(),
             state: IterState {
                 state: std::ptr::null(),
                 destructor: None,
             },
-            func: Some(IterFunc::Filter(args[0].get())),
-            collect_ctx: None,
-            filter_ctx: None,
+            func: Some(func),
         };
         let v = Value::iterator(ret);
         return Ok(CallResult::Return(Some(v)));
+    }
+
+    #[method("$pop_fetch_next")]
+    fn pop_fetch_next(this: Value, _args: &[Value]) -> YsResult<CallResult> {
+        let yr = cur_yr().unwrap();
+        yr.state().stack.pop()?;
+        Self::iter_next(this)
+    }
+
+     #[method("$fetch_next_return_for_each")]
+    fn fetch_next_return_for_each(this: Value, args: &[Value]) -> YsResult<CallResult> {
+        let vm = &cur_vm();
+        let yr = &cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        let r = stack.pop()?.get_bool()?;
+        if !r {
+            return Ok(CallResult::Return(None)); // done
+        }
+        let v1 = stack.pop()?;
+        let v2 = stack.pop()?;
+
+        Self::push_iter_method(vm, yr, this, "$fetch_next_return_for_each", vec![args[0]], true)?;
+        Self::push_iter_method(vm, yr, this, "$pop_fetch_next", vec![], false)?;
+        vm.push_func_call(&cur_yr().unwrap(), args[0], vec![v1, v2], false)
     }
 
     #[method("forEach")]
@@ -3062,34 +3082,10 @@ impl IteratorType {
         check_args(args, 1)?;
         args[0].get_callable()?; // consumer
         let vm = &cur_vm();
-        loop {
-            let n = Self::iter_next(this)?;
-            match n {
-                CallResult::Return(r) => {
-                    if let Some(val) = r {
-                        let mut a = vec![];
-                        if val.is(VT_ARRAY) {
-                            val.get_array()?.iter().for_each(|v| a.push(v.get()));
-                        } else {
-                            a.push(val.get());
-                        }
-                        val.put(); // release
-                        let ret = vm.call_func(args[0].get(), a)?;
-                        match ret {
-                            CallResult::Return(ret_val) => {
-                                if let Some(o) = ret_val {
-                                    o.put(); // discard
-                                }
-                            }
-                            _ => unreachable!(),
-                        };
-                    } else {
-                        return Ok(CallResult::Return(None));
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
+        let yr = &cur_yr().unwrap();
+
+        Self::push_iter_method(vm, yr, this, "$fetch_next_return_for_each", vec![args[0]], true)?;
+        Self::push_iter_method(vm, yr, this, "$next", vec![], false)
     }
 
      #[method("$collector_return_next")]
@@ -3118,7 +3114,7 @@ impl IteratorType {
             let v2 = stack.pop()?;
             Self::push_iter_method(&vm, &yr, this, "$reduce", args.to_vec(), true)?;
             Self::push_iter_method(&vm, &yr, this, "$collector_return_next", vec![], false)?;
-            vm.push_func_call(&yr, collector, vec![ctx, v1, v2], false)?;
+            do_after(|| vm.push_func_call(&yr, collector, vec![ctx, v1, v2], false), || { v1.put(); v2.put(); })?;
         }
         Ok(CallResult::Continue)
     }
@@ -3132,7 +3128,7 @@ impl IteratorType {
         if tp.name() == OBJECTTYPE.name() {
             ctx.get_obj_type()?.set_attr.unwrap()(ctx, v1, v2)?;
         } else {
-            ctx.get_array()?.push(v1);
+            ctx.get_array()?.push(v1.get());
         }
         Ok(CallResult::Return(Some(ctx.get())))
     }
@@ -3232,12 +3228,6 @@ impl IteratorType {
                 }
             }
         }
-        if let Some(t) = &v.collect_ctx {
-            t.put();
-        }
-        if let Some(t) = &v.filter_ctx {
-            t.put();
-        }
         if let Some(d) = v.state.destructor {
             d(&v.state);
         }
@@ -3254,12 +3244,6 @@ impl IteratorType {
             match f {
                 IterFunc::Map(m) | IterFunc::Filter(m) => gc::mark_value(*m),
             }
-        }
-        if let Some(f) = a.collect_ctx {
-            gc::mark_value(f);
-        }
-        if let Some(f) = a.filter_ctx {
-            gc::mark_value(f);
         }
         Ok(())
     }
@@ -3300,8 +3284,6 @@ impl RangeType {
                 destructor: None,
             },
             func: None,
-            collect_ctx: None,
-            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
@@ -3319,13 +3301,14 @@ impl RangeType {
         let cur: i64 = it.state.state as i64;
         if (r.step > 0 && cur > r.end || r.step < 0 && cur < r.end) || cur == r.end && !r.inclusive
         {
-            return Ok(CallResult::Return(None));
+            return Ok(CallResult::Return(Some(Value::bool(false))));
         }
-        let mut ret = Vec::with_capacity(2);
-        ret.push(Value::int(cur));
-        ret.push(Value::int((cur - r.start).abs()));
+        let yr = cur_yr().unwrap();
+        let stack = &mut yr.state().stack;
+        stack.push(Value::int((cur - r.start).abs()));
+        stack.push(Value::int(cur));
         it.state.state = (cur + r.step) as *const ();
-        Ok(CallResult::Return(Some(Value::array(ret))))
+        Ok(CallResult::Return(Some(Value::bool(true))))
     }
 
     #[destructor]
@@ -3450,8 +3433,6 @@ impl SliceType {
                 destructor: Some(IndexState::destruct),
             },
             func: None,
-            collect_ctx: None,
-            filter_ctx: None,
         };
         Ok(Value::iterator(it))
     }
