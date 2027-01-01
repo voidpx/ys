@@ -1076,13 +1076,9 @@ impl YsVM {
             let ret = if let Some(e) = error {
                 Err(e)
             } else {
-                let r = if stack.is_empty() {
-                    Value::null()
-                } else {
-                    stack.pop().unwrap()
-                };
-                rh = r;
-                Ok(r)
+                rh = stack.pop().unwrap();
+                assert!(stack.is_empty()); // stack must be clean
+                Ok(rh)
             };
             stack.clear();
             let im = self.config.interactive.unwrap();
