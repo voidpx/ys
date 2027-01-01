@@ -1,10 +1,5 @@
 use std::{
-    cell::UnsafeCell,
-    collections::{HashMap, HashSet, hash_map::Iter},
-    fmt::{Display, Error},
-    marker::PhantomData,
-    str::Chars,
-    sync::{
+    cell::{Cell, UnsafeCell}, collections::{HashMap, HashSet, hash_map::Iter}, fmt::{Display, Error}, marker::PhantomData, str::Chars, sync::{
         Arc, LazyLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
@@ -1645,7 +1640,15 @@ pub struct StackFrame {
     pub mod_name: String,
     pub function_name: String,
     pub instruction_pointer: usize,
-    pub source_line: Option<u32>,
+    pub location: Option<Location>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub module_idx: usize,
+    pub func_idx: usize,
+    pub ip: usize,
+    pub source_line: Cell<Option<u32>>
 }
 
 impl StackFrame {
@@ -1653,18 +1656,24 @@ impl StackFrame {
         mod_name: String,
         function_name: String,
         instruction_pointer: usize,
-        source_line: Option<u32>,
+        location: Option<Location>,
     ) -> Self {
         StackFrame {
             mod_name,
             function_name,
             instruction_pointer,
-            source_line,
+            location,
         }
     }
 
     pub fn format(&self) -> String {
-        if let Some(line) = self.source_line {
+        if let Some(loc) = self.location.as_ref() {
+            if loc.source_line.get().is_none() {
+                let l = Self::lookup_source_line(loc.module_idx, loc.func_idx, loc.ip);
+                let line = l.unwrap_or(0);
+                loc.source_line.set(Some(line));
+            }
+            let line = loc.source_line.get().unwrap();
             format!(
                 "  at {}:{}() [line {}]",
                 self.mod_name, self.function_name, line
@@ -1675,6 +1684,28 @@ impl StackFrame {
                 self.mod_name, self.function_name, self.instruction_pointer
             )
         }
+    }
+
+    /// Look up the source line for a given IP in a function's line table.
+    /// Returns the line whose offset is the greatest <= ip, or None if the
+    /// table is empty or ip is before the first entry.
+    fn lookup_source_line(module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
+        let func = cur_vm()
+            .get_module(module_idx)
+            .unwrap()
+            .module
+            .get_function(func_idx)?;
+        let ip = ip as u32;
+        // line_table is sorted by offset; find the last entry with offset <= ip.
+        let mut best: Option<u32> = None;
+        for entry in &func.line_table {
+            if entry.offset <= ip {
+                best = Some(entry.line);
+            } else {
+                break;
+            }
+        }
+        best
     }
 }
 

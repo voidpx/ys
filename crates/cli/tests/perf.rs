@@ -47,7 +47,7 @@ fn bench_list_shows_every_workload() {
     }
 }
 
-// #[test]
+#[test]
 fn bench_json_reports_run_timings() {
     let out = run_bench(&[
         "--iterations",
@@ -99,7 +99,7 @@ fn bench_reports_compile_throughput() {
     assert!(stdout.contains("\"ok\":true"), "{stdout}");
 }
 
-// #[test]
+#[test]
 fn bench_budget_failure_is_reported() {
     let out = run_bench(&[
         "--iterations",

@@ -1,7 +1,5 @@
 use std::{
-    cell::UnsafeCell,
-    collections::VecDeque,
-    sync::{
+    cell::{Cell, UnsafeCell}, collections::VecDeque, sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
@@ -179,11 +177,13 @@ impl YsRoutine {
                     f.this.get_obj_type()?.name().to_string(),
                     f.func_name.to_string(),
                     0,
-                    Some(0),
+                    None,
                 ),
                 crate::rt::Frame::YsCallFrame(f) => {
-                    let sl = Self::lookup_source_line(f.module_idx, f.func_index, f.ip);
-                    StackFrame::new(f.module.name.clone(), f.function_name.clone(), f.ip, sl)
+                    // let sl = Self::lookup_source_line(f.module_idx, f.func_index, f.ip);
+                    StackFrame::new(f.module.name.clone(), f.function_name.clone(), f.ip, Some(
+                        crate::rt::Location { module_idx: f.module_idx, func_idx: f.func_index, ip: f.ip, source_line: Cell::new(None) }
+                    ))
                 }
             };
             st.push(f);
@@ -191,27 +191,6 @@ impl YsRoutine {
         Ok(StackTrace::new(st))
     }
 
-    /// Look up the source line for a given IP in a function's line table.
-    /// Returns the line whose offset is the greatest <= ip, or None if the
-    /// table is empty or ip is before the first entry.
-    fn lookup_source_line(module_idx: usize, func_idx: usize, ip: usize) -> Option<u32> {
-        let func = cur_vm()
-            .get_module(module_idx)
-            .unwrap()
-            .module
-            .get_function(func_idx)?;
-        let ip = ip as u32;
-        // line_table is sorted by offset; find the last entry with offset <= ip.
-        let mut best: Option<u32> = None;
-        for entry in &func.line_table {
-            if entry.offset <= ip {
-                best = Some(entry.line);
-            } else {
-                break;
-            }
-        }
-        best
-    }
 }
 
 pub struct YrWait {
@@ -223,36 +202,6 @@ impl YrWait {
         cur_vm().enqueue(self.yr);
     }
 }
-
-// pub struct WaitQueue {
-//     q: Mutex<VecDeque<YrWait>>
-
-// }
-
-// impl WaitQueue {
-//     pub fn new() -> Self {
-//         Self {q: Mutex::new(VecDeque::new())}
-//     }
-
-//     /// add the current yr to the wait queue, waiting for someone else to wake it up
-//     pub fn wait(&self) -> YsResult<()> {
-//         let yr = cur_yr().ok_or_else(|| runtime_error!("wait() called without a Y routine"))?;
-//         let w = yr.wait();
-//         let mut q = self.q.lock().unwrap();
-//         q.push_back(w);
-//         Ok(())
-//     }
-
-//     pub fn wakeup_one(&self) -> bool {
-//         let mut q = self.q.lock().unwrap();
-//         if q.is_empty() {
-//             return false; // no one is wating?
-//         }
-//         let y = q.pop_front().unwrap();
-//         y.wakeup();
-//         true
-//     }
-// }
 
 pub struct WaitQueue {
     q: VecDeque<YrWait>,

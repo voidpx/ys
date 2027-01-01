@@ -803,7 +803,7 @@ use super::*;
         let code = "
             let a = 2
             let arr=[1,2,3]
-            return arr.iter().map(|i, p|[i*a, p]).filter(|i|i%4!=0).collect(||0, |c, i| c+i)
+            return arr.iter().map(|i|i*a).filter(|i|i%4!=0).collect(||0, |c, i| c+i)
         ";
          assert_eq!(run_script(code).unwrap(), 8);
     }
