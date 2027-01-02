@@ -1528,7 +1528,7 @@ impl CallFrame {
                             .unwrap()
                             .0;
                         let frame = Frame::NativeMethodFrame(NativeMethodFrame {
-                            this,
+                            this: this.get(),
                             method: meth,
                             func_name: fname,
                         });
@@ -1543,6 +1543,7 @@ impl CallFrame {
             }
         };
         if let Some(v) = f.this {
+            // owns this
             loc.insert(0, (v.get(), Value::null()));
         }
 
@@ -1620,6 +1621,8 @@ impl CallFrame {
         l.iter_mut().for_each(|v| {
             Self::drop_local(v);
         });
+
+        self.callable.put();
 
         match &self.frame {
             Frame::NativeMethodFrame(f) => {
