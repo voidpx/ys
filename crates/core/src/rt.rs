@@ -1489,14 +1489,14 @@ impl CallFrame {
             Callable::Closure(c) => {
                 let closure = c.get_closure().unwrap();
                 FrameInfo {
-                    closure: Some(c),
+                    closure: Some(c.get()),
                     func: closure.func,
                     this: None,
                     upvalues: closure.upvalues.clone(),
                 }
             }
             Callable::ObjectMeth(m) => {
-                let this = m.this;
+                let this = m.this.get(); // own
                 match m.method {
                     MethodCallable::Func(f) => FrameInfo {
                         closure: None,
@@ -1507,7 +1507,7 @@ impl CallFrame {
                     MethodCallable::Closure(c) => {
                         let closure = c.get_closure().unwrap();
                         FrameInfo {
-                            closure: Some(c),
+                            closure: Some(c.get()),
                             func: closure.func,
                             this: Some(this),
                             upvalues: closure.upvalues.clone(),
@@ -1528,7 +1528,7 @@ impl CallFrame {
                             .unwrap()
                             .0;
                         let frame = Frame::NativeMethodFrame(NativeMethodFrame {
-                            this: this.get(),
+                            this: this,
                             method: meth,
                             func_name: fname,
                         });
@@ -1544,7 +1544,7 @@ impl CallFrame {
         };
         if let Some(v) = f.this {
             // owns this
-            loc.insert(0, (v.get(), Value::null()));
+            loc.insert(0, (v, Value::null()));
         }
 
         let mut module = vm.get_module(f.func.module_idx as usize).unwrap();
@@ -1557,13 +1557,13 @@ impl CallFrame {
                     f.func.func_idx,
                     &module.module.name
                 )
-            })?;
+            }).unwrap();
 
         let mut m_idx = f.func.module_idx as usize;
         let mut f_idx = f.func.func_idx as usize;
         if func.is_native() && module.module.ex_module.is_none() {
             // only builtin functions called without the module prefix go here
-            let m = vm.load_module("builtin")?;
+            let m = vm.load_module("builtin").unwrap();
             let bm = m.0.module;
             let bf = bm
                 .load_function(&func.name)
